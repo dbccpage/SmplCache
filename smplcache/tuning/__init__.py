@@ -35,9 +35,8 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from smplcache.tuning.bandit import audit_bandit_receipts
-from smplcache.tuning.search import audit_config_receipts
-from smplcache.tuning.spectral import audit_partition_receipts
+from typing import TYPE_CHECKING, Any
+
 from smplcache.tuning._engine import (
     Authorization,
     Candidate,
@@ -60,6 +59,13 @@ from smplcache.tuning._engine import (
     replay,
 )
 
+if TYPE_CHECKING:
+    from smplcache.tuning.bandit import audit_bandit_receipts as audit_bandit_receipts
+    from smplcache.tuning.search import audit_config_receipts as audit_config_receipts
+    from smplcache.tuning.spectral import (
+        audit_partition_receipts as audit_partition_receipts,
+    )
+
 ENGINE_SOURCE = "smplcache.tuning._engine"
 ENGINE_SHA256 = "fbbf7631350c1ccc3142bbaf51c9ead9be3a3af06b5f41ef705cf7089a529a22"  # LF-normalised bytes
 VENDORED_ENGINE_SOURCE = ENGINE_SOURCE
@@ -75,6 +81,22 @@ def engine_sha256() -> str:
 def vendored_engine_sha256() -> str:
     """Alias for `engine_sha256()` retained for backward compatibility."""
     return engine_sha256()
+
+
+def __getattr__(name: str) -> Any:
+    if name == "audit_bandit_receipts":
+        from smplcache.tuning.bandit import audit_bandit_receipts
+
+        return audit_bandit_receipts
+    if name == "audit_config_receipts":
+        from smplcache.tuning.search import audit_config_receipts
+
+        return audit_config_receipts
+    if name == "audit_partition_receipts":
+        from smplcache.tuning.spectral import audit_partition_receipts
+
+        return audit_partition_receipts
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [

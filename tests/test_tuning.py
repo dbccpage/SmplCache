@@ -298,10 +298,15 @@ class TestMistakes(unittest.TestCase):
             ),
         )
         applied: list[Candidate] = []
+
+        def _record_apply(c: Candidate) -> Mapping[str, Any]:
+            applied.append(c)
+            return {}
+
         summary = loop.run_once(
             {"result": plain},
             {"day": day, "materialized": frozenset(NAMES)},
-            apply=lambda c: (applied.append(c), {})[1],
+            apply=_record_apply,
             run_label="run-1",
         )
         self.assertGreaterEqual(summary.needs_human, 2)
@@ -886,6 +891,11 @@ class TestMutations(unittest.TestCase):
         doc_text = mutations_doc.read_text(encoding="utf-8")
         for token in forbidden_tokens:
             self.assertNotIn(token, doc_text, f"{token} found in {mutations_doc}")
+
+        self.assertEqual(tuning_pkg.engine_sha256(), tuning_pkg.ENGINE_SHA256)
+        self.assertTrue(callable(tuning_pkg.audit_partition_receipts))
+        self.assertTrue(callable(tuning_pkg.audit_config_receipts))
+        self.assertTrue(callable(tuning_pkg.audit_bandit_receipts))
 
 
 def test_bandit_and_engine_mutations_g1_through_g8_and_e1_e3_audits() -> None:

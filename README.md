@@ -187,7 +187,7 @@ In accordance with the project Claim Hygiene Rule:
 1. **What It Supports:** Supports boundary-quotient certification, certified in-place arithmetic repair for admitted SPJA single-block aggregates, bounded-window `MIN`/`MAX` maintenance, capacity-bounded join tracking under Zipfian skew, and functional dependency 3NF/BCNF schema normalization checked by Tableau Chase.
 2. **What It Does Not Support:** Does not claim support for arbitrary unconstrained SQL (e.g., recursive CTEs, window functions, non-deterministic expressions), does not eliminate physical memory bounds for unbounded cardinality, and confers no operational execution authority (`AuthorityEffect: None`).
 3. **Narrowest Defensible Claim:** Within its declared single-block SPJA equijoin SQL fragment and given complete before-and-after CDC row images, SmplCache identifies repairable state transitions, maintains aggregate sufficient statistics and, for joins, auxiliary row/index state, and deterministically falls back to certified invalidation whenever evidence is absent or capacity bounds are exceeded.
-4. **Next Test Needed:** Multi-node CDC lease handoff and partition failover benchmarks under concurrent transactional workloads.
+4. **Next Test Needed:** In-process Hypothesis fuzzing over capacity-bounded `JoinAuxState` (`max_total_rows` and `max_tombstones`) eviction and rebuild cycles under interleaved multi-table WAL `BEGIN`/`COMMIT`/`ROLLBACK` streams against the in-memory SQLite trigger oracle.
 
 ---
 

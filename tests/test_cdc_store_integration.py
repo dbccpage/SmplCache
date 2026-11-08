@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from decimal import Decimal
 import json
 import sqlite3
+from typing import Any
 from unittest.mock import patch
 
+from hypothesis import given, settings, strategies as st
 import pytest
 
 from smplcache import (
@@ -16,18 +19,22 @@ from smplcache import (
     Decision,
     DecisionKind,
     InMemoryStoreAdapter,
+    JoinAuxState,
     PostgresLogicalStreamDecoder,
     Predicate,
     QueryShape,
     RedisStoreAdapter,
     RegisteredShapesRegistry,
     StoreApplicationError,
+    WalStreamProcessor,
     WriteEvent,
+    adapt_wal_payload,
     certify_event,
     certify_join_event,
     check_cdc_evidence,
     parse_join_sql,
     process_event,
+    rebuild_join_cache,
 )
 
 
@@ -978,3 +985,555 @@ def test_aggregate_transition_matrix_preserve_repair_and_zero_group_eviction() -
     )
     assert d3.kind == DecisionKind.INVALIDATE
     assert d3.reason == "missing_aggregate_state"
+
+
+def test_interleaved_repopulation_between_delete_and_readback_raises_without_receipt() -> (
+    None
+):
+    """
+    In-process race simulation (no external Redis cluster required): if a
+    concurrent writer repopulates the cache key after `delete(key)` succeeds
+    but before the post-eviction readback `get(key)` completes, both
+    `InMemoryStoreAdapter` and `RedisStoreAdapter` raise `StoreApplicationError`
+    and record no success receipt.
+    """
+    cert = Certificate(
+        shape="paid_orders_sum",
+        event_id="evt_interleaved_race",
+        relation="orders",
+        decision_kind=DecisionKind.INVALIDATE,
+        reason_code="predicate_transition",
+    )
+    decision = Decision.invalidate("predicate_transition", cert)
+
+    # 1. InMemoryStoreAdapter: simulate interleaved writer repopulating key right after delete
+    mem_store = InMemoryStoreAdapter()
+    mem_store.set("paid_orders_sum", {"10": 50})
+    orig_delete = mem_store.delete
+
+    def _delete_then_concurrent_repopulate(k: str) -> bool:
+        removed = orig_delete(k)
+        mem_store.set(k, {"10": 999})  # interleaved writer repopulates stale/new value
+        return removed
+
+    with patch.object(
+        mem_store, "delete", side_effect=_delete_then_concurrent_repopulate
+    ):
+        with pytest.raises(StoreApplicationError, match="remains after eviction"):
+            mem_store.apply_certified_decision("paid_orders_sum", decision)
+    assert mem_store.get_certificates() == []
+
+    # 2. RedisStoreAdapter with in-process fake client: delete removes key, then
+    # concurrent writer repopulates before readback `get(key)` runs
+    client = _FakeRedisClient()
+    client.data["paid_orders_sum"] = json.dumps({"10": 50})
+    redis_store = RedisStoreAdapter(client)
+
+    def _redis_delete_then_repopulate(k: str) -> int:
+        client.data.pop(k, None)
+        client.data[k] = json.dumps({"10": 999})
+        return 1
+
+    with patch.object(client, "delete", side_effect=_redis_delete_then_repopulate):
+        with pytest.raises(StoreApplicationError, match="remains after eviction"):
+            redis_store.apply_certified_decision("paid_orders_sum", decision)
+    assert "smpl:cert:paid_orders_sum:evt_interleaved_race" not in client.data
+
+
+# ---------------------------------------------------------------------------
+# 5. Hypothesis Fuzzing: Multi-Table Join WAL Transactions & SQLite Trigger Oracle
+# ---------------------------------------------------------------------------
+
+_TX_OP_STRATEGY = st.fixed_dictionaries(
+    {
+        "target": st.sampled_from(
+            [
+                "insert_order",
+                "update_order_amount",
+                "update_order_status",
+                "update_order_memo",
+                "delete_order",
+                "update_customer_tier",
+                "update_customer_notes",
+                "insert_audit",
+            ]
+        ),
+        "order_id": st.integers(min_value=1, max_value=6),
+        "customer_id": st.integers(min_value=1, max_value=3),
+        "amount": st.integers(min_value=5, max_value=150),
+        "status": st.sampled_from(["paid", "pending"]),
+        "tier": st.sampled_from(["gold", "silver", "bronze"]),
+        "note": st.sampled_from(["n1", "n2", "n3"]),
+    }
+)
+
+_TX_BATCH_STRATEGY = st.lists(
+    st.fixed_dictionaries(
+        {
+            "commit": st.booleans(),
+            "ops": st.lists(_TX_OP_STRATEGY, min_size=1, max_size=3),
+        }
+    ),
+    min_size=1,
+    max_size=8,
+)
+
+
+def _setup_sqlite_trigger_cdc_oracle() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE customers (
+            id INTEGER PRIMARY KEY,
+            tier TEXT NOT NULL,
+            notes TEXT NOT NULL
+        );
+        CREATE TABLE orders (
+            id INTEGER PRIMARY KEY,
+            customer_id INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            memo TEXT NOT NULL
+        );
+        CREATE TABLE audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            msg TEXT NOT NULL
+        );
+        CREATE TABLE _cdc_outbox (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            relation TEXT NOT NULL,
+            op TEXT NOT NULL,
+            old_json TEXT,
+            new_json TEXT
+        );
+
+        CREATE TRIGGER trg_customers_ai AFTER INSERT ON customers BEGIN
+            INSERT INTO _cdc_outbox(relation, op, old_json, new_json)
+            VALUES ('customers', 'c', NULL,
+                json_object('id', NEW.id, 'tier', NEW.tier, 'notes', NEW.notes));
+        END;
+        CREATE TRIGGER trg_customers_au AFTER UPDATE ON customers BEGIN
+            INSERT INTO _cdc_outbox(relation, op, old_json, new_json)
+            VALUES ('customers', 'u',
+                json_object('id', OLD.id, 'tier', OLD.tier, 'notes', OLD.notes),
+                json_object('id', NEW.id, 'tier', NEW.tier, 'notes', NEW.notes));
+        END;
+        CREATE TRIGGER trg_customers_ad AFTER DELETE ON customers BEGIN
+            INSERT INTO _cdc_outbox(relation, op, old_json, new_json)
+            VALUES ('customers', 'd',
+                json_object('id', OLD.id, 'tier', OLD.tier, 'notes', OLD.notes), NULL);
+        END;
+
+        CREATE TRIGGER trg_orders_ai AFTER INSERT ON orders BEGIN
+            INSERT INTO _cdc_outbox(relation, op, old_json, new_json)
+            VALUES ('orders', 'c', NULL,
+                json_object('id', NEW.id, 'customer_id', NEW.customer_id,
+                            'status', NEW.status, 'amount', NEW.amount, 'memo', NEW.memo));
+        END;
+        CREATE TRIGGER trg_orders_au AFTER UPDATE ON orders BEGIN
+            INSERT INTO _cdc_outbox(relation, op, old_json, new_json)
+            VALUES ('orders', 'u',
+                json_object('id', OLD.id, 'customer_id', OLD.customer_id,
+                            'status', OLD.status, 'amount', OLD.amount, 'memo', OLD.memo),
+                json_object('id', NEW.id, 'customer_id', NEW.customer_id,
+                            'status', NEW.status, 'amount', NEW.amount, 'memo', NEW.memo));
+        END;
+        CREATE TRIGGER trg_orders_ad AFTER DELETE ON orders BEGIN
+            INSERT INTO _cdc_outbox(relation, op, old_json, new_json)
+            VALUES ('orders', 'd',
+                json_object('id', OLD.id, 'customer_id', OLD.customer_id,
+                            'status', OLD.status, 'amount', OLD.amount, 'memo', OLD.memo),
+                NULL);
+        END;
+
+        CREATE TRIGGER trg_audit_ai AFTER INSERT ON audit_log BEGIN
+            INSERT INTO _cdc_outbox(relation, op, old_json, new_json)
+            VALUES ('audit_log', 'c', NULL, json_object('id', NEW.id, 'msg', NEW.msg));
+        END;
+
+        INSERT INTO customers VALUES (1, 'gold', 'init'), (2, 'silver', 'init'), (3, 'bronze', 'init');
+        INSERT INTO orders VALUES
+            (1, 1, 'paid', 100, 'm0'),
+            (2, 2, 'paid', 50, 'm0'),
+            (3, 3, 'pending', 75, 'm0');
+        DELETE FROM _cdc_outbox;
+        """)
+    return conn
+
+
+def _drain_outbox_as_debezium_payloads(
+    conn: sqlite3.Connection, tx_id: str, lsn_Counter: list[int]
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT seq, relation, op, old_json, new_json FROM _cdc_outbox ORDER BY seq"
+    ).fetchall()
+    conn.execute("DELETE FROM _cdc_outbox")
+    payloads: list[dict[str, Any]] = []
+    for r in rows:
+        lsn_Counter[0] += 1
+        lsn_str = f"0/{lsn_Counter[0]:06X}"
+        payloads.append(
+            {
+                "op": r["op"],
+                "source": {"table": r["relation"], "lsn": lsn_str, "txId": tx_id},
+                "transaction": {"id": tx_id},
+                "before": json.loads(r["old_json"]) if r["old_json"] else None,
+                "after": json.loads(r["new_json"]) if r["new_json"] else None,
+            }
+        )
+    return payloads
+
+
+def _query_join_oracle(conn: sqlite3.Connection, sql: str) -> dict[Any, Decimal]:
+    rows = conn.execute(sql).fetchall()
+    return {r[0]: Decimal(r[1]) for r in rows if r[1] is not None}
+
+
+@settings(max_examples=35, deadline=None)
+@given(tx_batches=_TX_BATCH_STRATEGY)
+def test_hypothesis_join_wal_tx_interleaving_and_registry_sqlite_oracle(
+    tx_batches: list[dict[str, Any]],
+) -> None:
+    """
+    In-process Hypothesis property test:
+    1. Executes multi-statement transactions (`BEGIN` / `COMMIT` / `ROLLBACK`)
+       against an in-memory SQLite database instrumented with row-level CDC
+       triggers (`_cdc_outbox`) across `customers`, `orders`, and `audit_log`.
+    2. Streams the resulting WAL envelopes through `WalStreamProcessor` for a
+       `MultiTableJoinShape` (`orders JOIN customers`) and verifies that
+       incremental join repair + `ROLLBACK` discard + rebuild callbacks match
+       the live SQLite query after every transaction.
+    3. Simultaneously applies committed `WriteEvent`s through
+       `RegisteredShapesRegistry` (housing both the join shape and single-table
+       `paid_orders_sum` shape) and checks that `PRESERVE` retains exact SQLite
+       parity while `INVALIDATE` evicts the store entry and records detached
+       receipts matching `decision_counts`.
+    """
+    conn = _setup_sqlite_trigger_cdc_oracle()
+    join_sql = (
+        "SELECT customers.tier, SUM(orders.amount) "
+        "FROM orders JOIN customers ON orders.customer_id = customers.id "
+        "WHERE orders.status = 'paid' "
+        "GROUP BY customers.tier"
+    )
+    single_sql = (
+        "SELECT customer_id, SUM(amount) "
+        "FROM orders WHERE status = 'paid' "
+        "GROUP BY customer_id"
+    )
+
+    join_res = parse_join_sql(join_sql, name="tier_paid_revenue")
+    assert join_res.is_supported and join_res.shape is not None
+    join_shape = join_res.shape
+    single_shape = _orders_shape()
+
+    def _snapshot_tables() -> dict[str, list[dict[str, Any]]]:
+        return {
+            "customers": [
+                dict(r) for r in conn.execute("SELECT * FROM customers").fetchall()
+            ],
+            "orders": [
+                dict(r) for r in conn.execute("SELECT * FROM orders").fetchall()
+            ],
+        }
+
+    def _rebuild_join_state() -> tuple[AggregateCache, JoinAuxState]:
+        tables = _snapshot_tables()
+        new_aux = JoinAuxState.from_tables(join_shape, tables)
+        new_cache = rebuild_join_cache(join_shape, tables, aux_state=new_aux)
+        return new_cache, new_aux
+
+    cache, aux_state = _rebuild_join_state()
+    wal_proc = WalStreamProcessor(shape=join_shape, aux_state=aux_state)
+
+    registry = RegisteredShapesRegistry()
+    registry.register_shape(join_shape)
+    registry.register_shape(single_shape)
+    registry.store.set(
+        join_shape.name,
+        {k: int(v) for k, v in _query_join_oracle(conn, join_sql).items()},
+    )
+    registry.store.set(
+        single_shape.name,
+        {k: int(v) for k, v in _query_join_oracle(conn, single_sql).items()},
+    )
+
+    lsn_counter = [100]
+
+    for tx_idx, tx in enumerate(tx_batches):
+        tx_id = f"tx_{tx_idx}"
+        lsn_counter[0] += 1
+        begin_lsn = f"0/{lsn_counter[0]:06X}"
+
+        conn.execute(f"SAVEPOINT sp_{tx_idx}")
+        for op in tx["ops"]:
+            target = op["target"]
+            oid = op["order_id"]
+            cid = op["customer_id"]
+            if target == "insert_order":
+                conn.execute(
+                    "INSERT OR REPLACE INTO orders VALUES (?, ?, ?, ?, ?)",
+                    (oid, cid, op["status"], op["amount"], op["note"]),
+                )
+            elif target == "update_order_amount":
+                conn.execute(
+                    "UPDATE orders SET amount = ? WHERE id = ?",
+                    (op["amount"], oid),
+                )
+            elif target == "update_order_status":
+                conn.execute(
+                    "UPDATE orders SET status = ? WHERE id = ?",
+                    (op["status"], oid),
+                )
+            elif target == "update_order_memo":
+                conn.execute(
+                    "UPDATE orders SET memo = ? WHERE id = ?",
+                    (op["note"], oid),
+                )
+            elif target == "delete_order":
+                conn.execute("DELETE FROM orders WHERE id = ?", (oid,))
+            elif target == "update_customer_tier":
+                conn.execute(
+                    "UPDATE customers SET tier = ? WHERE id = ?",
+                    (op["tier"], cid),
+                )
+            elif target == "update_customer_notes":
+                conn.execute(
+                    "UPDATE customers SET notes = ? WHERE id = ?",
+                    (op["note"], cid),
+                )
+            elif target == "insert_audit":
+                conn.execute(
+                    "INSERT INTO audit_log(msg) VALUES (?)",
+                    (op["note"],),
+                )
+
+        dml_payloads = _drain_outbox_as_debezium_payloads(conn, tx_id, lsn_counter)
+
+        # Feed BEGIN and buffered DML records into WalStreamProcessor
+        decs_begin, cache = wal_proc.ingest(
+            {"status": "BEGIN", "id": tx_id, "lsn": begin_lsn},
+            cache,
+            on_invalidate=_rebuild_join_state,
+        )
+        assert decs_begin == []
+
+        for p in dml_payloads:
+            decs_mid, cache = wal_proc.ingest(
+                p, cache, on_invalidate=_rebuild_join_state
+            )
+            assert decs_mid == []
+
+        lsn_counter[0] += 1
+        end_lsn = f"0/{lsn_counter[0]:06X}"
+
+        if tx["commit"]:
+            conn.execute(f"RELEASE SAVEPOINT sp_{tx_idx}")
+            decs_end, cache = wal_proc.ingest(
+                {
+                    "status": "COMMIT",
+                    "id": tx_id,
+                    "lsn": end_lsn,
+                    "event_count": len(dml_payloads),
+                },
+                cache,
+                on_invalidate=_rebuild_join_state,
+            )
+            assert len(decs_end) == max(1, len(dml_payloads))
+
+            # Apply committed events to RegisteredShapesRegistry and check store state
+            for p in dml_payloads:
+                write_evt = adapt_wal_payload(p)
+                reg_results = registry.process_write_event(write_evt)
+                for res in reg_results:
+                    s_name = res["shape"]
+                    if res["decision"] in ("invalidate", "unsupported"):
+                        assert registry.store.get(s_name) is None
+                        # Repopulate store from SQLite oracle after eviction
+                        oracle_sql = (
+                            join_sql if s_name == join_shape.name else single_sql
+                        )
+                        registry.store.set(
+                            s_name,
+                            {
+                                k: int(v)
+                                for k, v in _query_join_oracle(conn, oracle_sql).items()
+                            },
+                        )
+        else:
+            conn.execute(f"ROLLBACK TO SAVEPOINT sp_{tx_idx}")
+            conn.execute(f"RELEASE SAVEPOINT sp_{tx_idx}")
+            conn.execute("DELETE FROM _cdc_outbox")
+            decs_rb, cache = wal_proc.ingest(
+                {"status": "ROLLBACK", "id": tx_id, "lsn": end_lsn},
+                cache,
+                on_invalidate=_rebuild_join_state,
+            )
+            assert len(decs_rb) == 1
+            assert decs_rb[0].kind == DecisionKind.PRESERVE
+            assert decs_rb[0].reason == "transaction_rollback"
+
+        # After every COMMIT or ROLLBACK:
+        # 1. WalStreamProcessor's incremental join AggregateCache matches SQLite oracle
+        expected_join = _query_join_oracle(conn, join_sql)
+        assert cache.values == expected_join
+
+        # 2. RegisteredShapesRegistry store entries match SQLite oracle
+        assert registry.store.get(join_shape.name) == {
+            k: int(v) for k, v in expected_join.items()
+        }
+        expected_single = _query_join_oracle(conn, single_sql)
+        assert registry.store.get(single_shape.name) == {
+            k: int(v) for k, v in expected_single.items()
+        }
+
+    # Finalize stream and verify receipt count invariant
+    decs_fin, cache = wal_proc.finalize(cache, on_invalidate=_rebuild_join_state)
+    assert decs_fin == []
+    assert len(registry.store.get_certificates()) == sum(
+        registry.decision_counts.values()
+    )
+    conn.close()
+
+
+@settings(max_examples=30, deadline=None)
+@given(tx_batches=_TX_BATCH_STRATEGY)
+def test_hypothesis_bounded_join_aux_eviction_and_wal_tx_rebuild_oracle(
+    tx_batches: list[dict[str, Any]],
+) -> None:
+    """
+    In-process Hypothesis property test under tight auxiliary capacity bounds
+    (`max_total_rows=5, max_tombstones=2`): when multi-table WAL transactions
+    exceed `JoinAuxState` row or tombstone capacity and trigger fail-closed
+    invalidation (`evicted_join_auxiliary_key` / `tombstone_capacity_exceeded`),
+    `WalStreamProcessor`'s `on_invalidate` rebuild callback restores `cache` and
+    `aux_state` so the maintained aggregate matches the SQLite oracle after
+    every committed or rolled-back transaction.
+    """
+    conn = _setup_sqlite_trigger_cdc_oracle()
+    join_sql = (
+        "SELECT customers.tier, SUM(orders.amount) "
+        "FROM orders JOIN customers ON orders.customer_id = customers.id "
+        "WHERE orders.status = 'paid' "
+        "GROUP BY customers.tier"
+    )
+    join_res = parse_join_sql(join_sql, name="tier_paid_revenue_bounded")
+    assert join_res.is_supported and join_res.shape is not None
+    join_shape = join_res.shape
+
+    def _snapshot_tables() -> dict[str, list[dict[str, Any]]]:
+        return {
+            "customers": [
+                dict(r) for r in conn.execute("SELECT * FROM customers").fetchall()
+            ],
+            "orders": [
+                dict(r) for r in conn.execute("SELECT * FROM orders").fetchall()
+            ],
+        }
+
+    def _rebuild_bounded_join_state() -> tuple[AggregateCache, JoinAuxState]:
+        tables = _snapshot_tables()
+        # Seed full cache from SQLite tables, then bound aux_state for subsequent streaming
+        full_cache = rebuild_join_cache(join_shape, tables)
+        bounded_aux = JoinAuxState.from_tables(
+            join_shape,
+            tables,
+            max_total_rows=5,
+            max_tombstones=2,
+            eviction_policy="wtinylfu",
+        )
+        return full_cache, bounded_aux
+
+    cache, aux_state = _rebuild_bounded_join_state()
+    wal_proc = WalStreamProcessor(shape=join_shape, aux_state=aux_state)
+    lsn_counter = [500]
+
+    for tx_idx, tx in enumerate(tx_batches):
+        tx_id = f"btx_{tx_idx}"
+        lsn_counter[0] += 1
+        begin_lsn = f"0/{lsn_counter[0]:06X}"
+
+        conn.execute(f"SAVEPOINT bsp_{tx_idx}")
+        for op in tx["ops"]:
+            target = op["target"]
+            oid = op["order_id"]
+            cid = op["customer_id"]
+            if target == "insert_order":
+                conn.execute(
+                    "INSERT OR REPLACE INTO orders VALUES (?, ?, ?, ?, ?)",
+                    (oid, cid, op["status"], op["amount"], op["note"]),
+                )
+            elif target == "update_order_amount":
+                conn.execute(
+                    "UPDATE orders SET amount = ? WHERE id = ?",
+                    (op["amount"], oid),
+                )
+            elif target == "update_order_status":
+                conn.execute(
+                    "UPDATE orders SET status = ? WHERE id = ?",
+                    (op["status"], oid),
+                )
+            elif target == "update_order_memo":
+                conn.execute(
+                    "UPDATE orders SET memo = ? WHERE id = ?",
+                    (op["note"], oid),
+                )
+            elif target == "delete_order":
+                conn.execute("DELETE FROM orders WHERE id = ?", (oid,))
+            elif target == "update_customer_tier":
+                conn.execute(
+                    "UPDATE customers SET tier = ? WHERE id = ?",
+                    (op["tier"], cid),
+                )
+            elif target == "update_customer_notes":
+                conn.execute(
+                    "UPDATE customers SET notes = ? WHERE id = ?",
+                    (op["note"], cid),
+                )
+            elif target == "insert_audit":
+                conn.execute(
+                    "INSERT INTO audit_log(msg) VALUES (?)",
+                    (op["note"],),
+                )
+
+        dml_payloads = _drain_outbox_as_debezium_payloads(conn, tx_id, lsn_counter)
+
+        _, cache = wal_proc.ingest(
+            {"status": "BEGIN", "id": tx_id, "lsn": begin_lsn},
+            cache,
+            on_invalidate=_rebuild_bounded_join_state,
+        )
+        for p in dml_payloads:
+            _, cache = wal_proc.ingest(
+                p, cache, on_invalidate=_rebuild_bounded_join_state
+            )
+
+        lsn_counter[0] += 1
+        end_lsn = f"0/{lsn_counter[0]:06X}"
+        if tx["commit"]:
+            conn.execute(f"RELEASE SAVEPOINT bsp_{tx_idx}")
+            _, cache = wal_proc.ingest(
+                {
+                    "status": "COMMIT",
+                    "id": tx_id,
+                    "lsn": end_lsn,
+                    "event_count": len(dml_payloads),
+                },
+                cache,
+                on_invalidate=_rebuild_bounded_join_state,
+            )
+        else:
+            conn.execute(f"ROLLBACK TO SAVEPOINT bsp_{tx_idx}")
+            conn.execute(f"RELEASE SAVEPOINT bsp_{tx_idx}")
+            conn.execute("DELETE FROM _cdc_outbox")
+            _, cache = wal_proc.ingest(
+                {"status": "ROLLBACK", "id": tx_id, "lsn": end_lsn},
+                cache,
+                on_invalidate=_rebuild_bounded_join_state,
+            )
+
+        assert cache.values == _query_join_oracle(conn, join_sql)
+        assert wal_proc.aux_state is not None
+        assert wal_proc.aux_state.total_rows() <= 5
+
+    conn.close()

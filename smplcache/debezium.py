@@ -1151,6 +1151,10 @@ def _decode_wal2json_v1_change(
     change: dict[str, Any],
     idx: int,
     default_lsn: str | None = None,
+    *,
+    replica_identity_full: bool = False,
+    complete_relations: Iterable[str] = (),
+    numeric_cols: Iterable[str] = (),
 ) -> WriteEvent:
     operation = _cdc_operation(change.get("kind", change.get("action")))
     if (
@@ -1179,19 +1183,56 @@ def _decode_wal2json_v1_change(
     if operation == "DELETE" and new:
         raise ValueError("DELETE cannot carry a new image")
 
+    num_set = frozenset(str(c).lower() for c in numeric_cols)
+    col_types: dict[str, str] = {}
+    if isinstance(change.get("columnnames"), list) and isinstance(
+        change.get("columntypes"), list
+    ):
+        for cn, ct in zip(change["columnnames"], change["columntypes"]):
+            if isinstance(cn, str) and isinstance(ct, str) and cn and ct:
+                col_types[cn.lower()] = ct.lower()
+    if num_set or col_types:
+        old = {
+            k: _coerce_wal_value(
+                str(k).lower(), v, col_types.get(str(k).lower()), num_set
+            )
+            for k, v in old.items()
+        }
+        new = {
+            k: _coerce_wal_value(
+                str(k).lower(), v, col_types.get(str(k).lower()), num_set
+            )
+            for k, v in new.items()
+        }
+
+    comp_rels = {normalize_relation(r) for r in complete_relations if str(r).strip()}
+    rel_norm = normalize_relation(table)
+    is_complete = bool(replica_identity_full or (rel_norm and rel_norm in comp_rels))
+    old_complete = is_complete and (operation == "INSERT" or bool(old))
+    new_complete = is_complete and (operation == "DELETE" or bool(new))
+    changed_cols = (
+        {
+            k
+            for k in (set(old) | set(new))
+            if not (k in old and k in new and old[k] == new[k])
+        }
+        if (is_complete and operation == "UPDATE" and old and new)
+        else (set(old) | set(new))
+    )
+
     raw_lsn = change.get("nextlsn", change.get("lsn", default_lsn))
     lsn_str = str(raw_lsn) if raw_lsn is not None and str(raw_lsn) != "" else "0"
     return WriteEvent(
         relation=table,
-        changed_cols=set(old) | set(new),
+        changed_cols=changed_cols,
         old=old,
         new=new,
         event_id=f"wal_{lsn_str}_{idx}",
         operation=operation,
         boundary_clock=lsn_str if lsn_str != "0" else None,
-        old_image_complete=False,
-        new_image_complete=False,
-        changed_cols_complete=False,
+        old_image_complete=old_complete,
+        new_image_complete=new_complete,
+        changed_cols_complete=is_complete,
     )
 
 

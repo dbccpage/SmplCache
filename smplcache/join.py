@@ -2436,6 +2436,10 @@ class SharedJoinAuxPool:
             )
             for s in self.shapes
         }
+        self._active_tx_id: str | None = None
+        self._tx_buffer: list[Any] = []
+        self.last_boundary_clock: str | None = None
+        self._sequence_clock: int = 0
 
     @property
     def aux(self) -> JoinAuxState:
@@ -2515,10 +2519,20 @@ class SharedJoinAuxPool:
                     else:
                         any_full_mutation = True
             elif dec.kind == DecisionKind.REPAIR:
+                if not self.caches[s.name]._from_rows:
+                    inv_dec = Decision.invalidate(
+                        "missing_aggregate_state", dec.certificate
+                    )
+                    decisions[s.name] = inv_dec
+                    self.invalidated_queries.add(s.name)
+                    any_invalidated = True
+                    continue
                 try:
                     precomputed = getattr(dec.certificate, "_precomputed_deltas", None)
                     if precomputed is not None:
-                        old_contribs, new_contribs, _, _ = precomputed
+                        old_contribs, new_contribs, _, accessed_log = precomputed
+                        for acc_rel, acc_pk in accessed_log:
+                            self.aux_state.record_access(acc_rel, acc_pk)
                     else:
                         old_contribs, new_contribs, _ = _compute_join_event_deltas(
                             s,
@@ -2527,7 +2541,7 @@ class SharedJoinAuxPool:
                             old_map,
                             new_map,
                             self.aux_state,
-                            record_access=False,
+                            record_access=True,
                         )
                     _apply_contribs_to_cache(
                         s, self.caches[s.name], old_contribs, new_contribs
@@ -2610,6 +2624,297 @@ class SharedJoinAuxPool:
                 self.caches[s.name] = rebuild_join_cache(
                     s, tables, primary_keys=self.primary_keys, aux_state=seed_aux
                 )
+
+    def _advance_boundary_clock(self, candidate: str | None = None) -> str:
+        self._sequence_clock += 1
+        clock = (
+            str(candidate)
+            if candidate is not None and str(candidate)
+            else f"seq:{self._sequence_clock}"
+        )
+        self.last_boundary_clock = clock
+        return clock
+
+    def _make_pool_tx_decisions(
+        self,
+        kind: DecisionKind,
+        reason: str,
+        tx_id: str | None,
+        lsn: str | None = None,
+    ) -> dict[str, list[Decision]]:
+        clock = self._advance_boundary_clock(lsn or tx_id)
+        out: dict[str, list[Decision]] = {}
+        for s in self.shapes:
+            cert = Certificate(
+                shape=s.name,
+                event_id=str(tx_id or "tx_boundary"),
+                relation=normalize_relation(s.base_relation) or s.base_relation,
+                decision_kind=kind,
+                reason_code=reason,
+                boundary_clock=clock,
+            )
+            if kind == DecisionKind.INVALIDATE:
+                self.invalidated_queries.add(s.name)
+                out[s.name] = [Decision.invalidate(reason, cert)]
+            else:
+                out[s.name] = [Decision.preserve(reason, cert)]
+        return out
+
+    def ingest_wal(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        on_invalidate: (
+            Callable[[], Mapping[str, Sequence[Mapping[str, Any]]]] | None
+        ) = None,
+        toast_placeholder: str = "__debezium_unavailable_value",
+        numeric_cols: Iterable[str] = (),
+        strict_transactions: bool = False,
+    ) -> dict[str, list[Decision]]:
+        """
+        Ingest a single WAL/CDC record (`BEGIN`, `COMMIT`, `ROLLBACK`, `DATA`,
+        or `SCHEMA_CHANGE`) across all concurrent `MultiTableJoinShape` queries
+        sharing this `SharedJoinAuxPool`.
+
+        While inside an open `BEGIN ...` transaction, DML records are buffered
+        until `COMMIT` (or discarded on `ROLLBACK`). On `COMMIT`, buffered
+        events are certified and applied in order across all queries in the pool,
+        and if any query was invalidated during the transaction, `on_invalidate`
+        is invoked once at the transaction boundary with `only_invalidated=True`
+        so queries that repaired in place retain their cached aggregates.
+        """
+        from smplcache.debezium import parse_wal_record
+
+        rec = parse_wal_record(
+            payload,
+            toast_placeholder=toast_placeholder,
+            numeric_cols=numeric_cols,
+        )
+
+        if rec.record_kind == "BEGIN":
+            if self._active_tx_id is not None:
+                self._tx_buffer.clear()
+                self._active_tx_id = None
+                out = self._make_pool_tx_decisions(
+                    DecisionKind.INVALIDATE,
+                    "transaction_boundary_violation",
+                    rec.tx_id,
+                    rec.lsn,
+                )
+                if on_invalidate is not None:
+                    self.rebuild(
+                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
+                    )
+                return out
+            self._advance_boundary_clock(rec.lsn or rec.tx_id)
+            self._active_tx_id = rec.tx_id or "__anonymous_tx__"
+            self._tx_buffer = []
+            return {s.name: [] for s in self.shapes}
+
+        if rec.record_kind == "ROLLBACK":
+            if self._active_tx_id is None:
+                if strict_transactions:
+                    out = self._make_pool_tx_decisions(
+                        DecisionKind.INVALIDATE,
+                        "transaction_boundary_violation",
+                        rec.tx_id,
+                        rec.lsn,
+                    )
+                    if on_invalidate is not None:
+                        self.rebuild(
+                            on_invalidate(),
+                            preserve_telemetry=True,
+                            only_invalidated=True,
+                        )
+                    return out
+                return self._make_pool_tx_decisions(
+                    DecisionKind.PRESERVE,
+                    "transaction_rollback",
+                    rec.tx_id,
+                    rec.lsn,
+                )
+            if (
+                rec.tx_id is not None
+                and self._active_tx_id != "__anonymous_tx__"
+                and rec.tx_id != self._active_tx_id
+            ):
+                self._tx_buffer.clear()
+                self._active_tx_id = None
+                out = self._make_pool_tx_decisions(
+                    DecisionKind.INVALIDATE,
+                    "transaction_boundary_violation",
+                    rec.tx_id,
+                    rec.lsn,
+                )
+                if on_invalidate is not None:
+                    self.rebuild(
+                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
+                    )
+                return out
+            self._tx_buffer.clear()
+            self._active_tx_id = None
+            return self._make_pool_tx_decisions(
+                DecisionKind.PRESERVE,
+                "transaction_rollback",
+                rec.tx_id,
+                rec.lsn,
+            )
+
+        if rec.record_kind == "COMMIT":
+            if (
+                self._active_tx_id is None
+                or (
+                    rec.tx_id is not None
+                    and self._active_tx_id != "__anonymous_tx__"
+                    and rec.tx_id != self._active_tx_id
+                )
+                or (
+                    rec.expected_event_count is not None
+                    and rec.expected_event_count != len(self._tx_buffer)
+                )
+            ):
+                self._tx_buffer.clear()
+                self._active_tx_id = None
+                out = self._make_pool_tx_decisions(
+                    DecisionKind.INVALIDATE,
+                    "transaction_boundary_violation",
+                    rec.tx_id,
+                    rec.lsn,
+                )
+                if on_invalidate is not None:
+                    self.rebuild(
+                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
+                    )
+                return out
+
+            buffered = list(self._tx_buffer)
+            self._tx_buffer.clear()
+            self._active_tx_id = None
+
+            if not buffered:
+                return self._make_pool_tx_decisions(
+                    DecisionKind.PRESERVE,
+                    "empty_transaction",
+                    rec.tx_id,
+                    rec.lsn,
+                )
+
+            per_shape_decs: dict[str, list[Decision]] = {
+                s.name: [] for s in self.shapes
+            }
+            for item in buffered:
+                assert item.event is not None
+                item_clock = self._advance_boundary_clock(
+                    item.lsn
+                    or item.event.boundary_clock
+                    or (
+                        str(item.event.event_id)
+                        if item.event.event_id is not None
+                        else None
+                    )
+                    or item.tx_id
+                )
+                step_decs = self.process_event(item.event, on_invalidate=None)
+                for s_name, d in step_decs.items():
+                    d.certificate.boundary_clock = item_clock
+                    per_shape_decs[s_name].append(d)
+
+            if rec.lsn is not None:
+                commit_clock = self._advance_boundary_clock(rec.lsn)
+                for s_name, d_list in per_shape_decs.items():
+                    if d_list:
+                        d_list[-1].certificate.boundary_clock = commit_clock
+
+            if self.invalidated_queries and on_invalidate is not None:
+                live_tables = on_invalidate()
+                self.rebuild(
+                    live_tables, preserve_telemetry=True, only_invalidated=True
+                )
+
+            return per_shape_decs
+
+        # DATA or SCHEMA_CHANGE record
+        if self._active_tx_id is not None:
+            if (
+                rec.tx_id is not None
+                and self._active_tx_id != "__anonymous_tx__"
+                and rec.tx_id != self._active_tx_id
+            ):
+                self._tx_buffer.clear()
+                self._active_tx_id = None
+                out = self._make_pool_tx_decisions(
+                    DecisionKind.INVALIDATE,
+                    "transaction_boundary_violation",
+                    rec.tx_id,
+                    rec.lsn,
+                )
+                if on_invalidate is not None:
+                    self.rebuild(
+                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
+                    )
+                return out
+            self._tx_buffer.append(rec)
+            return {s.name: [] for s in self.shapes}
+
+        if strict_transactions:
+            out = self._make_pool_tx_decisions(
+                DecisionKind.INVALIDATE,
+                "transaction_boundary_violation",
+                rec.tx_id,
+                rec.lsn,
+            )
+            if on_invalidate is not None:
+                self.rebuild(
+                    on_invalidate(), preserve_telemetry=True, only_invalidated=True
+                )
+            return out
+
+        assert rec.event is not None
+        rec_clock = self._advance_boundary_clock(
+            rec.lsn
+            or rec.event.boundary_clock
+            or (str(rec.event.event_id) if rec.event.event_id is not None else None)
+            or rec.tx_id
+        )
+        step_decs = self.process_event(rec.event, on_invalidate=on_invalidate)
+        for d in step_decs.values():
+            d.certificate.boundary_clock = rec_clock
+        return {s_name: [d] for s_name, d in step_decs.items()}
+
+    def finalize_wal(
+        self,
+        *,
+        on_invalidate: (
+            Callable[[], Mapping[str, Sequence[Mapping[str, Any]]]] | None
+        ) = None,
+        strict_transactions: bool = False,
+    ) -> dict[str, list[Decision]]:
+        """
+        Finalize a WAL stream on this `SharedJoinAuxPool`, discarding or
+        invalidating any dangling uncommitted transaction according to
+        `strict_transactions`.
+        """
+        if self._active_tx_id is None:
+            return {s.name: [] for s in self.shapes}
+        dangling_tx = self._active_tx_id
+        self._tx_buffer.clear()
+        self._active_tx_id = None
+        if strict_transactions:
+            out = self._make_pool_tx_decisions(
+                DecisionKind.INVALIDATE,
+                "transaction_boundary_violation",
+                dangling_tx,
+            )
+            if on_invalidate is not None:
+                self.rebuild(
+                    on_invalidate(), preserve_telemetry=True, only_invalidated=True
+                )
+            return out
+        return self._make_pool_tx_decisions(
+            DecisionKind.PRESERVE,
+            "uncommitted_transaction_discarded",
+            dangling_tx,
+        )
 
 
 MultiQueryJoinCacheManager = SharedJoinAuxPool

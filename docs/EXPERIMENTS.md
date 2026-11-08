@@ -162,7 +162,7 @@ always `needs_human`.
 | suggestion | evidence (counterfactual replay) | verdict | authorization |
 | --- | --- | --- | --- |
 | `ALTER TABLE customers REPLICA IDENTITY FULL` (296 invalidations on 3 shapes lacked before-images of credit, region, tier) | rereads 293 -> **0**, db reads 378 -> **85**, oracle mismatches 0 | supported | needs human |
-| admit `max_amount_by_region` with `SortedMultisetExtremumCache` | 74 database reads could become hits; not replayable without the auxiliary state | underdetermined | needs human |
+| admit `max_amount_by_region` with `SortedMultisetExtremumCache` (`min_max_window_k = 16`) | 74 uncached reads replayed with top-$K$ auxiliary window (`k = 16`), oracle mismatches 0 | supported | needs human |
 
 **Verdict: keep.** This is the largest effect in the whole study (a 4.4x cut
 in database reads) and it is a one-line change on the source database, found

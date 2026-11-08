@@ -35,9 +35,13 @@ __all__ = [
 ]
 
 
-def effective_certificate(decision: Decision) -> Certificate:
-    """The certificate a store without a repair executor actually applies."""
-    return _canonical._effective_certificate(decision)
+def effective_certificate(
+    decision: Decision, *, has_repaired_value: bool = False
+) -> Certificate:
+    """The certificate a store adapter actually applies."""
+    return _canonical._effective_certificate(
+        decision, has_repaired_value=has_repaired_value
+    )
 
 
 def certificate_json(cert: Certificate) -> Dict[str, Any]:
@@ -58,8 +62,12 @@ class InMemoryStoreAdapter(_canonical.InMemoryStoreAdapter):
         super().__init__(max_certificates=max_certificates)
         self.receipt_log = receipt_log
 
-    def apply_certified_decision(self, key: str, decision: Decision) -> Certificate:
-        cert = super().apply_certified_decision(key, decision)
+    def apply_certified_decision(
+        self, key: str, decision: Decision, *, repaired_value: Any = _canonical._UNSET
+    ) -> Certificate:
+        cert = super().apply_certified_decision(
+            key, decision, repaired_value=repaired_value
+        )
         if self.receipt_log is not None:
             self.receipt_log.append(
                 "applied",
@@ -82,8 +90,12 @@ class RedisStoreAdapter(_canonical.RedisStoreAdapter):
     def receipt_key(key: str, event_id: str) -> str:
         return f"smpl:cert:{key}:{event_id}"
 
-    def apply_certified_decision(self, key: str, decision: Decision) -> Certificate:
-        cert = super().apply_certified_decision(key, decision)
+    def apply_certified_decision(
+        self, key: str, decision: Decision, *, repaired_value: Any = _canonical._UNSET
+    ) -> Certificate:
+        cert = super().apply_certified_decision(
+            key, decision, repaired_value=repaired_value
+        )
         if self.receipt_log is not None:
             self.receipt_log.append(
                 "applied",

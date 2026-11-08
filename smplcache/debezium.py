@@ -11,14 +11,16 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 import json
 import re
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 
 from smplcache.join import (
     JoinAuxState,
+    JoinCacheManager,
     MultiTableJoinShape,
     certify_join_event,
     process_join_event,
 )
+from smplcache.normal_forms import SortedMultisetExtremumCache
 from smplcache.smplcache import (
     AggregateCache,
     Certificate,
@@ -26,6 +28,7 @@ from smplcache.smplcache import (
     DecisionKind,
     QueryShape,
     WriteEvent,
+    _values_equal,
     certify_event,
     normalize_relation,
     process_event,
@@ -179,17 +182,19 @@ def _extract_row_and_toast(
 class WalParsedRecord:
     """
     Normalized representation of a single WAL or Debezium record, which may be
-    a transaction boundary (`BEGIN`, `COMMIT`, `ROLLBACK`), a `SCHEMA_CHANGE`,
+    a transaction boundary (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`,
+    `ROLLBACK_TO_SAVEPOINT`, `RELEASE_SAVEPOINT`), a `SCHEMA_CHANGE`,
     or a `DATA` event (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`).
     """
 
-    record_kind: str  # "BEGIN", "COMMIT", "ROLLBACK", "DATA", "SCHEMA_CHANGE"
+    record_kind: str  # "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "ROLLBACK_TO_SAVEPOINT", "RELEASE_SAVEPOINT", "DATA", "SCHEMA_CHANGE"
     tx_id: str | None = None
     expected_event_count: int | None = None
     event: WriteEvent | None = None
     relation: str = ""
     column_types: dict[str, str] = field(default_factory=dict)
     lsn: str | None = None
+    savepoint_name: str | None = None
 
 
 def parse_wal_record(
@@ -197,9 +202,10 @@ def parse_wal_record(
     *,
     toast_placeholder: str = DEBEZIUM_UNAVAILABLE_VALUE,
     numeric_cols: Iterable[str] = (),
+    complete_relations: Iterable[str] = (),
 ) -> WalParsedRecord:
     """
-    Parse a Debezium envelope/payload or a PostgreSQL `wal2json` v2 / `pgoutput`
+    Parse a Debezium envelope/payload or a PostgreSQL `wal2json` v1 / v2 / `pgoutput`
     message into a `WalParsedRecord`.
     """
     if not isinstance(payload, Mapping):
@@ -233,6 +239,125 @@ def parse_wal_record(
     )
 
     col_types = _extract_debezium_schema_types(schema_block)
+
+    # 0. Savepoint boundaries across Debezium / wal2json / generic transaction messages
+    if "op" not in body:
+        raw_marker = str(
+            body.get("status") or body.get("action") or body.get("kind") or ""
+        ).upper()
+        raw_sp = (
+            body.get("savepoint")
+            if body.get("savepoint") is not None
+            else (
+                body.get("savepoint_name")
+                if body.get("savepoint_name") is not None
+                else (
+                    body.get("sp") if body.get("sp") is not None else body.get("name")
+                )
+            )
+        )
+        sp_name = (
+            str(raw_sp).strip()
+            if raw_sp is not None and str(raw_sp).strip() != ""
+            else None
+        )
+        raw_tx = (
+            body.get("id")
+            if body.get("id") is not None
+            else (
+                body.get("xid")
+                if body.get("xid") is not None
+                else (
+                    body.get("txId")
+                    if body.get("txId") is not None
+                    else body.get("tx_id")
+                )
+            )
+        )
+        sp_tx_id = str(raw_tx) if raw_tx is not None else None
+        raw_sp_lsn = body.get("lsn", body.get("nextlsn", body.get("ts_ms", sp_tx_id)))
+        sp_lsn = str(raw_sp_lsn) if raw_sp_lsn is not None else None
+
+        if raw_marker in ("SAVEPOINT", "SP"):
+            return WalParsedRecord(
+                record_kind="SAVEPOINT",
+                tx_id=sp_tx_id,
+                lsn=sp_lsn,
+                savepoint_name=sp_name,
+            )
+        if raw_marker in (
+            "ROLLBACK_TO_SAVEPOINT",
+            "ROLLBACK TO SAVEPOINT",
+            "RB_SP",
+        ) or (
+            raw_marker in ("ROLLBACK", "R", "ABORT")
+            and body.get("savepoint") is not None
+            and str(body.get("savepoint")).strip() != ""
+        ):
+            return WalParsedRecord(
+                record_kind="ROLLBACK_TO_SAVEPOINT",
+                tx_id=sp_tx_id,
+                lsn=sp_lsn,
+                savepoint_name=sp_name,
+            )
+        if raw_marker in (
+            "RELEASE_SAVEPOINT",
+            "RELEASE SAVEPOINT",
+            "REL_SP",
+        ):
+            return WalParsedRecord(
+                record_kind="RELEASE_SAVEPOINT",
+                tx_id=sp_tx_id,
+                lsn=sp_lsn,
+                savepoint_name=sp_name,
+            )
+
+    # 0b. PostgreSQL wal2json v1 single change object (`kind`: "insert"|"update"|"delete")
+    if (
+        "kind" in body
+        and "op" not in body
+        and any(k in body for k in ("columnnames", "oldkeys", "oldvalues"))
+    ):
+        raw_xid = (
+            body.get("xid")
+            if body.get("xid") is not None
+            else (
+                body.get("txId") if body.get("txId") is not None else body.get("tx_id")
+            )
+        )
+        xid_v1 = str(raw_xid) if raw_xid is not None else None
+        def_lsn = (
+            str(body.get("nextlsn", body.get("lsn", xid_v1)))
+            if (
+                body.get("nextlsn") is not None
+                or body.get("lsn") is not None
+                or xid_v1 is not None
+            )
+            else None
+        )
+        evt_v1 = _decode_wal2json_v1_change(
+            dict(body),
+            int(body.get("idx", 0)),
+            default_lsn=def_lsn,
+            replica_identity_full=bool(body.get("replica_identity_full", False)),
+            complete_relations=complete_relations,
+            numeric_cols=numeric_cols,
+        )
+        v1_col_types: dict[str, str] = {}
+        if isinstance(body.get("columnnames"), list) and isinstance(
+            body.get("columntypes"), list
+        ):
+            for cn, ct in zip(body["columnnames"], body["columntypes"]):
+                if isinstance(cn, str) and isinstance(ct, str) and cn and ct:
+                    v1_col_types[cn.lower()] = ct.lower()
+        return WalParsedRecord(
+            record_kind="DATA",
+            tx_id=xid_v1,
+            event=evt_v1,
+            relation=normalize_relation(evt_v1.relation),
+            column_types=v1_col_types,
+            lsn=evt_v1.boundary_clock,
+        )
 
     # 1. Debezium Transaction Metadata Topic (`status`: "BEGIN" | "END" | "ROLLBACK" | "ABORT")
     tx_status = str(body.get("status", "")).upper()

@@ -263,8 +263,14 @@ def audit_bandit_receipts(
             evidence.get("db_reads_flat"),
             evidence.get("db_reads_learned"),
         )
+        claimed_improvement = evidence.get("improvement")
+        improvement_mismatch = (
+            not isinstance(claimed_improvement, (int, float))
+            or abs(float(claimed_improvement) - improvement) > 1e-9
+        )
         if (
             claimed != (flat.db_reads, learned.db_reads)
+            or improvement_mismatch
             or expected != verdict["status"]
         ):
             problems.append(
@@ -272,6 +278,8 @@ def audit_bandit_receipts(
                     "seq": receipt.seq,
                     "claimed_db_reads": claimed,
                     "recount_db_reads": (flat.db_reads, learned.db_reads),
+                    "claimed_improvement": claimed_improvement,
+                    "recount_improvement": improvement,
                     "claimed_status": verdict["status"],
                     "recount_status": expected,
                 }

@@ -439,3 +439,148 @@ def test_zaniolo_eknf_classification() -> None:
     assert rep.is_3nf is True
     assert rep.is_eknf is True
     assert rep.is_bcnf is False
+
+
+def test_extremum_sql_extractor_top_k_substrate_and_tuning_e4() -> None:
+    from unittest.mock import patch
+    from smplcache import ColdRebuildSubstrate, HAS_DUCKDB, certify_event
+    from smplcache.tuning.experiments import run_e4
+    from smplcache.tuning.replay import generate_day, run_plain
+
+    # 1. parse_sql extraction of MIN and MAX queries + SortedMultisetExtremumCache integration
+    sql_min = (
+        "SELECT region, MIN(amount) FROM orders WHERE status = 'PAID' GROUP BY region"
+    )
+    res_default = parse_sql(sql_min, name="min_paid_by_region")
+    assert res_default.is_supported is False
+    assert res_default.reason == "min_max_requires_auxiliary_state"
+    assert res_default.shape is not None
+    assert res_default.shape.agg_fn == "min"
+    assert res_default.shape.agg_col == "amount"
+    assert res_default.shape.group_cols == ("region",)
+
+    res_allowed = parse_sql(
+        "SELECT region, MAX(amount) FROM orders WHERE status = 'PAID' GROUP BY region",
+        name="max_paid_by_region",
+        allow_extremum=True,
+    )
+    assert res_allowed.is_supported is True
+    assert res_allowed.shape is not None
+    assert res_allowed.shape.agg_fn == "max"
+    assert res_allowed.shape.agg_col == "amount"
+
+    # Stateless certify_event still requires SortedMultisetExtremumCache
+    stateless_dec = certify_event(
+        res_allowed.shape,
+        WriteEvent(
+            relation="orders",
+            new={"id": 1, "region": "us", "status": "PAID", "amount": Decimal("10.00")},
+            operation="INSERT",
+        ),
+    )
+    assert stateless_dec.kind == DecisionKind.UNSUPPORTED
+    assert stateless_dec.reason == "min_max_requires_auxiliary_state"
+
+    # 2. Top-K SQL window seeding in ColdRebuildSubstrate.rebuild_extremum_cache & process_or_rebuild
+    seed_rows = [
+        {"id": 1, "region": "us", "status": "PAID", "amount": Decimal("10.00")},
+        {"id": 2, "region": "us", "status": "PAID", "amount": Decimal("20.00")},
+        {"id": 3, "region": "us", "status": "PAID", "amount": Decimal("30.00")},
+        {"id": 4, "region": "us", "status": "PAID", "amount": Decimal("40.00")},
+        {"id": 5, "region": "us", "status": "PAID", "amount": Decimal("50.00")},
+        {"id": 6, "region": "eu", "status": "PAID", "amount": Decimal("15.00")},
+        {"id": 7, "region": "eu", "status": "PAID", "amount": Decimal("25.00")},
+        {"id": 8, "region": "us", "status": "PENDING", "amount": Decimal("1.00")},
+        {"id": 9, "region": "us", "status": "PAID", "amount": None},
+    ]
+    backends: list[str] = ["sqlite"] + (["duckdb"] if HAS_DUCKDB else [])
+    for backend in backends:
+        sub = ColdRebuildSubstrate(backend=backend, database=":memory:")  # type: ignore[arg-type]
+        sub.create_and_seed_table("orders", seed_rows)
+        ext_cache = SortedMultisetExtremumCache(shape=res_default.shape, window_size=2)
+        with patch.object(
+            sub,
+            "fetch_table_rows",
+            side_effect=AssertionError("full-table scan forbidden"),
+        ):
+            sub.rebuild_extremum_cache(ext_cache)
+
+        assert ext_cache.values == {
+            "us": Decimal("10.00"),
+            "eu": Decimal("15.00"),
+        }
+        assert ext_cache._windows["us"] == [Decimal("10.00"), Decimal("20.00")]
+        assert ext_cache._group_counts["us"] == 5
+        assert "us" in ext_cache._truncated_groups
+        assert ext_cache._truncation_bound["us"] == Decimal("30.00")
+        assert ext_cache._windows["eu"] == [Decimal("15.00"), Decimal("25.00")]
+        assert ext_cache._group_counts["eu"] == 2
+        assert "eu" not in ext_cache._truncated_groups
+
+        # Delete 10.00 -> in-place repair without cold rebuild
+        d_rep, _, rebuilt_1 = sub.process_or_rebuild(
+            res_default.shape,
+            ext_cache,
+            WriteEvent(
+                relation="orders",
+                old={
+                    "id": 1,
+                    "region": "us",
+                    "status": "PAID",
+                    "amount": Decimal("10.00"),
+                },
+                operation="DELETE",
+            ),
+            apply_to_substrate=True,
+        )
+        assert d_rep.kind == DecisionKind.REPAIR
+        assert rebuilt_1 is False
+        assert ext_cache.values["us"] == Decimal("20.00")
+        assert ext_cache._group_counts["us"] == 4
+
+        # Delete 20.00 -> exhausts K=2 window while 3 rows remain -> INVALIDATE + top-K cold rebuild
+        with patch.object(
+            sub,
+            "fetch_table_rows",
+            side_effect=AssertionError("full-table scan forbidden"),
+        ):
+            d_inv, _, rebuilt_2 = sub.process_or_rebuild(
+                res_default.shape,
+                ext_cache,
+                WriteEvent(
+                    relation="orders",
+                    old={
+                        "id": 2,
+                        "region": "us",
+                        "status": "PAID",
+                        "amount": Decimal("20.00"),
+                    },
+                    operation="DELETE",
+                ),
+                apply_to_substrate=True,
+            )
+        assert d_inv.kind == DecisionKind.INVALIDATE
+        assert d_inv.reason == "extremum_window_exhausted"
+        assert rebuilt_2 is True
+        assert ext_cache.values["us"] == Decimal("30.00")
+        assert ext_cache._windows["us"] == [Decimal("30.00"), Decimal("40.00")]
+        assert ext_cache._group_counts["us"] == 3
+        assert ext_cache._truncation_bound["us"] == Decimal("50.00")
+        sub.close()
+
+    # 3. Experiment E4 (min_max_multiset) achieves supported status with 0 oracle mismatches
+    day = generate_day(seed=7, writes=600, rows_per_table=80)
+    plain = run_plain(day)
+    e4_out = run_e4(day, plain, min_max_window_k=16)
+    assert e4_out["receipt_chain_intact"] is True
+    admit_suggestions = [s for s in e4_out["suggestions"] if s["kind"] == "admit_shape"]
+    assert len(admit_suggestions) == 1
+    admit_verdict = admit_suggestions[0]["verdict"]
+    assert admit_verdict["status"] == "supported"
+    assert admit_verdict["evidence"]["oracle_mismatches"] == 0
+    assert admit_verdict["evidence"]["hits_after"] > 0
+    assert admit_verdict["evidence"]["repairs_after"] > 0
+    assert (
+        admit_verdict["evidence"]["db_reads_after"]
+        < admit_verdict["evidence"]["db_reads_before"]
+    )

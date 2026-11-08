@@ -167,14 +167,19 @@ class CounterfactualEvaluator:
     def evaluate(self, candidate: Candidate, history: Any) -> Verdict:
         day: Day = history["day"]
         materialized: frozenset[str] = history["materialized"]
+        shapes = history.get("shapes")
         if candidate.kind == "replica_identity_full":
             table = str(candidate.payload["table"])
             before = CacheSim(
-                day, CacheConfig(materialized, label="as recorded"), fast=True
+                day,
+                CacheConfig(materialized, label="as recorded"),
+                shapes=shapes,
+                fast=True,
             ).run()
             after = CacheSim(
                 with_full_before_images(day, table),
                 CacheConfig(materialized, label="with before-images"),
+                shapes=shapes,
                 fast=True,
             ).run()
             improvement = (before.rereads - after.rereads) / max(before.rereads, 1)
@@ -208,16 +213,77 @@ class CounterfactualEvaluator:
             )
         if candidate.kind == "admit_shape":
             shape = str(candidate.payload["shape"])
-            stats = (
-                CacheSim(day, CacheConfig(materialized, label="as recorded"), fast=True)
-                .run()
-                .per_shape[shape]
+            window_k = int(
+                candidate.payload.get("window_k", history.get("min_max_window_k", 16))
             )
+            before = CacheSim(
+                day,
+                CacheConfig(materialized, label="as recorded"),
+                shapes=shapes,
+                fast=True,
+            ).run()
+            stats = before.per_shape[shape]
+            if window_k <= 0:
+                return Verdict(
+                    "underdetermined",
+                    self.name,
+                    f"{stats.db_reads} database reads of {shape} could become cache hits only with auxiliary extremum state; not replayable here",
+                    {"shape": shape, "db_reads": stats.db_reads},
+                )
+            after = CacheSim(
+                day,
+                CacheConfig(
+                    materialized | {shape},
+                    min_max_window_k=window_k,
+                    label="with extremum window",
+                ),
+                shapes=shapes,
+                oracle_every=1,
+                fast=False,
+            ).run()
+            after_stats = after.per_shape[shape]
+            improvement = (stats.db_reads - after_stats.db_reads) / max(
+                stats.db_reads, 1
+            )
+            evidence = {
+                "shape": shape,
+                "mechanism": "SortedMultisetExtremumCache",
+                "window_k": window_k,
+                "db_reads": stats.db_reads,
+                "db_reads_before": stats.db_reads,
+                "db_reads_after": after_stats.db_reads,
+                "hits_after": after_stats.hits,
+                "repairs_after": after_stats.repairs,
+                "rereads_after": after_stats.rereads,
+                "oracle_mismatches": after.oracle_mismatches,
+                "improvement": improvement,
+            }
+            if after.oracle_mismatches > 0:
+                return Verdict(
+                    "refuted",
+                    self.name,
+                    f"oracle mismatches ({after.oracle_mismatches}) > 0 on {shape}",
+                    evidence,
+                )
+            if improvement >= self.min_improvement:
+                return Verdict(
+                    "supported",
+                    self.name,
+                    f"db_reads {stats.db_reads} -> {after_stats.db_reads} on {shape} with SortedMultisetExtremumCache(k={window_k})",
+                    evidence,
+                )
+            if improvement < 0:
+                return Verdict(
+                    "refuted",
+                    self.name,
+                    f"db_reads rise {stats.db_reads} -> {after_stats.db_reads} on {shape}",
+                    evidence,
+                )
             return Verdict(
                 "underdetermined",
                 self.name,
-                f"{stats.db_reads} database reads of {shape} could become cache hits only with auxiliary extremum state; not replayable here",
-                {"shape": shape, "db_reads": stats.db_reads},
+                f"gain {improvement:.1%} below resolution on {shape}",
+                evidence,
             )
         return Verdict(
             "underdetermined",

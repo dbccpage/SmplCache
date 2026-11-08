@@ -16,10 +16,12 @@ from smplcache import (
     DEFAULT_MAX_CERTIFICATES,
     AggregateCache,
     Certificate,
+    ColdRebuildSubstrate,
     Decision,
     DecisionKind,
     InMemoryStoreAdapter,
     JoinAuxState,
+    JoinCacheManager,
     PostgresLogicalStreamDecoder,
     Predicate,
     QueryShape,
@@ -1805,7 +1807,8 @@ _COMPLETENESS_CASE_STRATEGY = st.fixed_dictionaries(
         "cols_complete": st.sampled_from([None, True, False]),
         "drop_old_fp": st.booleans(),
         "drop_new_fp": st.booleans(),
-        "unavail_kind": st.sampled_from(["none", "fp", "sec"]),
+        "drop_pk": st.booleans(),
+        "unavail_kind": st.sampled_from(["none", "fp", "pk", "sec"]),
         "touch_sec": st.booleans(),
         "tamper_changed_cols": st.booleans(),
         "json_kind": st.sampled_from(["scalar", "depth64", "depth65", "cyclic", "nan"]),
@@ -1823,8 +1826,9 @@ def test_hypothesis_join_and_extremum_completeness_and_deep_json_guards(
     fail-closed CDC completeness (`old_image_complete`, `new_image_complete`,
     `changed_cols_complete`), `unavailable_cols`, `security_cols`,
     `changed_cols_mismatch`, unrelated-table `TRUNCATE`, recursive JSON depth > 64 /
-    cyclic / NaN guards, and stale state clearing across `certify_join_event` and
-    `SortedMultisetExtremumCache.process`.
+    cyclic / NaN guards, cross-type extremum `invalid_evidence_type`, 3-table
+    multi-hop join key completeness, and stale state clearing across
+    `certify_join_event` and `SortedMultisetExtremumCache.process`.
     """
     join_res = parse_join_sql(
         "SELECT customers.tier, SUM(orders.amount) "
@@ -1942,9 +1946,7 @@ def test_hypothesis_join_and_extremum_completeness_and_deep_json_guards(
     if op == "INSERT":
         old_payload: dict[str, Any] = {}
         new_payload: dict[str, Any] = dict(full_new)
-        if rel == "orders":
-            new_payload["id"] = 99
-        elif rel == "customers":
+        if rel in ("orders", "customers"):
             new_payload["id"] = 99
     elif op == "DELETE":
         old_payload = dict(full_old)
@@ -1956,9 +1958,15 @@ def test_hypothesis_join_and_extremum_completeness_and_deep_json_guards(
         old_payload = dict(full_old)
         new_payload = dict(full_new)
 
+    if case["drop_pk"]:
+        old_payload.pop("id", None)
+        new_payload.pop("id", None)
+
     unavail_cols: set[str] = set()
     if case["unavail_kind"] == "fp":
         unavail_cols.add(fp_col)
+    elif case["unavail_kind"] == "pk":
+        unavail_cols.add("id")
     elif case["unavail_kind"] == "sec":
         unavail_cols.add("tenant_id")
 
@@ -2038,7 +2046,13 @@ def test_hypothesis_join_and_extremum_completeness_and_deep_json_guards(
             assert ext_dec.kind == DecisionKind.INVALIDATE
             assert ext_dec.reason == "unsupported_row_value"
 
-    # 5. Any invalidation on SortedMultisetExtremumCache must clear stale values/windows/counts
+    # 5. Missing PK or unavailable PK on participating join table must fail closed
+    if case["unavail_kind"] == "pk":
+        assert join_dec.kind == DecisionKind.INVALIDATE
+    if has_flags and case["drop_pk"]:
+        assert join_dec.kind == DecisionKind.INVALIDATE
+
+    # 6. Any invalidation on SortedMultisetExtremumCache must clear stale values/windows/counts
     if ext_dec.kind == DecisionKind.INVALIDATE:
         assert ext_cache.is_invalidated is True
         assert ext_cache.values == {}
@@ -2048,7 +2062,7 @@ def test_hypothesis_join_and_extremum_completeness_and_deep_json_guards(
         assert ext_cache.is_invalidated is False
         assert ext_cache.values == {1: Decimal("50")}
 
-    # 6. If all flags are True, no dropped fp, no unavail, no sec touch, no tamper, valid JSON on UPDATE -> disjoint_columns PRESERVE
+    # 7. If all flags are True, no dropped fp/pk, no unavail, no sec touch, no tamper, valid JSON on UPDATE -> disjoint_columns PRESERVE
     if (
         op == "UPDATE"
         and case["old_complete"] is True
@@ -2056,6 +2070,7 @@ def test_hypothesis_join_and_extremum_completeness_and_deep_json_guards(
         and case["cols_complete"] is True
         and not case["drop_old_fp"]
         and not case["drop_new_fp"]
+        and not case["drop_pk"]
         and case["unavail_kind"] == "none"
         and not case["touch_sec"]
         and not case["tamper_changed_cols"]
@@ -2066,3 +2081,357 @@ def test_hypothesis_join_and_extremum_completeness_and_deep_json_guards(
         if rel == "orders":
             assert ext_dec.kind == DecisionKind.PRESERVE
             assert ext_dec.reason == "disjoint_columns"
+
+    # 8. Deterministic boundary checks for cross-type extremum bisect & 3-table multi-hop join completeness
+    cross_type_cache = SortedMultisetExtremumCache.from_rows(
+        replace(ext_shape, security_cols=frozenset()),
+        seed_tables["orders"],
+        agg_fn="min",
+        max_window_per_group=2,
+    )
+    cross_type_dec = cross_type_cache.process(
+        WriteEvent(
+            relation="orders",
+            new={
+                "id": 99,
+                "customer_id": 1,
+                "status": "paid",
+                "amount": "non_numeric_string",
+            },
+            operation="INSERT",
+        )
+    )
+    assert cross_type_dec.kind == DecisionKind.INVALIDATE
+    assert cross_type_dec.reason == "invalid_evidence_type"
+    assert cross_type_cache.is_invalidated is True
+    assert cross_type_cache.values == {}
+
+    three_hop_res = parse_join_sql(
+        "SELECT regions.continent, SUM(orders.amount) "
+        "FROM orders "
+        "JOIN customers ON orders.customer_id = customers.id "
+        "JOIN regions ON customers.region_id = regions.id "
+        "WHERE orders.status = 'paid' "
+        "GROUP BY regions.continent",
+        name="three_hop_join",
+    )
+    assert three_hop_res.is_supported and three_hop_res.shape is not None
+    three_hop_shape = three_hop_res.shape
+    three_hop_aux = JoinAuxState.from_tables(
+        three_hop_shape,
+        {
+            "orders": [
+                {"id": 10, "customer_id": 1, "status": "paid", "amount": Decimal("50")}
+            ],
+            "customers": [{"id": 1, "region_id": 7, "notes": "n0"}],
+            "regions": [{"id": 7, "continent": "NA"}],
+        },
+    )
+    # Missing middle join key `region_id` on `customers` with old_image_complete=True fails closed with missing_evidence_old
+    mid_incomplete = WriteEvent(
+        relation="customers",
+        old={"id": 1, "notes": "n0"},
+        new={"id": 1, "region_id": 7, "notes": "n1"},
+        operation="UPDATE",
+        old_image_complete=True,
+        new_image_complete=True,
+        changed_cols_complete=True,
+    )
+    mid_dec = certify_join_event(three_hop_shape, mid_incomplete, three_hop_aux)
+    assert mid_dec.kind == DecisionKind.INVALIDATE
+    assert mid_dec.reason == "missing_evidence_old"
+
+
+def test_store_adapter_in_place_repair_and_cold_rebuild_oracle() -> None:
+    shape = _orders_shape()
+    repair_event = WriteEvent(
+        relation="orders",
+        old={"id": 1, "customer_id": 10, "status": "paid", "amount": 50, "notes": "a"},
+        new={"id": 1, "customer_id": 10, "status": "paid", "amount": 80, "notes": "a"},
+        event_id="evt_repair_1",
+        operation="UPDATE",
+        old_image_complete=True,
+        new_image_complete=True,
+        changed_cols_complete=True,
+    )
+    repair_dec = certify_event(shape, repair_event)
+    assert repair_dec.kind == DecisionKind.REPAIR
+
+    # 1a. InMemoryStoreAdapter: default without repaired_value downgrades to INVALIDATE
+    mem_store = InMemoryStoreAdapter()
+    mem_store.set("paid_orders_sum", {10: 50})
+    cert_downgraded = mem_store.apply_certified_decision("paid_orders_sum", repair_dec)
+    assert cert_downgraded.decision_kind == DecisionKind.INVALIDATE
+    assert cert_downgraded.reason_code == "repair_execution_unavailable"
+    assert mem_store.get("paid_orders_sum") is None
+
+    # 1b. InMemoryStoreAdapter: with repaired_value retains value and records REPAIR receipt
+    mem_store_rep = InMemoryStoreAdapter()
+    mem_store_rep.set("paid_orders_sum", {10: 50})
+    cert_rep = mem_store_rep.apply_certified_decision(
+        "paid_orders_sum", repair_dec, repaired_value={10: 80}
+    )
+    assert cert_rep.decision_kind == DecisionKind.REPAIR
+    assert cert_rep.reason_code == repair_dec.reason
+    assert cert_rep.repair_program == repair_dec.certificate.repair_program
+    assert mem_store_rep.get("paid_orders_sum") == {10: 80}
+    certs = mem_store_rep.get_certificates()
+    assert len(certs) == 1
+    assert certs[0].decision_kind == DecisionKind.REPAIR
+
+    # Error handling when repaired_value write or readback fails on InMemoryStoreAdapter
+    with pytest.raises(StoreApplicationError, match="readback"):
+        mem_store_rep.apply_certified_decision(
+            "paid_orders_sum",
+            certify_event(
+                shape,
+                WriteEvent(
+                    relation="orders",
+                    new={"id": 2, "customer_id": 10, "status": "paid", "amount": 20},
+                    event_id="evt_repair_none",
+                    operation="INSERT",
+                ),
+            ),
+            repaired_value=None,
+        )
+    assert mem_store_rep.get("paid_orders_sum") == {10: 80}
+    assert len(mem_store_rep.get_certificates()) == 1
+
+    with patch.object(mem_store_rep, "set", lambda k, v: None):
+        with pytest.raises(StoreApplicationError, match="readback"):
+            mem_store_rep.apply_certified_decision(
+                "paid_orders_sum",
+                certify_event(
+                    shape,
+                    WriteEvent(
+                        relation="orders",
+                        new={
+                            "id": 3,
+                            "customer_id": 10,
+                            "status": "paid",
+                            "amount": 20,
+                        },
+                        event_id="evt_repair_noop_set",
+                        operation="INSERT",
+                    ),
+                ),
+                repaired_value={10: 100},
+            )
+    assert len(mem_store_rep.get_certificates()) == 1
+
+    # 2. RedisStoreAdapter with _FakeRedisClient: default vs repaired_value vs readback failure
+    fake_client = _FakeRedisClient()
+    redis_store = RedisStoreAdapter(fake_client)
+    redis_store.set("paid_orders_sum", {"10": 50})
+    redis_cert_rep = redis_store.apply_certified_decision(
+        "paid_orders_sum", repair_dec, repaired_value={"10": 80}
+    )
+    assert redis_cert_rep.decision_kind == DecisionKind.REPAIR
+    assert redis_store.get("paid_orders_sum") == {"10": 80}
+    stored_receipt = redis_store.get(
+        f"smpl:cert:paid_orders_sum:{repair_dec.certificate.event_id}"
+    )
+    assert stored_receipt is not None
+    assert stored_receipt["decision"] == "repair"
+
+    fail_read_client = _FakeRedisClient(fail_read=True)
+    fail_redis_store = RedisStoreAdapter(fail_read_client)
+    with pytest.raises(StoreApplicationError):
+        fail_redis_store.apply_certified_decision(
+            "paid_orders_sum", repair_dec, repaired_value={"10": 80}
+        )
+
+    # 3. RegisteredShapesRegistry with attached AggregateCache, JoinCacheManager,
+    #    SortedMultisetExtremumCache, and ColdRebuildSubstrate against SQLite oracle
+    sub = ColdRebuildSubstrate(backend="sqlite", database=":memory:")
+    initial_orders = [
+        {"id": 1, "customer_id": 10, "status": "paid", "amount": 50, "notes": "n1"},
+        {"id": 2, "customer_id": 10, "status": "paid", "amount": 90, "notes": "n2"},
+        {"id": 3, "customer_id": 20, "status": "paid", "amount": 40, "notes": "n3"},
+    ]
+    initial_customers = [
+        {"id": 10, "region": "us", "notes": "c1"},
+        {"id": 20, "region": "eu", "notes": "c2"},
+    ]
+    sub.create_and_seed_table("orders", initial_orders)
+    sub.create_and_seed_table("customers", initial_customers)
+
+    sum_shape = _orders_shape()
+    sum_cache = sub.rebuild_aggregate_cache(sum_shape)
+
+    join_res = parse_join_sql(
+        "SELECT customers.region, SUM(orders.amount) "
+        "FROM orders JOIN customers ON orders.customer_id = customers.id "
+        "WHERE orders.status = 'paid' "
+        "GROUP BY customers.region",
+        name="paid_orders_by_region",
+    )
+    assert join_res.is_supported and join_res.shape is not None
+    join_shape = join_res.shape
+    join_mgr = JoinCacheManager(
+        join_shape,
+        {"orders": initial_orders, "customers": initial_customers},
+    )
+
+    min_shape = QueryShape(
+        relation="orders",
+        agg_fn="min",
+        agg_col="amount",
+        group_cols=("customer_id",),
+        predicate=Predicate.from_eq("status", "paid"),
+        projection_cols={"customer_id", "amount"},
+        name="paid_orders_min",
+    )
+    min_cache = SortedMultisetExtremumCache.from_rows(
+        min_shape,
+        initial_orders,
+        agg_fn="min",
+        max_window_per_group=2,
+    )
+
+    registry = RegisteredShapesRegistry()
+    registry.register_shape(sum_shape, runtime_state=sum_cache, substrate=sub)
+    registry.register_shape(join_shape, runtime_state=join_mgr, substrate=sub)
+    registry.register_shape(min_shape, runtime_state=min_cache, substrate=sub)
+
+    def _assert_matches_sqlite_oracle() -> None:
+        cur = sub.conn.cursor()
+        expected_sum = {
+            int(cid): int(total)
+            for cid, total in cur.execute(
+                "SELECT customer_id, SUM(amount) FROM orders WHERE status = 'paid' GROUP BY customer_id"
+            ).fetchall()
+        }
+        expected_join = {
+            str(reg): int(total)
+            for reg, total in cur.execute(
+                "SELECT c.region, SUM(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id "
+                "WHERE o.status = 'paid' GROUP BY c.region"
+            ).fetchall()
+        }
+        expected_min = {
+            int(cid): int(mval)
+            for cid, mval in cur.execute(
+                "SELECT customer_id, MIN(amount) FROM orders WHERE status = 'paid' GROUP BY customer_id"
+            ).fetchall()
+        }
+        assert registry.store.get("paid_orders_sum") == expected_sum
+        assert registry.store.get("paid_orders_by_region") == expected_join
+        assert registry.store.get("paid_orders_min") == expected_min
+
+    _assert_matches_sqlite_oracle()
+
+    # Step A: Disjoint column update -> PRESERVE across all 3 shapes
+    evt_preserve = WriteEvent(
+        relation="orders",
+        old={"id": 1, "customer_id": 10, "status": "paid", "amount": 50, "notes": "n1"},
+        new={
+            "id": 1,
+            "customer_id": 10,
+            "status": "paid",
+            "amount": 50,
+            "notes": "n1_updated",
+        },
+        event_id="evt_reg_preserve",
+        operation="UPDATE",
+        old_image_complete=True,
+        new_image_complete=True,
+        changed_cols_complete=True,
+    )
+    sub.apply_write_event(evt_preserve, pk_col="id")
+    res_preserve = registry.process_write_event(evt_preserve)
+    assert all(r["decision"] == "preserve" for r in res_preserve)
+    assert registry.decision_counts["preserve"] == 3
+    _assert_matches_sqlite_oracle()
+
+    # Step B: INSERT new paid order with new minimum for customer 10 -> REPAIR in-place across all 3 shapes
+    evt_insert = WriteEvent(
+        relation="orders",
+        new={"id": 4, "customer_id": 10, "status": "paid", "amount": 30, "notes": "n4"},
+        event_id="evt_reg_repair_ins",
+        operation="INSERT",
+        new_image_complete=True,
+    )
+    sub.apply_write_event(evt_insert, pk_col="id")
+    res_insert = registry.process_write_event(evt_insert)
+    assert all(r["decision"] == "repair" for r in res_insert)
+    assert registry.decision_counts["repair"] == 3
+    _assert_matches_sqlite_oracle()
+
+    # Step C: Incomplete UPDATE on orders -> INVALIDATE on all 3 shapes, followed by automatic cold rebuild from substrate
+    evt_inval = WriteEvent(
+        relation="orders",
+        old={"id": 2},
+        new={
+            "id": 2,
+            "customer_id": 10,
+            "status": "paid",
+            "amount": 25,
+            "notes": "n2_mod",
+        },
+        event_id="evt_reg_invalidate",
+        operation="UPDATE",
+        old_image_complete=False,
+        new_image_complete=True,
+        changed_cols_complete=False,
+    )
+    # Apply the actual ground-truth change in SQLite before cold rebuild runs
+    sub.conn.execute("UPDATE orders SET amount = 25, notes = 'n2_mod' WHERE id = 2")
+    res_inval = registry.process_write_event(evt_inval)
+    assert all(r["decision"] == "invalidate" for r in res_inval)
+    assert registry.decision_counts["invalidate"] == 3
+    _assert_matches_sqlite_oracle()
+
+    # Step D: Subsequent INSERT repairs cleanly after cold rebuild
+    evt_post_rebuild = WriteEvent(
+        relation="orders",
+        new={"id": 5, "customer_id": 20, "status": "paid", "amount": 15, "notes": "n5"},
+        event_id="evt_reg_post_rebuild",
+        operation="INSERT",
+        new_image_complete=True,
+    )
+    sub.apply_write_event(evt_post_rebuild, pk_col="id")
+    res_post = registry.process_write_event(evt_post_rebuild)
+    assert all(r["decision"] == "repair" for r in res_post)
+    assert registry.decision_counts["repair"] == 6
+    _assert_matches_sqlite_oracle()
+
+    # Step E: Without substrate attached, INVALIDATE on AggregateCache must NOT allow subsequent INSERT to resurrect stale state
+    no_sub_reg = RegisteredShapesRegistry()
+    no_sub_cache = AggregateCache.from_rows(sum_shape, initial_orders)
+    no_sub_reg.register_shape(sum_shape, runtime_state=no_sub_cache, substrate=None)
+    assert no_sub_reg.store.get("paid_orders_sum") == {10: 140, 20: 40}
+    res_no_sub_inv = no_sub_reg.process_write_event(evt_inval)
+    assert res_no_sub_inv[0]["decision"] == "invalidate"
+    assert no_sub_reg.store.get("paid_orders_sum") is None
+    assert no_sub_cache._from_rows is False
+    res_no_sub_after = no_sub_reg.process_write_event(evt_post_rebuild)
+    assert res_no_sub_after[0]["decision"] == "invalidate"
+    assert res_no_sub_after[0]["reason"] == "missing_aggregate_state"
+    assert no_sub_reg.store.get("paid_orders_sum") is None
+
+    # Step F: MultiTableJoinShape registered with AggregateCache + explicit JoinAuxState preserves aux config and resets is_invalidated in-place on cold rebuild
+    aux_reg = RegisteredShapesRegistry()
+    live_tables = {
+        "orders": sub.fetch_table_rows("orders"),
+        "customers": sub.fetch_table_rows("customers"),
+    }
+    explicit_aux = JoinAuxState.from_tables(
+        join_shape,
+        live_tables,
+        eviction_policy="wtinylfu",
+        max_total_rows=50,
+    )
+    explicit_join_cache = sub.rebuild_aggregate_cache(join_shape)
+    aux_reg.register_shape(
+        join_shape,
+        runtime_state=explicit_join_cache,
+        aux_state=explicit_aux,
+        substrate=sub,
+    )
+    res_aux_inv = aux_reg.process_write_event(evt_inval)
+    assert res_aux_inv[0]["decision"] == "invalidate"
+    assert explicit_aux.is_invalidated is False
+    assert explicit_aux.eviction_policy == "wtinylfu"
+    assert explicit_aux.max_total_rows == 50
+    sub.close()

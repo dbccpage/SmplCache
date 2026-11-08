@@ -4,21 +4,32 @@
 """
 Cache eviction store adapters and shape registry with receipt custody.
 
-Store adapters have no repair executor or delta input: a proposed `REPAIR`
-decision is applied as an effective `INVALIDATE` (`repair_execution_unavailable`)
-by evicting the cached key, verifying post-eviction absence, and recording an
-immutable receipt snapshot.
+When called without `repaired_value`, store adapters treat a proposed `REPAIR`
+decision as an effective `INVALIDATE` (`repair_execution_unavailable`) by
+evicting the cached key, verifying post-eviction absence, and recording an
+immutable receipt snapshot. When `repaired_value` is supplied, the adapter
+writes the repaired value, verifies readback, and records a detached `REPAIR`
+receipt.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import asdict, replace
+from decimal import Decimal
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from smplcache.join import MultiTableJoinShape, certify_join_event
+from smplcache.join import (
+    JoinAuxState,
+    JoinCacheManager,
+    MultiTableJoinShape,
+    certify_join_event,
+    process_join_event,
+)
+from smplcache.normal_forms import SortedMultisetExtremumCache
 from smplcache.smplcache import (
+    AggregateCache,
     Certificate,
     Decision,
     DecisionKind,
@@ -26,10 +37,16 @@ from smplcache.smplcache import (
     WriteEvent,
     certify_event,
     normalize_relation,
+    process_event,
 )
+
+if TYPE_CHECKING:
+    from smplcache.substrate import ColdRebuildSubstrate
 
 DEFAULT_MAX_CERTIFICATES = 100_000
 """Maximum receipts retained by an `InMemoryStoreAdapter` before refusing application."""
+
+_UNSET: Any = object()
 
 
 class StoreApplicationError(RuntimeError):
@@ -45,9 +62,11 @@ def _clone_certificate(cert: Certificate) -> Certificate:
     )
 
 
-def _effective_certificate(decision: Decision) -> Certificate:
+def _effective_certificate(
+    decision: Decision, *, has_repaired_value: bool = False
+) -> Certificate:
     base = _clone_certificate(decision.certificate)
-    if decision.kind == DecisionKind.REPAIR:
+    if decision.kind == DecisionKind.REPAIR and not has_repaired_value:
         return replace(
             base,
             decision_kind=DecisionKind.INVALIDATE,
@@ -59,6 +78,26 @@ def _effective_certificate(decision: Decision) -> Certificate:
         decision_kind=decision.kind,
         reason_code=decision.reason,
     )
+
+
+def _serialize_cache_values(raw_values: dict[Any, Any]) -> dict[Any, Any]:
+    out: dict[Any, Any] = {}
+    for k, v in raw_values.items():
+        norm_k = str(k) if not isinstance(k, (int, str)) else k
+        if isinstance(v, Decimal):
+            norm_v: Any = int(v) if v == v.to_integral_value() else float(v)
+        else:
+            norm_v = v
+        out[norm_k] = norm_v
+    return out
+
+
+def _extract_runtime_values(
+    runtime_state: AggregateCache | JoinCacheManager | SortedMultisetExtremumCache,
+) -> dict[Any, Any]:
+    if isinstance(runtime_state, JoinCacheManager):
+        return _serialize_cache_values(runtime_state.cache.values)
+    return _serialize_cache_values(runtime_state.values)
 
 
 class SmplCacheStore(ABC):
@@ -75,7 +114,9 @@ class SmplCacheStore(ABC):
         pass
 
     @abstractmethod
-    def apply_certified_decision(self, key: str, decision: Decision) -> Certificate:
+    def apply_certified_decision(
+        self, key: str, decision: Decision, *, repaired_value: Any = _UNSET
+    ) -> Certificate:
         pass
 
 
@@ -115,8 +156,11 @@ class InMemoryStoreAdapter(SmplCacheStore):
             return True
         return False
 
-    def apply_certified_decision(self, key: str, decision: Decision) -> Certificate:
-        cert = _effective_certificate(decision)
+    def apply_certified_decision(
+        self, key: str, decision: Decision, *, repaired_value: Any = _UNSET
+    ) -> Certificate:
+        has_repaired = repaired_value is not _UNSET
+        cert = _effective_certificate(decision, has_repaired_value=has_repaired)
         if len(self._certificates) >= self._max_certificates:
             raise StoreApplicationError(
                 f"receipt cap of {self._max_certificates} reached; application refused"
@@ -133,7 +177,18 @@ class InMemoryStoreAdapter(SmplCacheStore):
                 f"conflicting receipt for key={key!r}, event_id={cert.event_id!r}"
             )
         try:
-            if cert.decision_kind in (
+            if cert.decision_kind == DecisionKind.REPAIR:
+                if repaired_value is None:
+                    raise StoreApplicationError("repaired cache value readback failed")
+                self.set(key, repaired_value)
+                readback = self.get(key)
+                if (
+                    readback is None
+                    or key not in self._store
+                    or readback != repaired_value
+                ):
+                    raise StoreApplicationError("repaired cache value readback failed")
+            elif cert.decision_kind in (
                 DecisionKind.INVALIDATE,
                 DecisionKind.UNSUPPORTED,
             ):
@@ -188,8 +243,11 @@ class RedisStoreAdapter(SmplCacheStore):
             return True
         return False
 
-    def apply_certified_decision(self, key: str, decision: Decision) -> Certificate:
-        cert = _effective_certificate(decision)
+    def apply_certified_decision(
+        self, key: str, decision: Decision, *, repaired_value: Any = _UNSET
+    ) -> Certificate:
+        has_repaired = repaired_value is not _UNSET
+        cert = _effective_certificate(decision, has_repaired_value=has_repaired)
         cert_key = f"smpl:cert:{key}:{cert.event_id}"
         try:
             existing_raw = self._raw_get(cert_key)
@@ -206,7 +264,19 @@ class RedisStoreAdapter(SmplCacheStore):
                     raise StoreApplicationError(
                         f"conflicting receipt for key={key!r}, event_id={cert.event_id!r}"
                     )
-            if cert.decision_kind in (
+            if cert.decision_kind == DecisionKind.REPAIR:
+                if repaired_value is None:
+                    raise StoreApplicationError("repaired cache value readback failed")
+                expected_value = json.loads(json.dumps(repaired_value))
+                self.set(key, repaired_value)
+                readback = self.get(key)
+                if (
+                    readback is None
+                    or self._raw_get(key) is None
+                    or readback != expected_value
+                ):
+                    raise StoreApplicationError("repaired cache value readback failed")
+            elif cert.decision_kind in (
                 DecisionKind.INVALIDATE,
                 DecisionKind.UNSUPPORTED,
             ):
@@ -243,6 +313,11 @@ class RegisteredShapesRegistry:
 
     def __init__(self, max_certificates: int = DEFAULT_MAX_CERTIFICATES) -> None:
         self.shapes: dict[str, QueryShape | MultiTableJoinShape] = {}
+        self.runtime_states: dict[
+            str, AggregateCache | JoinCacheManager | SortedMultisetExtremumCache
+        ] = {}
+        self.aux_states: dict[str, JoinAuxState] = {}
+        self.substrates: dict[str, ColdRebuildSubstrate] = {}
         self.store = InMemoryStoreAdapter(max_certificates=max_certificates)
         self.decision_counts: dict[str, int] = {
             "preserve": 0,
@@ -251,8 +326,30 @@ class RegisteredShapesRegistry:
             "unsupported": 0,
         }
 
-    def register_shape(self, shape: QueryShape | MultiTableJoinShape) -> None:
+    def register_shape(
+        self,
+        shape: QueryShape | MultiTableJoinShape,
+        *,
+        runtime_state: (
+            AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | None
+        ) = None,
+        aux_state: JoinAuxState | None = None,
+        substrate: ColdRebuildSubstrate | None = None,
+    ) -> None:
         self.shapes[shape.name] = shape
+        if runtime_state is not None:
+            self.runtime_states[shape.name] = runtime_state
+            self.store.set(shape.name, _extract_runtime_values(runtime_state))
+        else:
+            self.runtime_states.pop(shape.name, None)
+        if aux_state is not None:
+            self.aux_states[shape.name] = aux_state
+        else:
+            self.aux_states.pop(shape.name, None)
+        if substrate is not None:
+            self.substrates[shape.name] = substrate
+        else:
+            self.substrates.pop(shape.name, None)
 
     def _shape_matches_event(
         self, shape: QueryShape | MultiTableJoinShape, event: WriteEvent
@@ -262,15 +359,115 @@ class RegisteredShapesRegistry:
             return evt_rel in shape.relations()
         return normalize_relation(shape.relation) == evt_rel
 
+    def _invalidate_runtime_state(
+        self,
+        runtime_state: AggregateCache | JoinCacheManager | SortedMultisetExtremumCache,
+        aux_state: JoinAuxState | None = None,
+    ) -> None:
+        if isinstance(runtime_state, JoinCacheManager):
+            runtime_state.aux_state.is_invalidated = True
+            runtime_state.cache._from_rows = False
+            runtime_state.cache.values.clear()
+            runtime_state.cache._group_state.clear()
+        elif isinstance(runtime_state, SortedMultisetExtremumCache):
+            runtime_state.is_invalidated = True
+            runtime_state.values.clear()
+            runtime_state._windows.clear()
+            runtime_state._group_counts.clear()
+            runtime_state._truncated_groups.clear()
+            runtime_state._truncation_bound.clear()
+        else:
+            runtime_state._from_rows = False
+            runtime_state.values.clear()
+            runtime_state._group_state.clear()
+            if aux_state is not None:
+                aux_state.is_invalidated = True
+
+    def _rebuild_from_substrate(
+        self,
+        shape: QueryShape | MultiTableJoinShape,
+        runtime_state: AggregateCache | JoinCacheManager | SortedMultisetExtremumCache,
+        substrate: ColdRebuildSubstrate,
+    ) -> None:
+        if isinstance(runtime_state, JoinCacheManager):
+            substrate.rebuild_join_manager(runtime_state)
+        elif isinstance(runtime_state, SortedMultisetExtremumCache):
+            substrate.rebuild_extremum_cache(runtime_state)
+        else:
+            rebuilt = substrate.rebuild_aggregate_cache(shape)
+            runtime_state.values = dict(rebuilt.values)
+            runtime_state._group_state = dict(rebuilt._group_state)
+            runtime_state._from_rows = True
+            if isinstance(shape, MultiTableJoinShape) and shape.name in self.aux_states:
+                old_aux = self.aux_states[shape.name]
+                tables = {
+                    rel: substrate.fetch_table_rows(rel) for rel in shape.relations()
+                }
+                new_aux = JoinAuxState.from_tables(
+                    shape,
+                    tables,
+                    primary_keys=old_aux.primary_keys,
+                    eviction_policy=old_aux.eviction_policy,
+                    lfu_decay_window=old_aux.lfu_decay_window,
+                    lfu_decay_factor=old_aux.lfu_decay_factor,
+                    window_ratio=old_aux.window_ratio,
+                    adapt_epoch_size=old_aux.adapt_epoch_size,
+                    max_total_rows=old_aux.max_total_rows,
+                    max_rows_per_table=old_aux.max_rows_per_table,
+                    max_fk_fanout=old_aux.max_fk_fanout,
+                    max_tombstones=old_aux.max_tombstones,
+                )
+                old_aux.__dict__.update(new_aux.__dict__)
+                self.aux_states[shape.name] = old_aux
+        self.store.set(shape.name, _extract_runtime_values(runtime_state))
+
     def process_write_event(self, event: WriteEvent) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for shape in self.shapes.values():
             if self._shape_matches_event(shape, event):
-                if isinstance(shape, MultiTableJoinShape):
-                    dec = certify_join_event(shape, event, None)
+                runtime_state = self.runtime_states.get(shape.name)
+                if runtime_state is not None:
+                    if isinstance(runtime_state, JoinCacheManager):
+                        dec = runtime_state.process_event(event)
+                    elif isinstance(runtime_state, SortedMultisetExtremumCache):
+                        dec = runtime_state.process(event)
+                    elif isinstance(shape, MultiTableJoinShape):
+                        dec = process_join_event(
+                            shape,
+                            runtime_state,
+                            event,
+                            self.aux_states.get(shape.name),
+                        )
+                    else:
+                        dec = process_event(shape, runtime_state, event)
+
+                    if dec.kind == DecisionKind.REPAIR:
+                        repaired_payload = _extract_runtime_values(runtime_state)
+                        cert = self.store.apply_certified_decision(
+                            shape.name, dec, repaired_value=repaired_payload
+                        )
+                    else:
+                        cert = self.store.apply_certified_decision(shape.name, dec)
+                        if cert.decision_kind in (
+                            DecisionKind.INVALIDATE,
+                            DecisionKind.UNSUPPORTED,
+                        ):
+                            substrate = self.substrates.get(shape.name)
+                            if substrate is not None:
+                                self._rebuild_from_substrate(
+                                    shape, runtime_state, substrate
+                                )
+                            else:
+                                self._invalidate_runtime_state(
+                                    runtime_state, self.aux_states.get(shape.name)
+                                )
                 else:
-                    dec = certify_event(shape, event)
-                cert = self.store.apply_certified_decision(shape.name, dec)
+                    if isinstance(shape, MultiTableJoinShape):
+                        dec = certify_join_event(shape, event, None)
+                    else:
+                        dec = certify_event(shape, event)
+                    cert = self.store.apply_certified_decision(shape.name, dec)
+
                 self.decision_counts[cert.decision_kind.value] += 1
                 results.append(
                     {

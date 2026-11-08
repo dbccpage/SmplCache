@@ -1408,6 +1408,7 @@ class SortedMultisetExtremumCache:
     shape: QueryShape
     agg_fn: Literal["min", "max"] = "min"
     max_window_per_group: int | None = None
+    window_size: int | None = None
     values: dict[Any, Any] = field(default_factory=dict)
     is_invalidated: bool = False
     _windows: dict[Any, list[Any]] = field(default_factory=dict, repr=False)
@@ -1423,6 +1424,10 @@ class SortedMultisetExtremumCache:
                 f"SortedMultisetExtremumCache requires 'min' or 'max', got {fn!r}"
             )
         self.agg_fn = fn  # type: ignore[assignment]
+        if self.max_window_per_group is None and self.window_size is not None:
+            self.max_window_per_group = self.window_size
+        elif self.window_size is None and self.max_window_per_group is not None:
+            self.window_size = self.max_window_per_group
         if self.max_window_per_group is not None and self.max_window_per_group <= 0:
             raise ValueError(
                 f"max_window_per_group must be >= 1, got {self.max_window_per_group}"
@@ -1436,14 +1441,19 @@ class SortedMultisetExtremumCache:
         *,
         agg_fn: Literal["min", "max"] | None = None,
         max_window_per_group: int | None = None,
+        window_size: int | None = None,
     ) -> SortedMultisetExtremumCache:
         eff_fn: Literal["min", "max"] = agg_fn or (
             shape.agg_fn if shape.agg_fn in ("min", "max") else "min"
         )  # type: ignore[assignment]
+        eff_window = (
+            max_window_per_group if max_window_per_group is not None else window_size
+        )
         cache = cls(
             shape=shape,
             agg_fn=eff_fn,
-            max_window_per_group=max_window_per_group,
+            max_window_per_group=eff_window,
+            window_size=eff_window,
         )
         cache.rebuild(rows)
         return cache
@@ -1656,9 +1666,6 @@ class SortedMultisetExtremumCache:
             cert.new_image_complete = bool(event.new_image_complete)
             cert.changed_cols_complete = bool(event.changed_cols_complete)
 
-        if not self._from_rows or self.is_invalidated:
-            return self._invalidate("missing_aggregate_state", cert)
-
         if explicit_op == "UNKNOWN":
             return self._invalidate("unknown_operation", cert)
 
@@ -1791,14 +1798,17 @@ class SortedMultisetExtremumCache:
         else:
             effective_changed = derived_cols
 
-        if op not in ("INSERT", "DELETE"):
-            if not (effective_changed & self.shape.fingerprint()):
-                return Decision.preserve("disjoint_columns", cert)
-
         if (effective_changed & self.shape.security_cols) or (
             op in ("INSERT", "DELETE") and self.shape.security_cols
         ):
             return self._invalidate("security_column_changed", cert)
+
+        if not self._from_rows or self.is_invalidated:
+            return self._invalidate("missing_aggregate_state", cert)
+
+        if op not in ("INSERT", "DELETE"):
+            if not (effective_changed & self.shape.fingerprint()):
+                return Decision.preserve("disjoint_columns", cert)
 
         if self.shape._has_unparsed_predicate:
             cert.required_evidence = sorted(self.shape.required_evidence())
@@ -1872,21 +1882,24 @@ class SortedMultisetExtremumCache:
             and new_v is not None
         )
 
-        if old_in and old_v is not None:
-            ok_rem = self._remove_from_group(
-                old_g, old_v, allow_empty_window=same_group_replace
-            )
-            if not ok_rem:
-                return self._invalidate("extremum_window_exhausted", cert)
-            if not same_group_replace:
-                self._refresh_group_value(old_g)
+        try:
+            if old_in and old_v is not None:
+                ok_rem = self._remove_from_group(
+                    old_g, old_v, allow_empty_window=same_group_replace
+                )
+                if not ok_rem:
+                    return self._invalidate("extremum_window_exhausted", cert)
+                if not same_group_replace:
+                    self._refresh_group_value(old_g)
 
-        if new_in and new_v is not None:
-            self._insert_into_group(new_g, new_v)
-            win_after = self._windows.get(new_g, [])
-            if not win_after and self._group_counts.get(new_g, 0) > 0:
-                return self._invalidate("extremum_window_exhausted", cert)
-            self._refresh_group_value(new_g)
+            if new_in and new_v is not None:
+                self._insert_into_group(new_g, new_v)
+                win_after = self._windows.get(new_g, [])
+                if not win_after and self._group_counts.get(new_g, 0) > 0:
+                    return self._invalidate("extremum_window_exhausted", cert)
+                self._refresh_group_value(new_g)
+        except (TypeError, ValueError, InvalidOperation):
+            return self._invalidate("invalid_evidence_type", cert)
 
         cert.repair_program = f"{self.agg_fn}_sorted_multiset_by_group"
         if op == "INSERT":

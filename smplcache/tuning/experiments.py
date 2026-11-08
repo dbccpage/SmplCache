@@ -358,7 +358,9 @@ def run_e3(day: Day, cap: int = 5) -> dict[str, Any]:
     }
 
 
-def run_e4(day: Day, plain: ReplayResult) -> dict[str, Any]:
+def run_e4(
+    day: Day, plain: ReplayResult, *, min_max_window_k: int = 16
+) -> dict[str, Any]:
     names = frozenset(s.name for s in benchmark_shapes())
     t0 = time.time()
     loop = Loop(
@@ -372,7 +374,11 @@ def run_e4(day: Day, plain: ReplayResult) -> dict[str, Any]:
     )
     summary = loop.run_once(
         {"result": plain},
-        {"day": day, "materialized": names},
+        {
+            "day": day,
+            "materialized": names,
+            "min_max_window_k": min_max_window_k,
+        },
         apply=lambda c: {"applied": "never"},
         run_label="run-1",
     )

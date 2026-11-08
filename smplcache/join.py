@@ -26,6 +26,7 @@ from smplcache.smplcache import (
     _normalize_group_atom,
     _checked_group_atom,
     _aggregate_decimal,
+    _supported_row_value,
     _to_decimal,
     _values_equal,
     normalize_relation,
@@ -1844,6 +1845,20 @@ def certify_join_event(
     if explicit_op == "TRUNCATE":
         return Decision.invalidate("truncate_event", cert)
 
+    has_completeness_flags = (
+        event.old_image_complete is not None
+        or event.new_image_complete is not None
+        or event.changed_cols_complete is not None
+    )
+    if has_completeness_flags:
+        cert.operation = event.operation
+        cert.old_image_complete = bool(event.old_image_complete)
+        cert.new_image_complete = bool(event.new_image_complete)
+        cert.changed_cols_complete = bool(event.changed_cols_complete)
+
+    if explicit_op == "UNKNOWN":
+        return Decision.invalidate("unknown_operation", cert)
+
     if explicit_op and explicit_op not in ("INSERT", "UPDATE", "DELETE"):
         return Decision.invalidate("unsupported_event_operation", cert)
 
@@ -1890,6 +1905,38 @@ def certify_join_event(
                 hash(_normalize_group_atom(row[col]))
         except (TypeError, ValueError, InvalidOperation, OverflowError):
             return Decision.invalidate("invalid_evidence_type", cert)
+
+    if not (
+        all(_supported_row_value(v) for v in old_map.values())
+        and all(_supported_row_value(v) for v in new_map.values())
+    ):
+        return Decision.invalidate("unsupported_row_value", cert)
+
+    if has_completeness_flags:
+        eff_op = explicit_op or event.operation
+        if eff_op == "UPDATE":
+            if not (event.old_image_complete and event.new_image_complete):
+                return Decision.invalidate("incomplete_update_images", cert)
+            if event.changed_cols_complete is False:
+                return Decision.invalidate("unknown_changed_columns", cert)
+            if not (tbl_fp <= old_map.keys()):
+                return Decision.invalidate("missing_evidence_old", cert)
+            if not (tbl_fp <= new_map.keys()):
+                return Decision.invalidate("missing_evidence_new", cert)
+        elif eff_op == "INSERT":
+            if old_map or not event.new_image_complete:
+                return Decision.invalidate(
+                    "incomplete_or_conflicting_insert_image", cert
+                )
+            if not (tbl_fp <= new_map.keys()):
+                return Decision.invalidate("missing_evidence_new", cert)
+        elif eff_op == "DELETE":
+            if new_map or not event.old_image_complete:
+                return Decision.invalidate(
+                    "incomplete_or_conflicting_delete_image", cert
+                )
+            if not (tbl_fp <= old_map.keys()):
+                return Decision.invalidate("missing_evidence_old", cert)
 
     if unavail_cols & tbl_sec_cols:
         return Decision.invalidate("security_column_changed", cert)

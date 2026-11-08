@@ -498,8 +498,11 @@ def test_front_page_prerendered_rows_and_no_change_yet_before_js() -> None:
     assert '<td class="q" id="mv">0</td>' not in html
     assert '<td class="q" id="ours">0</td>' not in html
 
-    # Copy record button is present on the front page
+    # Copy record button and competitor comparison matrix are present on the front page
     assert "Copy record" in html
+    assert "Architectural Comparison Across Caching &amp; IVM Categories" in html
+    assert "SQL Query Proxies (ProxySQL / PolyScale)" in html
+    assert "Streaming IVM Clusters (Materialize / ReadySet)" in html
 
 
 def test_shared_moves_module_and_copy_record_and_url_roundtrip_contracts() -> None:

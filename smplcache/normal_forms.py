@@ -25,8 +25,10 @@ from smplcache.smplcache import (
     Predicate,
     QueryShape,
     WriteEvent,
+    _ambiguous_relation,
     _checked_group_atom,
     _normalize_group_atom,
+    _supported_row_value,
     _values_equal,
     normalize_relation,
 )
@@ -1587,6 +1589,15 @@ class SortedMultisetExtremumCache:
         for g_key in list(self._windows.keys()):
             self._refresh_group_value(g_key)
 
+    def _invalidate(self, reason: str, cert: Certificate) -> Decision:
+        self.is_invalidated = True
+        self.values.clear()
+        self._windows.clear()
+        self._group_counts.clear()
+        self._truncated_groups.clear()
+        self._truncation_bound.clear()
+        return Decision.invalidate(reason, cert)
+
     def process(self, event: WriteEvent) -> Decision:
         """
         Certify and incrementally apply `event` to the sorted multiset extremum
@@ -1596,7 +1607,9 @@ class SortedMultisetExtremumCache:
         shape_rel = normalize_relation(self.shape.relation)
         event_rel = normalize_relation(event.relation)
         b_clock = event.boundary_clock or (
-            str(event.event_id) if event.event_id is not None else None
+            str(event.event_id)
+            if event.event_id and str(event.event_id) != "unknown"
+            else None
         )
         cert = Certificate(
             shape=self.shape.name,
@@ -1607,57 +1620,225 @@ class SortedMultisetExtremumCache:
             boundary_clock=b_clock,
         )
 
-        if event.schema_change or (
-            event.explicit_operation
-            and event.explicit_operation.upper() in ("SCHEMA_CHANGE", "DDL", "TRUNCATE")
-        ):
-            self.is_invalidated = True
-            return Decision.invalidate("schema_evolution", cert)
+        explicit_op = (
+            event.explicit_operation.upper() if event.explicit_operation else None
+        )
+        if event.schema_change or explicit_op in ("SCHEMA_CHANGE", "DDL"):
+            if _ambiguous_relation(shape_rel, event_rel):
+                return self._invalidate("ambiguous_relation", cert)
+            if event.relation.strip() in ("*", "") or event_rel == shape_rel:
+                return self._invalidate("schema_evolution", cert)
+            return Decision.preserve("unrelated_relation", cert)
 
+        if explicit_op == "TX_VIOLATION":
+            if _ambiguous_relation(shape_rel, event_rel):
+                return self._invalidate("ambiguous_relation", cert)
+            if event.relation.strip() in ("*", "") or event_rel == shape_rel:
+                return self._invalidate("transaction_boundary_violation", cert)
+            return Decision.preserve("unrelated_relation", cert)
+
+        if event_rel in ("", "*") or _ambiguous_relation(shape_rel, event_rel):
+            return self._invalidate("ambiguous_relation", cert)
         if event_rel != shape_rel:
             return Decision.preserve("unrelated_relation", cert)
 
+        if explicit_op == "TRUNCATE":
+            return self._invalidate("truncate_event", cert)
+
+        has_completeness_flags = (
+            event.old_image_complete is not None
+            or event.new_image_complete is not None
+            or event.changed_cols_complete is not None
+        )
+        if has_completeness_flags:
+            cert.operation = event.operation
+            cert.old_image_complete = bool(event.old_image_complete)
+            cert.new_image_complete = bool(event.new_image_complete)
+            cert.changed_cols_complete = bool(event.changed_cols_complete)
+
         if not self._from_rows or self.is_invalidated:
-            self.is_invalidated = True
-            return Decision.invalidate("missing_aggregate_state", cert)
+            return self._invalidate("missing_aggregate_state", cert)
+
+        if explicit_op == "UNKNOWN":
+            return self._invalidate("unknown_operation", cert)
+
+        if explicit_op and explicit_op not in ("INSERT", "UPDATE", "DELETE"):
+            return self._invalidate("unsupported_event_operation", cert)
 
         old_map = {str(k).lower(): v for k, v in (event.old or {}).items()}
         new_map = {str(k).lower(): v for k, v in (event.new or {}).items()}
-        op = event.operation
+        caller_cols = frozenset(str(c).lower() for c in (event.changed_cols or set()))
+        unavail_cols = frozenset(
+            str(c).lower() for c in (event.unavailable_cols or set())
+        )
 
         agg_col = (self.shape.agg_col or "").lower()
+        for row in (old_map, new_map):
+            if any(
+                isinstance(row.get(col), (bool, float)) for col in self.shape.group_cols
+            ):
+                return self._invalidate("invalid_evidence_type", cert)
+            if agg_col and isinstance(row.get(agg_col), (bool, float)):
+                return self._invalidate("invalid_evidence_type", cert)
+            if any(
+                isinstance(row.get(col), float) for col in self.shape.predicate.columns
+            ):
+                return self._invalidate("invalid_evidence_type", cert)
+
+        if not (
+            all(_supported_row_value(v) for v in old_map.values())
+            and all(_supported_row_value(v) for v in new_map.values())
+        ):
+            return self._invalidate("unsupported_row_value", cert)
+
+        if has_completeness_flags:
+            eff_op = explicit_op or event.operation
+            if eff_op == "UPDATE":
+                if not (event.old_image_complete and event.new_image_complete):
+                    return self._invalidate("incomplete_update_images", cert)
+                if event.changed_cols_complete is False:
+                    return self._invalidate("unknown_changed_columns", cert)
+                if not (self.shape.fingerprint() <= old_map.keys()):
+                    return self._invalidate("missing_evidence_old", cert)
+                if not (self.shape.fingerprint() <= new_map.keys()):
+                    return self._invalidate("missing_evidence_new", cert)
+            elif eff_op == "INSERT":
+                if old_map or not event.new_image_complete:
+                    return self._invalidate(
+                        "incomplete_or_conflicting_insert_image", cert
+                    )
+                if not (self.shape.fingerprint() <= new_map.keys()):
+                    return self._invalidate("missing_evidence_new", cert)
+            elif eff_op == "DELETE":
+                if new_map or not event.old_image_complete:
+                    return self._invalidate(
+                        "incomplete_or_conflicting_delete_image", cert
+                    )
+                if not (self.shape.fingerprint() <= old_map.keys()):
+                    return self._invalidate("missing_evidence_old", cert)
+
+        if unavail_cols & self.shape.security_cols:
+            return self._invalidate("security_column_changed", cert)
+
+        if unavail_cols & self.shape.fingerprint():
+            cert.required_evidence = sorted(
+                self.shape.required_evidence() or self.shape.fingerprint()
+            )
+            cert.available_evidence = sorted(
+                (old_map.keys() & new_map.keys())
+                if (old_map and new_map)
+                else (new_map.keys() or old_map.keys())
+            )
+            return self._invalidate("missing_evidence_for_repair", cert)
+
+        if explicit_op:
+            op = explicit_op
+            if op == "INSERT" and (old_map or not new_map):
+                return self._invalidate("invalid_event_payload", cert)
+            if op == "DELETE" and (new_map or not old_map):
+                return self._invalidate("invalid_event_payload", cert)
+            if op == "UPDATE" and (not old_map or not new_map):
+                cert.required_evidence = sorted(self.shape.required_evidence())
+                cert.available_evidence = sorted(old_map.keys() & new_map.keys())
+                return self._invalidate("missing_evidence_for_repair", cert)
+        else:
+            if not old_map and new_map:
+                op = "INSERT"
+            elif old_map and not new_map:
+                op = "DELETE"
+            elif old_map and new_map:
+                op = "UPDATE"
+            else:
+                op = "EMPTY"
+
+        if op == "INSERT":
+            derived_cols = frozenset(new_map.keys()) | unavail_cols
+            if caller_cols and (caller_cols - unavail_cols) != frozenset(
+                new_map.keys()
+            ):
+                return self._invalidate("changed_cols_mismatch", cert)
+        elif op == "DELETE":
+            derived_cols = frozenset(old_map.keys()) | unavail_cols
+            if caller_cols and (caller_cols - unavail_cols) != frozenset(
+                old_map.keys()
+            ):
+                return self._invalidate("changed_cols_mismatch", cert)
+        elif op == "UPDATE":
+            common_keys = old_map.keys() & new_map.keys()
+            known_diff = frozenset(
+                k for k in common_keys if not _values_equal(old_map[k], new_map[k])
+            )
+            known_same = frozenset(
+                k for k in common_keys if _values_equal(old_map[k], new_map[k])
+            )
+            sym_diff = frozenset(old_map.keys() ^ new_map.keys())
+            derived_cols = known_diff | sym_diff | unavail_cols | caller_cols
+            if caller_cols:
+                non_unavail_caller = caller_cols - unavail_cols
+                if not (known_diff <= non_unavail_caller) or (
+                    non_unavail_caller & known_same
+                ):
+                    return self._invalidate("changed_cols_mismatch", cert)
+                if not sym_diff and non_unavail_caller != known_diff:
+                    return self._invalidate("changed_cols_mismatch", cert)
+        else:
+            derived_cols = unavail_cols
+
+        if op == "EMPTY":
+            if not caller_cols and not unavail_cols:
+                return self._invalidate("missing_evidence_for_repair", cert)
+            effective_changed = caller_cols | unavail_cols
+        else:
+            effective_changed = derived_cols
+
+        if op not in ("INSERT", "DELETE"):
+            if not (effective_changed & self.shape.fingerprint()):
+                return Decision.preserve("disjoint_columns", cert)
+
+        if (effective_changed & self.shape.security_cols) or (
+            op in ("INSERT", "DELETE") and self.shape.security_cols
+        ):
+            return self._invalidate("security_column_changed", cert)
+
+        if self.shape._has_unparsed_predicate:
+            cert.required_evidence = sorted(self.shape.required_evidence())
+            cert.available_evidence = sorted(
+                (old_map.keys() & new_map.keys())
+                if op == "UPDATE"
+                else (new_map.keys() if op == "INSERT" else old_map.keys())
+            )
+            return self._invalidate("missing_evidence_for_repair", cert)
+
         req = self.shape.required_evidence()
         cert.required_evidence = sorted(req)
 
         if op == "UPDATE":
-            common = old_map.keys() & new_map.keys()
-            diff_cols = {
-                k for k in common if not _values_equal(old_map[k], new_map[k])
-            } | (old_map.keys() ^ new_map.keys())
-            if not (diff_cols & self.shape.fingerprint()):
-                return Decision.preserve("disjoint_columns", cert)
-            if not (req <= old_map.keys() and req <= new_map.keys()):
-                self.is_invalidated = True
-                return Decision.invalidate("missing_evidence_for_repair", cert)
+            avail_old = set(old_map.keys())
+            avail_new = set(new_map.keys())
+            cert.available_evidence = sorted(avail_old & avail_new)
+            if not (req <= avail_old and req <= avail_new):
+                return self._invalidate("missing_evidence_for_repair", cert)
         elif op == "INSERT":
-            if not (req <= new_map.keys()):
-                self.is_invalidated = True
-                return Decision.invalidate("missing_evidence_for_repair", cert)
+            avail_new = set(new_map.keys())
+            cert.available_evidence = sorted(avail_new)
+            if not (req <= avail_new):
+                return self._invalidate("missing_evidence_for_repair", cert)
         elif op == "DELETE":
-            if not (req <= old_map.keys()):
-                self.is_invalidated = True
-                return Decision.invalidate("missing_evidence_for_repair", cert)
+            avail_old = set(old_map.keys())
+            cert.available_evidence = sorted(avail_old)
+            if not (req <= avail_old):
+                return self._invalidate("missing_evidence_for_repair", cert)
         else:
-            self.is_invalidated = True
-            return Decision.invalidate("missing_evidence_for_repair", cert)
-
-        old_in = op in ("UPDATE", "DELETE") and self.shape.predicate.matches(old_map)
-        new_in = op in ("UPDATE", "INSERT") and self.shape.predicate.matches(new_map)
-
-        if not old_in and not new_in:
-            return Decision.preserve("predicate_miss", cert)
+            cert.available_evidence = []
+            return self._invalidate("missing_evidence_for_repair", cert)
 
         try:
+            old_in = op in ("UPDATE", "DELETE") and self.shape.predicate.matches(
+                old_map
+            )
+            new_in = op in ("UPDATE", "INSERT") and self.shape.predicate.matches(
+                new_map
+            )
             old_g = self.shape.extract_group_key(old_map) if old_in else None
             new_g = self.shape.extract_group_key(new_map) if new_in else None
             old_v = (
@@ -1670,17 +1851,23 @@ class SortedMultisetExtremumCache:
                 if (new_in and new_map.get(agg_col) is not None)
                 else None
             )
+            if old_in:
+                hash(old_g)
+            if new_in:
+                hash(new_g)
         except (TypeError, ValueError, InvalidOperation):
-            self.is_invalidated = True
-            return Decision.invalidate("invalid_evidence_type", cert)
+            return self._invalidate("invalid_evidence_type", cert)
 
-        if old_in and new_in and old_g == new_g and old_v == new_v:
+        if not old_in and not new_in:
+            return Decision.preserve("predicate_miss", cert)
+
+        if old_in and new_in and _values_equal(old_g, new_g) and old_v == new_v:
             return Decision.preserve("noop_update", cert)
 
         same_group_replace = (
             old_in
             and new_in
-            and old_g == new_g
+            and _values_equal(old_g, new_g)
             and old_v is not None
             and new_v is not None
         )
@@ -1690,8 +1877,7 @@ class SortedMultisetExtremumCache:
                 old_g, old_v, allow_empty_window=same_group_replace
             )
             if not ok_rem:
-                self.is_invalidated = True
-                return Decision.invalidate("extremum_window_exhausted", cert)
+                return self._invalidate("extremum_window_exhausted", cert)
             if not same_group_replace:
                 self._refresh_group_value(old_g)
 
@@ -1699,8 +1885,7 @@ class SortedMultisetExtremumCache:
             self._insert_into_group(new_g, new_v)
             win_after = self._windows.get(new_g, [])
             if not win_after and self._group_counts.get(new_g, 0) > 0:
-                self.is_invalidated = True
-                return Decision.invalidate("extremum_window_exhausted", cert)
+                return self._invalidate("extremum_window_exhausted", cert)
             self._refresh_group_value(new_g)
 
         cert.repair_program = f"{self.agg_fn}_sorted_multiset_by_group"

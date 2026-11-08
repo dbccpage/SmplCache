@@ -11,17 +11,17 @@ served value is correct; that stays with the certifier (`smplcache.certify_event
 Layout:
 
 - `_engine.py`: the five-verb loop (propose / evaluate / authorize / record /
-  learn) with hash-chained receipts and a mistake memory. It is a verbatim
-  copy of `src/anomalon_workbench/tuner.py` from `dbccpage/owed_ai` at
-  commit `690ab5dca093eeaa768ddb9b1144f39ae95a7491` (sha256 recorded in
-  `VENDORED_ENGINE_SHA256`). SmplCache depends on no other repository; the
-  owed_ai module is the reference implementation and this copy is checked
-  against its hash in `tests/test_tuning.py`.
+  learn) with hash-chained receipts and a mistake memory (sha256 recorded in
+  `ENGINE_SHA256` / `VENDORED_ENGINE_SHA256` and checked in
+  `tests/test_tuning.py`).
 - `replay.py`: the benchmark replay (a write-heavy day with Zipfian skew),
   the SQLite oracle, and the plain / TTL baselines.
-- `spectral.py`: E1, eigenmode partitioning and the entropy drift detector.
-- `search.py`: E2, tree search over which shapes to materialize.
-- `bandit.py`: E3, Thompson-sampling admission under a shape cap.
+- `spectral.py`: E1, eigenmode partitioning, the entropy drift detector, and
+  `audit_partition_receipts`.
+- `search.py`: E2, tree search over which shapes to materialize and
+  `audit_config_receipts`.
+- `bandit.py`: E3, Thompson-sampling admission under a shape cap and
+  `audit_bandit_receipts`.
 - `mistakes.py`: E4, clustering of REREAD causes into reviewable suggestions.
 - `experiments.py`: runs every experiment against the baselines and writes
   the numbers behind `docs/EXPERIMENTS.md`.
@@ -35,6 +35,9 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from smplcache.tuning.bandit import audit_bandit_receipts
+from smplcache.tuning.search import audit_config_receipts
+from smplcache.tuning.spectral import audit_partition_receipts
 from smplcache.tuning._engine import (
     Authorization,
     Candidate,
@@ -57,19 +60,28 @@ from smplcache.tuning._engine import (
     replay,
 )
 
-VENDORED_ENGINE_SOURCE = "dbccpage/owed_ai@690ab5dca093eeaa768ddb9b1144f39ae95a7491:src/anomalon_workbench/tuner.py"
-VENDORED_ENGINE_SHA256 = "fbbf7631350c1ccc3142bbaf51c9ead9be3a3af06b5f41ef705cf7089a529a22"  # LF-normalised bytes
+ENGINE_SOURCE = "smplcache.tuning._engine"
+ENGINE_SHA256 = "fbbf7631350c1ccc3142bbaf51c9ead9be3a3af06b5f41ef705cf7089a529a22"  # LF-normalised bytes
+VENDORED_ENGINE_SOURCE = ENGINE_SOURCE
+VENDORED_ENGINE_SHA256 = ENGINE_SHA256
 
 
-def vendored_engine_sha256() -> str:
+def engine_sha256() -> str:
     """Hash of `_engine.py` with line endings normalised to LF (checkouts may use CRLF)."""
     raw = (Path(__file__).parent / "_engine.py").read_bytes().replace(b"\r\n", b"\n")
     return hashlib.sha256(raw).hexdigest()
 
 
+def vendored_engine_sha256() -> str:
+    """Alias for `engine_sha256()` retained for backward compatibility."""
+    return engine_sha256()
+
+
 __all__ = [
     "Authorization",
     "Candidate",
+    "ENGINE_SHA256",
+    "ENGINE_SOURCE",
     "Loop",
     "MistakeMemory",
     "Policy",
@@ -83,7 +95,11 @@ __all__ = [
     "VENDORED_ENGINE_SHA256",
     "VENDORED_ENGINE_SOURCE",
     "Verdict",
+    "audit_bandit_receipts",
+    "audit_config_receipts",
+    "audit_partition_receipts",
     "authorize",
+    "engine_sha256",
     "evaluate",
     "learn",
     "propose",

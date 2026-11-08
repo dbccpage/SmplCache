@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover - exercised only without the optional ex
     np = None  # type: ignore[assignment]
     HAS_NUMPY = False
 
-from smplcache.tuning._engine import Candidate, Verdict
+from smplcache.tuning._engine import Candidate, ReceiptLog, Verdict
 from smplcache.tuning.replay import CacheConfig, CacheSim, Day, benchmark_shapes
 
 
@@ -250,3 +250,92 @@ class PartitionReplayEvaluator:
             f"gain {improvement:.1%} below {self.min_improvement:.0%} resolution",
             evidence,
         )
+
+
+def audit_partition_receipts(
+    log: ReceiptLog,
+    day: Day,
+    current_partition: Mapping[str, str],
+    materialized: frozenset[str],
+    *,
+    min_improvement: float = PartitionReplayEvaluator.min_improvement,
+    min_writes: int = PartitionReplayEvaluator.min_writes,
+) -> list[dict[str, Any]]:
+    """Recount every ``evaluated`` repartition receipt directly with CacheSim.
+
+    Independent of `PartitionReplayEvaluator`: it re-derives rereads and
+    collateral flushes before and after from the recorded segment and compares
+    them, and the verdict they imply, with what the receipt claims. Returns one
+    entry per disagreement.
+    """
+    log.require_intact()
+    problems: list[dict[str, Any]] = []
+    for receipt in log:
+        if (
+            receipt.step != "evaluated"
+            or receipt.body.get("candidate", {}).get("kind") != "repartition"
+        ):
+            continue
+        verdict = receipt.body["verdict"]
+        evidence = verdict.get("evidence", {})
+        if day.writes < min_writes:
+            expected = "underdetermined"
+            if verdict["status"] != expected or evidence.get("writes") != day.writes:
+                problems.append(
+                    {
+                        "seq": receipt.seq,
+                        "claimed_writes": evidence.get("writes"),
+                        "recount_writes": day.writes,
+                        "claimed_status": verdict["status"],
+                        "recount_status": expected,
+                    }
+                )
+            continue
+        proposed = dict(receipt.body["candidate"]["payload"]["partition"])
+        before = CacheSim(
+            day,
+            CacheConfig(
+                materialized, current_partition, "partition", label="audit-before"
+            ),
+            fast=True,
+        ).run()
+        after = CacheSim(
+            day,
+            CacheConfig(materialized, proposed, "partition", label="audit-after"),
+            fast=True,
+        ).run()
+        improvement = (before.rereads - after.rereads) / max(before.rereads, 1)
+        expected = (
+            "supported"
+            if improvement >= min_improvement
+            else ("refuted" if improvement < 0 else "underdetermined")
+        )
+        claimed_rereads = (
+            evidence.get("rereads_before"),
+            evidence.get("rereads_after"),
+        )
+        claimed_collateral = (
+            evidence.get("collateral_before"),
+            evidence.get("collateral_after"),
+        )
+        if (
+            claimed_rereads != (before.rereads, after.rereads)
+            or claimed_collateral
+            != (before.collateral_flushes, after.collateral_flushes)
+            or expected != verdict["status"]
+        ):
+            problems.append(
+                {
+                    "seq": receipt.seq,
+                    "claimed_rereads": claimed_rereads,
+                    "recount_rereads": (before.rereads, after.rereads),
+                    "claimed_collateral": claimed_collateral,
+                    "recount_collateral": (
+                        before.collateral_flushes,
+                        after.collateral_flushes,
+                    ),
+                    "claimed_status": verdict["status"],
+                    "recount_status": expected,
+                }
+            )
+    return problems

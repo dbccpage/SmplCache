@@ -33,6 +33,19 @@ Relational theory normalizes data at rest (`smplcache.normal_forms`). SmplCache 
 
 ---
 
+## How SmplCache Compares
+
+| Capability / Boundary | **Look-Aside TTL Caches** *(Redis, Valkey, Memcached)* | **SQL Query Proxies** *(ProxySQL, PolyScale, PgBouncer)* | **Native DB Views** *(SQL Server Indexed Views, PG MatViews)* | **Streaming IVM Clusters** *(Materialize, RisingWave, ReadySet)* | **SmplCache + Simplex Normal Forms** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Disjoint-Column Write** (`UPDATE orders SET notes=...`) | Drops cached key or serves stale TTL value | Flushes cached queries touching `orders` | Updates/locks view index or requires manual `REFRESH` | Propagates event through dataflow graph | **`KEEP` (`preserve`) in $O(1)$** — 0 DB queries |
+| **Aggregate Value Delta** (`UPDATE orders SET amount=...`) | Drops key → full SQL re-execution on read | Drops query → full SQL re-execution on read | Synchronous write-path lock overhead or full `REFRESH` | Incremental update (requires cluster state) | **`FIX IN PLACE` (`repair`) in $O(1)$** — exact arithmetic delta |
+| **Multi-Table Join State Overhead** | Output-only (cannot repair joins in place) | Output-only (cannot repair joins in place) | Full index footprint inside primary OLTP DB | **Unbounded** (retains full base tables in memory/state) | **Bounded (`W-TinyLFU` `SharedJoinAuxPool`)** — retains hot working set with `max_total_rows` & `max_tombstones` |
+| **Incomplete CDC / Missing Before-Image** | Silent stale cache risk | Coarse table invalidation | N/A (internal to DB engine) | Requires `REPLICA IDENTITY FULL` or fails | **Three-Valued Boundary Certificate** — safely latches to `REREAD` (`invalidate`) with reason code |
+| **Fixes Un-Cacheable "Gravity Well" Schemas** | No | No | No | No | **Yes (`smplcache.normal_forms`)** — 3NF/BCNF decomposition checked by Tableau Chase + Postgres/MSSQL DDL |
+| **Deployment Footprint** | External KV store | Network proxy hop | Primary OLTP CPU & lock manager | Stateful distributed streaming cluster | **Embedded Python library / sidecar** (pairs with Redis, DuckDB, PostgreSQL 16, SQL Server 2022, MongoDB 7) |
+
+---
+
 ## 15-Minute Adoption Quickstart
 
 Get started with SmplCache in under 15 minutes:

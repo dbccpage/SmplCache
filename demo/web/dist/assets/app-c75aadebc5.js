@@ -1628,6 +1628,65 @@ ${escapeHtml(run?.claim_hygiene.next_test_needed ?? "")}
 • Note: ${escapeHtml(run?.timings_ms.workload_note ?? "")}
                   </div>
                 </div>
+              </div>
+              <div style="margin-top:0.9rem;">
+                <h3 class="panel-title" style="margin-bottom:0.45rem;">Architectural Comparison: SmplCache vs. Look-Aside Caches, SQL Proxies &amp; Streaming IVM</h3>
+                <div class="orders-table-wrap">
+                  <table class="orders-table" aria-label="Architectural comparison matrix">
+                    <thead>
+                      <tr>
+                        <th>Capability / Boundary</th>
+                        <th>Look-Aside TTL (Redis / Valkey)</th>
+                        <th>SQL Query Proxies (ProxySQL / PolyScale)</th>
+                        <th>Native DB Views (Indexed / MatViews)</th>
+                        <th>Streaming IVM (Materialize / ReadySet)</th>
+                        <th>SmplCache + Simplex Normal Forms</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td><strong>Disjoint-Column Write</strong></td>
+                        <td>Drops key or serves stale TTL</td>
+                        <td>Flushes table query cache</td>
+                        <td>Locks index or awaits REFRESH</td>
+                        <td>Propagates through dataflow</td>
+                        <td><strong>KEEP (preserve)</strong> in O(1) — 0 DB queries</td>
+                      </tr>
+                      <tr>
+                        <td><strong>Aggregate Value Delta</strong></td>
+                        <td>Drops key → full SQL rerun</td>
+                        <td>Drops query → full SQL rerun</td>
+                        <td>OLTP write lock or full REFRESH</td>
+                        <td>Incremental (requires cluster)</td>
+                        <td><strong>FIX IN PLACE (repair)</strong> in O(1) — exact delta</td>
+                      </tr>
+                      <tr>
+                        <td><strong>Multi-Table Join State</strong></td>
+                        <td>Output-only (no join repair)</td>
+                        <td>Output-only (no join repair)</td>
+                        <td>Full index in OLTP engine</td>
+                        <td>Unbounded base-table state</td>
+                        <td><strong>Bounded W-TinyLFU SharedJoinAuxPool</strong></td>
+                      </tr>
+                      <tr>
+                        <td><strong>Incomplete CDC Log</strong></td>
+                        <td>Silent stale cache risk</td>
+                        <td>Coarse table flush</td>
+                        <td>Internal to DB engine</td>
+                        <td>Requires full replica identity</td>
+                        <td><strong>REREAD (invalidate)</strong> certificate + DuckDB/SQL rebuild</td>
+                      </tr>
+                      <tr>
+                        <td><strong>Un-Cacheable Schema Repair</strong></td>
+                        <td>None</td>
+                        <td>None</td>
+                        <td>None</td>
+                        <td>None</td>
+                        <td><strong>3NF/BCNF Synthesis + Tableau Chase + Postgres/MSSQL DDL</strong></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
               </div>`
         : ""}
       </section>

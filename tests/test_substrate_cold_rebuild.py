@@ -5,6 +5,9 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Literal
+
+import pytest
 
 from smplcache import (
     AggregateCache,
@@ -13,16 +16,26 @@ from smplcache import (
     JoinCacheManager,
     Predicate,
     QueryShape,
+    SharedJoinAuxPool,
     SortedMultisetExtremumCache,
+    WalParsedRecord,
     WriteEvent,
     parse_join_sql,
     parse_sql,
     rebuild_join_cache,
 )
+from smplcache.substrate import HAS_DUCKDB
+
+SUBSTRATE_BACKENDS: list[Literal["sqlite", "duckdb"]] = (
+    ["sqlite", "duckdb"] if HAS_DUCKDB else ["sqlite"]
+)
 
 
-def test_substrate_cold_rebuild_full_lifecycle_sum_and_avg() -> None:
-    substrate = ColdRebuildSubstrate(backend="sqlite")
+@pytest.mark.parametrize("backend", SUBSTRATE_BACKENDS)
+def test_substrate_cold_rebuild_full_lifecycle_sum_and_avg(
+    backend: Literal["sqlite", "duckdb"],
+) -> None:
+    substrate = ColdRebuildSubstrate(backend=backend)
     initial_rows = [
         {
             "id": 1,
@@ -218,8 +231,11 @@ def test_substrate_cold_rebuild_full_lifecycle_sum_and_avg() -> None:
     substrate.close()
 
 
-def test_substrate_cold_rebuild_join_and_extremum() -> None:
-    substrate = ColdRebuildSubstrate(backend="sqlite")
+@pytest.mark.parametrize("backend", SUBSTRATE_BACKENDS)
+def test_substrate_cold_rebuild_join_and_extremum(
+    backend: Literal["sqlite", "duckdb"],
+) -> None:
+    substrate = ColdRebuildSubstrate(backend=backend)
     customers = [
         {"id": 10, "region": "us", "tier": "gold"},
         {"id": 20, "region": "eu", "tier": "silver"},
@@ -269,16 +285,19 @@ def test_substrate_cold_rebuild_join_and_extremum() -> None:
     substrate.close()
 
 
-def test_substrate_missing_before_image_update_and_sqlite_exact_decimal_sum() -> None:
+@pytest.mark.parametrize("backend", SUBSTRATE_BACKENDS)
+def test_substrate_missing_before_image_update_and_exact_decimal_sum(
+    backend: Literal["sqlite", "duckdb"],
+) -> None:
     """
     Regression test for:
     1. ColdRebuildSubstrate.apply_write_event applying an UPDATE when old=None
        (REPLICA IDENTITY NOTHING / missing before-image), so process_or_rebuild
        rebuilds the fresh post-update state rather than stale data.
-    2. Exact SQLite Decimal SUM/AVG (0.10 + 0.20 == 0.30, zero IEEE-754 float drift)
-       and Decimal GROUP BY keys.
+    2. Exact Decimal SUM/AVG (0.10 + 0.20 == 0.30, zero IEEE-754 float drift)
+       and Decimal GROUP BY keys across both SQLite and DuckDB.
     """
-    substrate = ColdRebuildSubstrate(backend="sqlite")
+    substrate = ColdRebuildSubstrate(backend=backend)
     rows = [
         {"id": 1, "grp": "A", "rate": Decimal("0.10"), "amt": Decimal("0.10")},
         {"id": 2, "grp": "A", "rate": Decimal("0.10"), "amt": Decimal("0.20")},
@@ -294,7 +313,7 @@ def test_substrate_missing_before_image_update_and_sqlite_exact_decimal_sum() ->
     oracle = AggregateCache.from_rows(shape, rows)
     assert cache.values == oracle.values == {"A": Decimal("0.30")}
 
-    # Grouping by a Decimal column in SQLite also works without float TypeError
+    # Grouping by a Decimal column also works without float TypeError
     rate_shape = parse_sql(
         "SELECT rate, SUM(amt) FROM ledger GROUP BY rate", name="sum_by_rate"
     ).shape
@@ -316,4 +335,183 @@ def test_substrate_missing_before_image_update_and_sqlite_exact_decimal_sum() ->
     assert dec.kind == DecisionKind.INVALIDATE
     assert rebuilt is True
     assert cache.values == {"A": Decimal("0.55")}
+    substrate.close()
+
+
+@pytest.mark.parametrize("backend", SUBSTRATE_BACKENDS)
+def test_substrate_shared_join_aux_pool_wal_tx_selective_cold_rebuild(
+    backend: Literal["sqlite", "duckdb"],
+) -> None:
+    """
+    End-to-end integration test connecting `ColdRebuildSubstrate` (`sqlite` and `duckdb`)
+    directly as the `oracle_tables_provider` for `SharedJoinAuxPool.ingest_wal`.
+    Verifies that during a multi-statement WAL transaction:
+    - an incomplete update on `regions` invalidates `q_3way` while `q_2way` repairs in place,
+    - at `COMMIT`, `ColdRebuildSubstrate.oracle_tables_provider()` selectively rebuilds
+      `q_3way` (`only_invalidated=True`) from the live SQL substrate without resetting `q_2way`,
+    - a rolled-back WAL transaction discards uncommitted mutations cleanly, and
+    - both queries match the SQL substrate ground truth at every committed boundary.
+    """
+    substrate = ColdRebuildSubstrate(backend=backend)
+    regions = [
+        {"id": 1, "region_name": "NA", "tax_zone": "us_east"},
+        {"id": 2, "region_name": "EU", "tax_zone": "eu_west"},
+    ]
+    customers = [
+        {"id": 10, "region_id": 1, "tier": "gold"},
+        {"id": 20, "region_id": 2, "tier": "silver"},
+    ]
+    orders = [
+        {"id": 100, "customer_id": 10, "status": "paid", "amount": Decimal("50.00")},
+        {"id": 101, "customer_id": 20, "status": "paid", "amount": Decimal("80.00")},
+    ]
+    substrate.create_and_seed_table("regions", regions, pk_col="id")
+    substrate.create_and_seed_table("customers", customers, pk_col="id")
+    substrate.create_and_seed_table("orders", orders, pk_col="id")
+
+    q_3way = parse_join_sql(
+        "SELECT r.region_name, c.tier, SUM(o.amount) "
+        "FROM orders o "
+        "JOIN customers c ON o.customer_id = c.id "
+        "JOIN regions r ON c.region_id = r.id "
+        "WHERE o.status = 'paid' "
+        "GROUP BY r.region_name, c.tier",
+        name="q_3way",
+    ).shape
+    q_2way = parse_join_sql(
+        "SELECT c.tier, SUM(o.amount) "
+        "FROM orders o "
+        "JOIN customers c ON o.customer_id = c.id "
+        "WHERE o.status = 'paid' "
+        "GROUP BY c.tier",
+        name="q_2way",
+    ).shape
+    assert q_3way is not None
+    assert q_2way is not None
+
+    pool = SharedJoinAuxPool(
+        [q_3way, q_2way],
+        max_rows_per_table=10,
+        eviction_policy="wtinylfu",
+    )
+    substrate.rebuild_shared_join_pool(pool)
+    initial_rebuilds = substrate.cold_rebuild_count
+    assert initial_rebuilds == 1
+
+    provider = substrate.oracle_tables_provider(["orders", "customers", "regions"])
+
+    # Transaction 1:
+    # - Complete order INSERT (+30.00 for customer 10 -> gold / NA)
+    # - Incomplete regions UPDATE (missing before-image on region 2: EU -> EMEA)
+    ev_order_ins = WriteEvent(
+        relation="orders",
+        old=None,
+        new={
+            "id": 102,
+            "customer_id": 10,
+            "status": "paid",
+            "amount": Decimal("30.00"),
+        },
+        explicit_operation="INSERT",
+        event_id="tx1_ins",
+    )
+    ev_region_upd_db = WriteEvent(
+        relation="regions",
+        old={"id": 2, "region_name": "EU", "tax_zone": "eu_west"},
+        new={"id": 2, "region_name": "EMEA", "tax_zone": "eu_west"},
+        explicit_operation="UPDATE",
+        event_id="tx1_reg_db",
+    )
+    substrate.apply_write_event(ev_order_ins)
+    substrate.apply_write_event(ev_region_upd_db)
+
+    pool.ingest_wal(
+        {"status": "BEGIN", "id": "tx_sub_1", "lsn": "0/500"},
+        on_invalidate=provider,
+    )
+    pool.ingest_wal(
+        {
+            "op": "c",
+            "source": {"table": "orders", "txId": "tx_sub_1", "lsn": "0/501"},
+            "before": None,
+            "after": {
+                "id": 102,
+                "customer_id": 10,
+                "status": "paid",
+                "amount": Decimal("30.00"),
+            },
+        },
+        on_invalidate=provider,
+    )
+    pool.ingest_wal(
+        {
+            "op": "u",
+            "source": {"table": "regions", "txId": "tx_sub_1", "lsn": "0/502"},
+            "before": None,
+            "after": {"id": 2, "region_name": "EMEA", "tax_zone": "eu_west"},
+        },
+        on_invalidate=provider,
+    )
+    decs_tx1 = pool.ingest_wal(
+        {"status": "COMMIT", "id": "tx_sub_1", "lsn": "0/505", "event_count": 2},
+        on_invalidate=provider,
+    )
+    assert len(decs_tx1["q_3way"]) == 2
+    assert len(decs_tx1["q_2way"]) == 2
+    assert decs_tx1["q_3way"][1].kind == DecisionKind.INVALIDATE
+    assert decs_tx1["q_2way"][1].kind == DecisionKind.PRESERVE
+    # Provider was invoked exactly once at COMMIT to selectively rebuild q_3way
+    assert substrate.cold_rebuild_count == initial_rebuilds + 1
+    assert pool.invalidated_queries == set()
+
+    # Transaction 2: Rolled-back order DELETE should not affect pool state
+    pool.ingest_wal(
+        {"status": "BEGIN", "id": "tx_sub_2", "lsn": "0/600"},
+        on_invalidate=provider,
+    )
+    pool.ingest_wal(
+        {
+            "op": "d",
+            "source": {"table": "orders", "txId": "tx_sub_2", "lsn": "0/601"},
+            "before": {
+                "id": 100,
+                "customer_id": 10,
+                "status": "paid",
+                "amount": Decimal("50.00"),
+            },
+            "after": None,
+        },
+        on_invalidate=provider,
+    )
+    decs_tx2 = pool.ingest_wal(
+        {"status": "ROLLBACK", "id": "tx_sub_2", "lsn": "0/602"},
+        on_invalidate=provider,
+    )
+    assert decs_tx2["q_3way"][0].kind == DecisionKind.PRESERVE
+    assert decs_tx2["q_3way"][0].reason == "transaction_rollback"
+    assert substrate.cold_rebuild_count == initial_rebuilds + 1
+
+    # Verify both queries in the shared pool match fresh ground-truth SQL rebuilds
+    live_tables = {
+        rel: substrate.fetch_table_rows(rel)
+        for rel in ("orders", "customers", "regions")
+    }
+    oracle_3way = rebuild_join_cache(q_3way, live_tables)
+    oracle_2way = rebuild_join_cache(q_2way, live_tables)
+    assert (
+        pool.caches["q_3way"].values
+        == oracle_3way.values
+        == {
+            ("NA", "gold"): Decimal("80.00"),
+            ("EMEA", "silver"): Decimal("80.00"),
+        }
+    )
+    assert (
+        pool.caches["q_2way"].values
+        == oracle_2way.values
+        == {
+            "gold": Decimal("80.00"),
+            "silver": Decimal("80.00"),
+        }
+    )
     substrate.close()

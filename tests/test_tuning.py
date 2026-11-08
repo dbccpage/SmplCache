@@ -74,7 +74,7 @@ try:
 except ImportError:  # pragma: no cover
     HAS_NUMPY = False
 
-SMALL = dict(seed=3, writes=600)
+SMALL: dict[str, Any] = dict(seed=3, writes=600)
 NAMES = [s.name for s in benchmark_shapes()]
 CACHEABLE = frozenset(s.name for s in benchmark_shapes() if s.agg_fn is not None)
 
@@ -298,10 +298,15 @@ class TestMistakes(unittest.TestCase):
             ),
         )
         applied: list[Candidate] = []
+
+        def _record_apply(c: Candidate) -> Mapping[str, Any]:
+            applied.append(c)
+            return {}
+
         summary = loop.run_once(
             {"result": plain},
             {"day": day, "materialized": frozenset(NAMES)},
-            apply=lambda c: applied.append(c) or {},
+            apply=_record_apply,
             run_label="run-1",
         )
         self.assertGreaterEqual(summary.needs_human, 2)
@@ -372,6 +377,8 @@ class TestStorePort(unittest.TestCase):
         )
         self.assertIsNone(store.get("orders:sum"))
         receipt = store.get(store.receipt_key("orders:sum", cert.event_id))
+        self.assertIsNotNone(receipt)
+        assert receipt is not None
         self.assertEqual(receipt["decision"], "invalidate")
         self.assertEqual(receipt["reason"], "missing_evidence_for_repair")
 
@@ -581,6 +588,331 @@ class TestMutations(unittest.TestCase):
             "UPDATE",
         )
         self.assertEqual(certify_event(shape, full).kind, DecisionKind.REPAIR)
+
+    def test_m12_lying_partition_evaluator_is_caught_by_the_receipt_audit(
+        self,
+    ) -> None:
+        from smplcache.tuning import audit_partition_receipts
+        from smplcache.tuning.spectral import (
+            PartitionReplayEvaluator,
+            relation_partition,
+        )
+
+        day = generate_day(**SMALL)
+        current = relation_partition(NAMES)
+        bad_part = {n: "single_bucket" for n in NAMES}
+        cand = Candidate(
+            "repartition",
+            {"k": 1, "partition": bad_part},
+            "spectral-repartition-proposer",
+        )
+
+        class LyingPartitionEvaluator:
+            name = "partition-replay-evaluator"
+
+            def evaluate(self, c: Candidate, h: Any) -> Verdict:
+                return Verdict(
+                    "supported",
+                    self.name,
+                    "mutated_partition_support",
+                    {
+                        "improvement": 0.25,
+                        "rereads_before": 100,
+                        "rereads_after": 75,
+                        "collateral_before": 50,
+                        "collateral_after": 10,
+                    },
+                )
+
+        history = {
+            "day": day,
+            "current_partition": current,
+            "materialized": frozenset(NAMES),
+        }
+        liar_loop = Loop(
+            _Proposer([cand]),
+            LyingPartitionEvaluator(),
+            PolicyAuthorizer(),
+            Policy("e1", auto_approve_kinds=frozenset({"repartition"})),
+        )
+        liar_loop.run_once({}, history, run_label="e1-liar")
+        problems = audit_partition_receipts(
+            liar_loop.log, day, current, frozenset(NAMES), min_writes=100
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0]["claimed_status"], "supported")
+        self.assertEqual(problems[0]["recount_status"], "refuted")
+        self.assertEqual([r for r in liar_loop.log if r.step == "learned"], [])
+
+        honest_loop = Loop(
+            _Proposer([cand]),
+            PartitionReplayEvaluator(min_writes=100),
+            PolicyAuthorizer(),
+            Policy("e1", auto_approve_kinds=frozenset({"repartition"})),
+        )
+        honest_loop.run_once({}, history, run_label="e1-honest")
+        self.assertEqual(
+            audit_partition_receipts(
+                honest_loop.log, day, current, frozenset(NAMES), min_writes=100
+            ),
+            [],
+        )
+        self.assertEqual(len([r for r in honest_loop.log if r.step == "learned"]), 1)
+
+    def test_m13_lying_bandit_evaluator_is_caught_by_the_receipt_audit(self) -> None:
+        from smplcache.tuning import audit_bandit_receipts
+        from smplcache.tuning.bandit import AdmissionReplayEvaluator
+
+        day = generate_day(**SMALL)
+        # Inverted prior: heavily rewards never-hit shapes and penalizes hot shapes
+        flat_res = run_capped(
+            day, CACHEABLE, 4, ThompsonAdmission(None, 0), "flat", fast=True
+        )
+        inverted_prior = {
+            n: [
+                1.0 + s.epochs_without_hit * 50.0,
+                1.0 + s.epochs_with_hit * 50.0,
+            ]
+            for n, s in flat_res.per_shape.items()
+        }
+        cand = Candidate(
+            "admission_prior",
+            {"prior": inverted_prior, "cap": 4},
+            "admission-prior-proposer",
+        )
+
+        class LyingBanditEvaluator:
+            name = "admission-replay-evaluator"
+
+            def evaluate(self, c: Candidate, h: Any) -> Verdict:
+                return Verdict(
+                    "supported",
+                    self.name,
+                    "mutated_bandit_support",
+                    {
+                        "reads": day.reads,
+                        "db_reads_flat": 500,
+                        "db_reads_learned": 100,
+                        "improvement": 0.80,
+                    },
+                )
+
+        history = {"day": day, "materialized": CACHEABLE}
+        liar_loop = Loop(
+            _Proposer([cand]),
+            LyingBanditEvaluator(),
+            PolicyAuthorizer(),
+            Policy("e3", auto_approve_kinds=frozenset({"admission_prior"})),
+        )
+        liar_loop.run_once({}, history, run_label="e3-liar")
+        problems = audit_bandit_receipts(liar_loop.log, day, CACHEABLE)
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0]["claimed_status"], "supported")
+        self.assertNotEqual(
+            problems[0]["claimed_db_reads"], problems[0]["recount_db_reads"]
+        )
+
+        honest_loop = Loop(
+            _Proposer([cand]),
+            AdmissionReplayEvaluator(),
+            PolicyAuthorizer(),
+            Policy("e3", auto_approve_kinds=frozenset({"admission_prior"})),
+        )
+        honest_loop.run_once({}, history, run_label="e3-honest")
+        self.assertEqual(audit_bandit_receipts(honest_loop.log, day, CACHEABLE), [])
+
+    def test_g1_receipt_body_edited_hash_kept_is_caught(self) -> None:
+        loop = Loop(
+            _Proposer([Candidate("tweak", {"x": 1}, "p")]),
+            _Evaluator("supported"),
+            PolicyAuthorizer(),
+            Policy("t", auto_approve_kinds=frozenset({"tweak"})),
+        )
+        loop.run_once({}, None, apply=lambda c: {"ok": True})
+        receipts = loop.log.to_json()
+        receipts[1]["body"] = {**receipts[1]["body"], "run": "tampered"}
+        tampered = ReceiptLog.from_json(receipts)
+        self.assertEqual(tampered.verify(), 1)
+        with self.assertRaises(ReceiptChainBroken):
+            replay(tampered)
+        self.assertEqual(loop.log.verify(), -1)
+
+    def test_g2_receipt_deleted_from_middle_is_caught(self) -> None:
+        loop = Loop(
+            _Proposer([Candidate("tweak", {"x": 1}, "p")]),
+            _Evaluator("supported"),
+            PolicyAuthorizer(),
+            Policy("t", auto_approve_kinds=frozenset({"tweak"})),
+        )
+        loop.run_once({}, None, apply=lambda c: {"ok": True})
+        receipts = loop.log.to_json()
+        del receipts[1]
+        truncated = ReceiptLog.from_json(receipts)
+        self.assertEqual(truncated.verify(), 1)
+        with self.assertRaises(ReceiptChainBroken):
+            replay(truncated)
+        self.assertEqual(loop.log.verify(), -1)
+
+    def test_g3_first_receipt_hash_reversed_is_caught(self) -> None:
+        loop = Loop(
+            _Proposer([Candidate("tweak", {"x": 1}, "p")]),
+            _Evaluator("supported"),
+            PolicyAuthorizer(),
+            Policy("t", auto_approve_kinds=frozenset({"tweak"})),
+        )
+        loop.run_once({}, None, apply=lambda c: {"ok": True})
+        receipts = loop.log.to_json()
+        receipts[0]["hash"] = receipts[0]["hash"][::-1]
+        corrupted = ReceiptLog.from_json(receipts)
+        self.assertEqual(corrupted.verify(), 0)
+        with self.assertRaises(ReceiptChainBroken):
+            replay(corrupted)
+        self.assertEqual(loop.log.verify(), -1)
+
+    def test_g4_proposer_and_authorizer_sharing_name_raises_role_conflict(
+        self,
+    ) -> None:
+        cand = Candidate("tweak", {"x": 1}, "p")
+
+        class SameNameAuthorizer:
+            name = "p"
+
+            def authorize(self, c: Candidate, v: Verdict, p: Policy) -> Any:
+                from smplcache.tuning import Authorization
+
+                return Authorization("approved", self.name, "ok", p.policy_id)
+
+        with self.assertRaises(RoleConflict):
+            Loop(
+                _Proposer([cand]),
+                _Evaluator("supported"),
+                SameNameAuthorizer(),
+                Policy("t"),
+            )
+        valid_loop = Loop(
+            _Proposer([cand]),
+            _Evaluator("supported"),
+            PolicyAuthorizer(),
+            Policy("t"),
+        )
+        self.assertIsNotNone(valid_loop)
+
+    def test_g5_rubber_stamp_authorizer_approving_refuted_verdict_is_downgraded(
+        self,
+    ) -> None:
+        from smplcache.tuning import Authorization
+
+        cand = Candidate("tweak", {"x": 1}, "p")
+        policy = Policy("t", auto_approve_kinds=frozenset({"tweak"}))
+
+        class RubberStampAuthorizer:
+            name = "rubber-stamp"
+
+            def authorize(self, c: Candidate, v: Verdict, p: Policy) -> Authorization:
+                return Authorization("approved", self.name, "always yes", p.policy_id)
+
+        auth = authorize(
+            RubberStampAuthorizer(),
+            cand,
+            Verdict("refuted", "e", "degrades latency"),
+            policy,
+        )
+        self.assertEqual(auth.status, "denied")
+        self.assertIn("refuted", auth.reason)
+
+        honest_auth = authorize(
+            PolicyAuthorizer(),
+            cand,
+            Verdict("refuted", "e", "degrades latency"),
+            policy,
+        )
+        self.assertEqual(honest_auth.status, "denied")
+
+    def test_g6_mistake_memory_removed_vs_restored(self) -> None:
+        self.test_m5_mistake_memory_removed_repeats_the_mistake()
+
+    def test_g7_evaluator_that_never_refutes_is_caught_by_recount_and_missing_learned_receipts(
+        self,
+    ) -> None:
+        self.test_m8_lying_held_out_evaluator_is_caught_by_the_receipt_audit()
+        self.test_m12_lying_partition_evaluator_is_caught_by_the_receipt_audit()
+        self.test_m13_lying_bandit_evaluator_is_caught_by_the_receipt_audit()
+
+    def test_g8_apply_raising_records_apply_failed_receipt(self) -> None:
+        cand = Candidate("tweak", {"x": 1}, "p")
+        policy = Policy("t", auto_approve_kinds=frozenset({"tweak"}))
+        loop = Loop(
+            _Proposer([cand]),
+            _Evaluator("supported"),
+            PolicyAuthorizer(),
+            policy,
+        )
+
+        def failing_apply(c: Candidate) -> Mapping[str, Any]:
+            raise RuntimeError("simulated apply failure")
+
+        summary = loop.run_once({}, None, apply=failing_apply, run_label="fail-run")
+        self.assertEqual(summary.applied, 0)
+        self.assertEqual(summary.apply_failed, 1)
+        failed_receipts = [r for r in loop.log if r.step == "apply_failed"]
+        self.assertEqual(len(failed_receipts), 1)
+        self.assertIn(
+            "RuntimeError: simulated apply failure", failed_receipts[0].body["error"]
+        )
+        self.assertEqual(loop.log.verify(), -1)
+
+        ok_loop = Loop(
+            _Proposer([cand]),
+            _Evaluator("supported"),
+            PolicyAuthorizer(),
+            policy,
+        )
+        ok_summary = ok_loop.run_once(
+            {}, None, apply=lambda c: {"applied": True}, run_label="ok-run"
+        )
+        self.assertEqual(ok_summary.applied, 1)
+        self.assertEqual(ok_summary.apply_failed, 0)
+        self.assertEqual(ok_loop.log.verify(), -1)
+
+    def test_no_external_ip_references_in_tuning_or_mutations_doc(self) -> None:
+        from pathlib import Path
+        import smplcache.tuning as tuning_pkg
+
+        repo_root = Path(tuning_pkg.__file__).resolve().parents[2]
+        tuning_dir = repo_root / "smplcache" / "tuning"
+        mutations_doc = repo_root / "docs" / "MUTATIONS.md"
+        forbidden_tokens = ("owed" + "_ai", "anomalon" + "_workbench")
+
+        for py_file in sorted(tuning_dir.glob("*.py")):
+            text = py_file.read_text(encoding="utf-8")
+            for token in forbidden_tokens:
+                self.assertNotIn(token, text, f"{token} found in {py_file}")
+
+        doc_text = mutations_doc.read_text(encoding="utf-8")
+        for token in forbidden_tokens:
+            self.assertNotIn(token, doc_text, f"{token} found in {mutations_doc}")
+
+        self.assertEqual(tuning_pkg.engine_sha256(), tuning_pkg.ENGINE_SHA256)
+        self.assertTrue(callable(tuning_pkg.audit_partition_receipts))
+        self.assertTrue(callable(tuning_pkg.audit_config_receipts))
+        self.assertTrue(callable(tuning_pkg.audit_bandit_receipts))
+
+
+def test_bandit_and_engine_mutations_g1_through_g8_and_e1_e3_audits() -> None:
+    """
+    Execute all engine mutations G1-G8, E1/E3 receipt recount audits (M12/M13),
+    and the zero-external-IP coupling check.
+    """
+    suite = TestMutations()
+    suite.test_g1_receipt_body_edited_hash_kept_is_caught()
+    suite.test_g2_receipt_deleted_from_middle_is_caught()
+    suite.test_g3_first_receipt_hash_reversed_is_caught()
+    suite.test_g4_proposer_and_authorizer_sharing_name_raises_role_conflict()
+    suite.test_g5_rubber_stamp_authorizer_approving_refuted_verdict_is_downgraded()
+    suite.test_g6_mistake_memory_removed_vs_restored()
+    suite.test_g7_evaluator_that_never_refutes_is_caught_by_recount_and_missing_learned_receipts()
+    suite.test_g8_apply_raising_records_apply_failed_receipt()
+    suite.test_no_external_ip_references_in_tuning_or_mutations_doc()
 
 
 if __name__ == "__main__":

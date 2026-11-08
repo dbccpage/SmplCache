@@ -16,9 +16,9 @@ from decimal import Decimal
 import importlib
 import re
 import sqlite3
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
-from smplcache.join import JoinCacheManager, MultiTableJoinShape
+from smplcache.join import JoinCacheManager, MultiTableJoinShape, SharedJoinAuxPool
 from smplcache.normal_forms import SortedMultisetExtremumCache
 from smplcache.smplcache import (
     AggregateCache,
@@ -440,6 +440,42 @@ class ColdRebuildSubstrate:
         tables = {rel: self.fetch_table_rows(rel) for rel in manager.shape.relations()}
         manager.rebuild(tables)
         return manager.cache
+
+    def rebuild_shared_join_pool(
+        self,
+        pool: SharedJoinAuxPool,
+        *,
+        only_invalidated: bool = False,
+    ) -> dict[str, AggregateCache]:
+        """
+        Rebuild `pool` (either all shapes or only invalidated shapes when
+        `only_invalidated=True`) from the current SQL substrate snapshot.
+        """
+        self.cold_rebuild_count += 1
+        all_rels = sorted({rel for shape in pool.shapes for rel in shape.relations()})
+        tables = {rel: self.fetch_table_rows(rel) for rel in all_rels}
+        pool.rebuild(tables, only_invalidated=only_invalidated)
+        return pool.caches
+
+    def oracle_tables_provider(
+        self, relations: Sequence[str] | None = None
+    ) -> Callable[[], dict[str, list[dict[str, Any]]]]:
+        """
+        Return a callable suitable for `SharedJoinAuxPool.ingest_wal(..., oracle_tables_provider=...)`
+        or `WalStreamProcessor(..., oracle_tables_provider=...)` that fetches the
+        committed table snapshot from this SQL substrate on cold-rebuild boundaries.
+        """
+
+        def _provider() -> dict[str, list[dict[str, Any]]]:
+            self.cold_rebuild_count += 1
+            target_rels = (
+                [normalize_relation(r) for r in relations]
+                if relations is not None
+                else sorted(self._table_columns.keys())
+            )
+            return {rel: self.fetch_table_rows(rel) for rel in target_rels}
+
+        return _provider
 
     def rebuild_extremum_cache(
         self, ext_cache: SortedMultisetExtremumCache

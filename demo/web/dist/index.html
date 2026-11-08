@@ -205,6 +205,64 @@ th.id, td.id { width: 48px; font-family: var(--mono); color: var(--ink-2); }
     </section>
   </div>
 
+  <div class="label" style="margin-top:4px;">Architectural Comparison Across Caching &amp; IVM Categories</div>
+  <div class="card cmp-box">
+    <table class="cmp" aria-label="Architectural comparison across caching and incremental view maintenance categories">
+      <thead>
+        <tr>
+          <th>Boundary / Capability</th>
+          <th>Redis / Look-Aside TTL</th>
+          <th>SQL Query Proxies (ProxySQL / PolyScale)</th>
+          <th>Native DB Views (Indexed / MatViews)</th>
+          <th>Streaming IVM Clusters (Materialize / ReadySet)</th>
+          <th>SmplCache + Simplex Normal Forms</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="who">Disjoint column write</td>
+          <td class="what">Drops key or serves stale TTL</td>
+          <td class="what">Flushes table query cache</td>
+          <td class="what">Locks index or awaits REFRESH</td>
+          <td class="what">Propagates through dataflow</td>
+          <td class="what"><span class="word kept">KEEP</span>O(1) boundary check (0 DB reads)</td>
+        </tr>
+        <tr>
+          <td class="who">Aggregate value delta</td>
+          <td class="what">Drops key → full SQL rerun</td>
+          <td class="what">Drops query → full SQL rerun</td>
+          <td class="what">OLTP write lock or full REFRESH</td>
+          <td class="what">Incremental (requires cluster)</td>
+          <td class="what"><span class="word fixed">FIX IN PLACE</span>O(1) arithmetic delta</td>
+        </tr>
+        <tr>
+          <td class="who">Multi-table join state</td>
+          <td class="what">Output-only (no join repair)</td>
+          <td class="what">Output-only (no join repair)</td>
+          <td class="what">Full index in OLTP engine</td>
+          <td class="what">Unbounded base-table state</td>
+          <td class="what"><span class="word rebuilt">BOUNDED</span>W-TinyLFU SharedJoinAuxPool</td>
+        </tr>
+        <tr>
+          <td class="who">Incomplete CDC log</td>
+          <td class="what">Silent stale cache risk</td>
+          <td class="what">Coarse table flush</td>
+          <td class="what">Internal to DB engine</td>
+          <td class="what">Requires full replica identity</td>
+          <td class="what"><span class="word refused">REREAD</span>Fail-closed certificate &amp; DuckDB/SQL rebuild</td>
+        </tr>
+        <tr class="us">
+          <td class="who">Gravity-well schema fix</td>
+          <td class="what">None</td>
+          <td class="what">None</td>
+          <td class="what">None</td>
+          <td class="what">None</td>
+          <td class="what"><b>3NF / BCNF + Tableau Chase + Auto-DDL</b> (<a href="/lab/">Open /lab/ normalizer</a>)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
   <p class="foot">Numbers come from the SmplCache demo data (1,000 orders, 250 customers). Query counts are this demo only, not a benchmark. The materialized view is counted as refreshed after each change.</p>
 </div>
   <footer class="an-footer">

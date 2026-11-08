@@ -26,7 +26,7 @@ from dataclasses import dataclass
 import random
 from typing import Any, Mapping, Sequence
 
-from smplcache.tuning._engine import Candidate, Verdict
+from smplcache.tuning._engine import Candidate, ReceiptLog, Verdict
 from smplcache.tuning.replay import CacheConfig, CacheSim, Day, ReplayResult
 
 
@@ -194,3 +194,86 @@ class AdmissionReplayEvaluator:
             f"gain {improvement:.1%} below {self.min_improvement:.0%} resolution",
             evidence,
         )
+
+
+def audit_bandit_receipts(
+    log: ReceiptLog,
+    day: Day,
+    materialized: frozenset[str],
+    *,
+    min_improvement: float = AdmissionReplayEvaluator.min_improvement,
+    seed: int = AdmissionReplayEvaluator.seed,
+) -> list[dict[str, Any]]:
+    """Recount every ``evaluated`` admission_prior receipt directly with run_capped.
+
+    Independent of `AdmissionReplayEvaluator`: it re-derives database reads under
+    the flat and proposed priors from the recorded segment and compares them, and
+    the verdict they imply, with what the receipt claims. Returns one entry per
+    disagreement.
+    """
+    log.require_intact()
+    problems: list[dict[str, Any]] = []
+    for receipt in log:
+        if (
+            receipt.step != "evaluated"
+            or receipt.body.get("candidate", {}).get("kind") != "admission_prior"
+        ):
+            continue
+        verdict = receipt.body["verdict"]
+        evidence = verdict.get("evidence", {})
+        if day.reads < 100:
+            expected = "underdetermined"
+            if verdict["status"] != expected or evidence.get("reads") != day.reads:
+                problems.append(
+                    {
+                        "seq": receipt.seq,
+                        "claimed_reads": evidence.get("reads"),
+                        "recount_reads": day.reads,
+                        "claimed_status": verdict["status"],
+                        "recount_status": expected,
+                    }
+                )
+            continue
+        payload = receipt.body["candidate"]["payload"]
+        cap = int(payload["cap"])
+        prior = {k: (float(v[0]), float(v[1])) for k, v in payload["prior"].items()}
+        flat = run_capped(
+            day,
+            materialized,
+            cap,
+            ThompsonAdmission(None, seed),
+            "audit-flat",
+            fast=True,
+        )
+        learned = run_capped(
+            day,
+            materialized,
+            cap,
+            ThompsonAdmission(prior, seed),
+            "audit-learned",
+            fast=True,
+        )
+        improvement = (flat.db_reads - learned.db_reads) / max(flat.db_reads, 1)
+        expected = (
+            "supported"
+            if improvement >= min_improvement
+            else ("refuted" if improvement < 0 else "underdetermined")
+        )
+        claimed = (
+            evidence.get("db_reads_flat"),
+            evidence.get("db_reads_learned"),
+        )
+        if (
+            claimed != (flat.db_reads, learned.db_reads)
+            or expected != verdict["status"]
+        ):
+            problems.append(
+                {
+                    "seq": receipt.seq,
+                    "claimed_db_reads": claimed,
+                    "recount_db_reads": (flat.db_reads, learned.db_reads),
+                    "claimed_status": verdict["status"],
+                    "recount_status": expected,
+                }
+            )
+    return problems

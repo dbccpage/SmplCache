@@ -26,6 +26,7 @@ from smplcache import (
     RedisStoreAdapter,
     RegisteredShapesRegistry,
     SharedJoinAuxPool,
+    SortedMultisetExtremumCache,
     StoreApplicationError,
     WalStreamProcessor,
     WriteEvent,
@@ -1793,3 +1794,275 @@ def test_shared_join_aux_pool_wal_tx_violations_and_selective_rebuild() -> None:
     assert viol_decs["q1_paid_sum"][0].kind == DecisionKind.INVALIDATE
     assert viol_decs["q1_paid_sum"][0].reason == "transaction_boundary_violation"
     assert viol_decs["q2_all_count"][0].kind == DecisionKind.INVALIDATE
+
+
+_COMPLETENESS_CASE_STRATEGY = st.fixed_dictionaries(
+    {
+        "relation": st.sampled_from(["orders", "customers", "audit_log"]),
+        "op": st.sampled_from(["UPDATE", "INSERT", "DELETE", "TRUNCATE"]),
+        "old_complete": st.sampled_from([None, True, False]),
+        "new_complete": st.sampled_from([None, True, False]),
+        "cols_complete": st.sampled_from([None, True, False]),
+        "drop_old_fp": st.booleans(),
+        "drop_new_fp": st.booleans(),
+        "unavail_kind": st.sampled_from(["none", "fp", "sec"]),
+        "touch_sec": st.booleans(),
+        "tamper_changed_cols": st.booleans(),
+        "json_kind": st.sampled_from(["scalar", "depth64", "depth65", "cyclic", "nan"]),
+    }
+)
+
+
+@settings(max_examples=80, deadline=None)
+@given(case=_COMPLETENESS_CASE_STRATEGY)
+def test_hypothesis_join_and_extremum_completeness_and_deep_json_guards(
+    case: dict[str, Any],
+) -> None:
+    """
+    Hypothesis property test + deterministic boundary checks verifying unified
+    fail-closed CDC completeness (`old_image_complete`, `new_image_complete`,
+    `changed_cols_complete`), `unavailable_cols`, `security_cols`,
+    `changed_cols_mismatch`, unrelated-table `TRUNCATE`, recursive JSON depth > 64 /
+    cyclic / NaN guards, and stale state clearing across `certify_join_event` and
+    `SortedMultisetExtremumCache.process`.
+    """
+    join_res = parse_join_sql(
+        "SELECT customers.tier, SUM(orders.amount) "
+        "FROM orders JOIN customers ON orders.customer_id = customers.id "
+        "WHERE orders.status = 'paid' GROUP BY customers.tier",
+        name="join_paid_sum",
+    )
+    assert join_res.is_supported and join_res.shape is not None
+    base_join_shape = join_res.shape
+    from dataclasses import replace
+
+    join_shape = replace(
+        base_join_shape,
+        security_cols=frozenset({("orders", "tenant_id"), ("customers", "tenant_id")}),
+    )
+
+    ext_shape = QueryShape(
+        relation="orders",
+        agg_fn="min",
+        agg_col="amount",
+        group_cols=("customer_id",),
+        predicate=Predicate.from_eq("status", "paid"),
+        security_cols={"tenant_id"},
+        name="min_paid_orders",
+    )
+
+    seed_tables = {
+        "customers": [
+            {"id": 1, "tier": "gold", "tenant_id": "t1", "notes": "init"},
+        ],
+        "orders": [
+            {
+                "id": 10,
+                "customer_id": 1,
+                "status": "paid",
+                "amount": Decimal("50"),
+                "tenant_id": "t1",
+                "memo": "m0",
+            },
+            {
+                "id": 11,
+                "customer_id": 1,
+                "status": "paid",
+                "amount": Decimal("80"),
+                "tenant_id": "t1",
+                "memo": "m1",
+            },
+        ],
+    }
+    aux_state = JoinAuxState.from_tables(join_shape, seed_tables)
+    ext_cache = SortedMultisetExtremumCache.from_rows(
+        ext_shape, seed_tables["orders"], agg_fn="min", max_window_per_group=2
+    )
+    assert ext_cache.values == {1: Decimal("50")}
+
+    # Build nested / special JSON value for disjoint column
+    json_kind = case["json_kind"]
+    if json_kind == "scalar":
+        extra_val: Any = "ok"
+    elif json_kind == "depth64":
+        extra_val = "leaf"
+        for _ in range(64):
+            extra_val = [extra_val]
+    elif json_kind == "depth65":
+        extra_val = "leaf"
+        for _ in range(65):
+            extra_val = [extra_val]
+    elif json_kind == "cyclic":
+        cyc: list[Any] = []
+        cyc.append(cyc)
+        extra_val = cyc
+    else:
+        extra_val = float("nan")
+
+    rel = case["relation"]
+    op = case["op"]
+
+    if rel == "orders":
+        full_old = {
+            "id": 10,
+            "customer_id": 1,
+            "status": "paid",
+            "amount": Decimal("50"),
+            "tenant_id": "t1",
+            "memo": "old_m",
+        }
+        full_new = {
+            "id": 10,
+            "customer_id": 1,
+            "status": "paid",
+            "amount": Decimal("50"),
+            "tenant_id": "t2" if case["touch_sec"] else "t1",
+            "memo": extra_val,
+        }
+        fp_col = "amount"
+    elif rel == "customers":
+        full_old = {"id": 1, "tier": "gold", "tenant_id": "t1", "notes": "old_n"}
+        full_new = {
+            "id": 1,
+            "tier": "gold",
+            "tenant_id": "t2" if case["touch_sec"] else "t1",
+            "notes": extra_val,
+        }
+        fp_col = "tier"
+    else:
+        full_old = {"id": 99, "msg": "old"}
+        full_new = {"id": 99, "msg": extra_val}
+        fp_col = "msg"
+
+    if case["drop_old_fp"]:
+        full_old.pop(fp_col, None)
+    if case["drop_new_fp"]:
+        full_new.pop(fp_col, None)
+
+    if op == "INSERT":
+        old_payload: dict[str, Any] = {}
+        new_payload: dict[str, Any] = dict(full_new)
+        if rel == "orders":
+            new_payload["id"] = 99
+        elif rel == "customers":
+            new_payload["id"] = 99
+    elif op == "DELETE":
+        old_payload = dict(full_old)
+        new_payload = {}
+    elif op == "TRUNCATE":
+        old_payload = {}
+        new_payload = {}
+    else:
+        old_payload = dict(full_old)
+        new_payload = dict(full_new)
+
+    unavail_cols: set[str] = set()
+    if case["unavail_kind"] == "fp":
+        unavail_cols.add(fp_col)
+    elif case["unavail_kind"] == "sec":
+        unavail_cols.add("tenant_id")
+
+    changed_cols: set[str] | None = None
+    if case["tamper_changed_cols"] and op in ("UPDATE", "INSERT", "DELETE"):
+        changed_cols = {"id"}
+
+    evt = WriteEvent(
+        relation=rel,
+        changed_cols=changed_cols,
+        old=old_payload,
+        new=new_payload,
+        event_id="fuzz_evt",
+        operation=op,
+        unavailable_cols=unavail_cols,
+        old_image_complete=case["old_complete"],
+        new_image_complete=case["new_complete"],
+        changed_cols_complete=case["cols_complete"],
+    )
+
+    join_dec = certify_join_event(join_shape, evt, aux_state=aux_state)
+    ext_dec = ext_cache.process(evt)
+
+    # 1. Unrelated relation (including TRUNCATE on unrelated relation) must PRESERVE
+    if rel == "audit_log":
+        assert join_dec.kind == DecisionKind.PRESERVE
+        assert join_dec.reason == "unrelated_relation"
+        assert ext_dec.kind == DecisionKind.PRESERVE
+        assert ext_dec.reason == "unrelated_relation"
+        assert ext_cache.is_invalidated is False
+        assert ext_cache.values == {1: Decimal("50")}
+        return
+
+    if rel == "customers":
+        assert ext_dec.kind == DecisionKind.PRESERVE
+        assert ext_dec.reason == "unrelated_relation"
+        assert ext_cache.is_invalidated is False
+        assert ext_cache.values == {1: Decimal("50")}
+
+    # 2. Same-relation TRUNCATE must INVALIDATE with truncate_event
+    if op == "TRUNCATE":
+        assert join_dec.kind == DecisionKind.INVALIDATE
+        assert join_dec.reason == "truncate_event"
+        if rel == "orders":
+            assert ext_dec.kind == DecisionKind.INVALIDATE
+            assert ext_dec.reason == "truncate_event"
+            assert ext_cache.is_invalidated is True
+            assert ext_cache.values == {}
+            assert ext_cache._windows == {}
+            assert ext_cache._group_counts == {}
+        return
+
+    # 3. Completeness metadata recorded on certificate when any completeness flag is present
+    has_flags = (
+        case["old_complete"] is not None
+        or case["new_complete"] is not None
+        or case["cols_complete"] is not None
+    )
+    if has_flags:
+        assert join_dec.certificate.operation == op
+        assert join_dec.certificate.old_image_complete is bool(case["old_complete"])
+        assert join_dec.certificate.new_image_complete is bool(case["new_complete"])
+        assert join_dec.certificate.changed_cols_complete is bool(case["cols_complete"])
+        if rel == "orders":
+            assert ext_dec.certificate.operation == op
+            assert ext_dec.certificate.old_image_complete is bool(case["old_complete"])
+            assert ext_dec.certificate.new_image_complete is bool(case["new_complete"])
+            assert ext_dec.certificate.changed_cols_complete is bool(
+                case["cols_complete"]
+            )
+
+    # 4. Unsupported row value (depth > 64, cyclic, NaN) in new_payload must fail closed
+    if json_kind in ("depth65", "cyclic", "nan") and op in ("UPDATE", "INSERT"):
+        assert join_dec.kind == DecisionKind.INVALIDATE
+        assert join_dec.reason == "unsupported_row_value"
+        if rel == "orders":
+            assert ext_dec.kind == DecisionKind.INVALIDATE
+            assert ext_dec.reason == "unsupported_row_value"
+
+    # 5. Any invalidation on SortedMultisetExtremumCache must clear stale values/windows/counts
+    if ext_dec.kind == DecisionKind.INVALIDATE:
+        assert ext_cache.is_invalidated is True
+        assert ext_cache.values == {}
+        assert ext_cache._windows == {}
+        assert ext_cache._group_counts == {}
+    else:
+        assert ext_cache.is_invalidated is False
+        assert ext_cache.values == {1: Decimal("50")}
+
+    # 6. If all flags are True, no dropped fp, no unavail, no sec touch, no tamper, valid JSON on UPDATE -> disjoint_columns PRESERVE
+    if (
+        op == "UPDATE"
+        and case["old_complete"] is True
+        and case["new_complete"] is True
+        and case["cols_complete"] is True
+        and not case["drop_old_fp"]
+        and not case["drop_new_fp"]
+        and case["unavail_kind"] == "none"
+        and not case["touch_sec"]
+        and not case["tamper_changed_cols"]
+        and json_kind in ("scalar", "depth64")
+    ):
+        assert join_dec.kind == DecisionKind.PRESERVE
+        assert join_dec.reason == "disjoint_columns"
+        if rel == "orders":
+            assert ext_dec.kind == DecisionKind.PRESERVE
+            assert ext_dec.reason == "disjoint_columns"

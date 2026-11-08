@@ -1,4 +1,4 @@
-# License: Licensed under the Apache License, Version 2.0.
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
 # Copyright: Copyright 2026 Jeremy Carroll
 """
 1,000-iteration seeded property test over random small datasets and random

@@ -1,4 +1,4 @@
-# License: Licensed under the Apache License, Version 2.0.
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
 # Copyright: Copyright 2026 Jeremy Carroll
 """
 End-to-end Debezium WAL streaming benchmark and ingestion runner measuring

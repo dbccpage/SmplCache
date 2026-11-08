@@ -1,6 +1,6 @@
 # SmplCache: Cache Boundary Diagnostic Engine
 
-SmplCache is an open-source diagnostic library and incremental cache-maintenance engine that tests the repairability of cached database workloads under streaming CDC (Change Data Capture) updates.
+SmplCache is a source-available, proprietary diagnostic library and incremental cache-maintenance engine (Copyright © 2026 Jeremy H. Carroll, All Rights Reserved) that tests the repairability of cached database workloads under streaming CDC (Change Data Capture) updates.
 
 Unlike traditional heuristic caches that flush everything or rely on logical replication guessing, SmplCache executes explicit boundary testing. The model is analyzed on paper for a finite relational fragment; single-relation `SUM`, `COUNT`, `COUNT(*)`, `AVG`, and projection shapes are implemented and checked against a brute-force SQLite oracle.
 
@@ -248,5 +248,8 @@ In accordance with the project Claim Hygiene Rule:
 - Invalidation rules: `docs/invalidation_rules.md`
 - [CDC Evidence, Store Application, and Kernel Contracts](docs/cdc_evidence_and_store_contracts.md)
 
-## License
-Apache 2.0 License. See [LICENSE](LICENSE).
+## License — Proprietary Source-Available (100% Private IP, All Rights Reserved)
+
+**Copyright © 2026 Jeremy H. Carroll (Anomalon). All Rights Reserved.**
+
+This repository is publicly visible on GitHub solely for technical inspection, continuous integration (CI) verification, and pre-acquisition due diligence. Making this repository publicly readable does **not** grant an open-source license. Commercial use, production deployment, internal business use, redistribution, modification, and derivative works are strictly prohibited without a written commercial license or IP acquisition agreement executed by Jeremy H. Carroll. See [LICENSE](LICENSE) for full legal terms.

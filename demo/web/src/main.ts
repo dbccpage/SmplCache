@@ -1160,7 +1160,7 @@ ${escapeHtml(run?.claim_hygiene.next_test_needed ?? "")}
 
       <footer class="footer-section">
         <div>
-          Anomalon · SmplCache Live · Apache-2.0 · Numbers and query counts are for this demo only, not a benchmark ·
+          Anomalon · SmplCache Live · Proprietary (All Rights Reserved) · Numbers and query counts are for this demo only, not a benchmark ·
           <span class="commit-tag" title="Engine & App Git Revision">commit: ${escapeHtml(run?.engine_commit ?? "unavailable")}</span>
         </div>
         <div style="display:flex; gap:1rem; flex-wrap:wrap;">

@@ -1,4 +1,4 @@
-# License: Licensed under the Apache License, Version 2.0.
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
 # Copyright: Copyright 2026 Jeremy Carroll
 """
 Upgrade 3: Foreign-key JOIN certification and incremental repair with explicit

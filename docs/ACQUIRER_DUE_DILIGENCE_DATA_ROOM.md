@@ -1,7 +1,7 @@
 # SmplCache + Simplex Normal Forms: Technical Due Diligence Data Room
 
 **Repository:** `smplcache`  
-**License:** Apache-2.0  
+**License:** Proprietary (All Rights Reserved)  
 **Runtime:** Python `>=3.11` (Core runtime dependency: `sqlglot>=25.0.0`)
 
 ---

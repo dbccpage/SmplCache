@@ -10,10 +10,10 @@ readme = "README.md"
 authors = [
     { name = "Jeremy Carroll" }
 ]
-license = { text = "Apache-2.0" }
+license = { text = "Proprietary - All Rights Reserved (Source-Available for Non-Commercial Evaluation Only)" }
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: Apache Software License",
+    "License :: Other/Proprietary License",
     "Operating System :: OS Independent",
     "Topic :: Database",
 ]

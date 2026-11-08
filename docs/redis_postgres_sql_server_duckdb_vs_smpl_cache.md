@@ -2,7 +2,7 @@
 
 > **Status:** Architecture Comparison, Codebase Audit, and 30–180 Day Commercial Execution Plan
 > **Reference Baseline:** [`sql_server_vs_smpl_cache.md`](file:///C:/Users/a343o/source/repos/anomalon/_ooutwire/product_backlog/simplex_cosmos/smplx_000_simplex_cosmos/sql_server_vs_smpl_cache.md)
-> **Active Repository:** [`c:/Users/a343o/source/repos/smplcache/smplcache`](file:///c:/Users/a343o/source/repos/smplcache/smplcache) (`v0.1.0`, Apache-2.0)
+> **Active Repository:** [`c:/Users/a343o/source/repos/smplcache/smplcache`](file:///c:/Users/a343o/source/repos/smplcache/smplcache) (`v0.1.0`, Proprietary (All Rights Reserved))
 
 ---
 

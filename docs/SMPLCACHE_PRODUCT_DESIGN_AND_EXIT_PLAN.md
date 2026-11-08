@@ -205,7 +205,7 @@ To ensure an acquirer's technical due-diligence team can verify every claim in 1
 To make the repository look and function like a \$10M institutional-grade open-source infrastructure asset the moment an angel or CorpDev lead lands on `https://github.com/dbccpage/smplcache`:
 
 1. **`README.md` (The 30-Second Executive & Principal Engineer Hook):**
-   - Clear badge bar: GitHub Actions CI (`Python 3.10–3.13`), Live Database Container Verification (`PostgreSQL 16 | SQL Server 2022 | DuckDB`), License (`Apache-2.0`), Live Demo (`smplcache.anomalon.com`).
+   - Clear badge bar: GitHub Actions CI (`Python 3.10–3.13`), Live Database Container Verification (`PostgreSQL 16 | SQL Server 2022 | DuckDB`), License (`Proprietary (All Rights Reserved)`), Live Demo (`smplcache.anomalon.com`).
    - Immediate visual table comparing **Redis**, **PostgreSQL Materialized Views**, **SQL Server Indexed Views**, **DuckDB**, and **SmplCache**.
    - 60-second quickstart showing:
      1. Incremental cache certification (`KEEP` / `FIX IN PLACE` / `REREAD`),
@@ -219,7 +219,7 @@ To make the repository look and function like a \$10M institutional-grade open-s
    - `Benchmarks-and-Live-Container-Verification.md`: Reproducible numbers and GitHub Actions container logs.
 3. **Monetization & Inbound Channels (`.github/FUNDING.yml` + `docs/ACQUIRER_DUE_DILIGENCE_DATA_ROOM.md`):**
    - `.github/FUNDING.yml`: Configured for GitHub Sponsors, Buy Me a Coffee, and a direct link for **"Enterprise Architecture Audit / Strategic IP Licensing & Acquisition Inquiries"**.
-   - `docs/ACQUIRER_DUE_DILIGENCE_DATA_ROOM.md`: A turnkey technical due-diligence index for CorpDev and Chief Architects mapping every architectural claim to its source file, theorem, test suite, benchmark script, and clean-room Apache-2.0 IP provenance (100% sole-authored by Jeremy H. Carroll, zero third-party copyleft contamination).
+   - `docs/ACQUIRER_DUE_DILIGENCE_DATA_ROOM.md`: A turnkey technical due-diligence index for CorpDev and Chief Architects mapping every architectural claim to its source file, theorem, test suite, benchmark script, and clean-room Proprietary (All Rights Reserved) IP provenance (100% sole-authored by Jeremy H. Carroll, zero third-party copyleft contamination).
 
 ---
 

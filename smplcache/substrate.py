@@ -12,14 +12,15 @@ without pulling raw base table scans into Python when only group statistics are 
 
 from __future__ import annotations
 
+import bisect
 from decimal import Decimal
 import importlib
 import re
 import sqlite3
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence, overload
 
 from smplcache.join import JoinCacheManager, MultiTableJoinShape, SharedJoinAuxPool
-from smplcache.normal_forms import SortedMultisetExtremumCache
+from smplcache.normal_forms import SortedMultisetExtremumCache, _comparable_extremum_val
 from smplcache.smplcache import (
     AggregateCache,
     Decision,
@@ -62,6 +63,17 @@ def _db_bind_val(val: Any) -> Any:
     if isinstance(val, Decimal):
         return str(val)
     return val
+
+
+def _sqlite_extremum_cmp(s1: str, s2: str) -> int:
+    try:
+        d1 = Decimal(s1)
+        d2 = Decimal(s2)
+        if d1.is_finite() and d2.is_finite():
+            return -1 if d1 < d2 else (1 if d1 > d2 else 0)
+    except Exception:
+        pass
+    return -1 if s1 < s2 else (1 if s1 > s2 else 0)
 
 
 class _SqliteDecimalSum:
@@ -113,6 +125,8 @@ class ColdRebuildSubstrate:
 
         if self.backend == "sqlite" and hasattr(self.conn, "create_aggregate"):
             self.conn.create_aggregate("SMPL_DEC_SUM", 1, _SqliteDecimalSum)
+        if self.backend == "sqlite" and hasattr(self.conn, "create_collation"):
+            self.conn.create_collation("SMPL_EXTREMUM_CMP", _sqlite_extremum_cmp)
 
         self._table_columns: dict[str, tuple[str, ...]] = {}
         self._table_decimal_cols: dict[str, set[str]] = {}
@@ -405,6 +419,7 @@ class ColdRebuildSubstrate:
         stats = self.query_group_state(shape)
         return AggregateCache.from_group_state(shape, stats)
 
+    @overload
     def process_or_rebuild(
         self,
         shape: QueryShape,
@@ -413,17 +428,44 @@ class ColdRebuildSubstrate:
         *,
         apply_to_substrate: bool = False,
         pk_col: str | None = None,
-    ) -> tuple[Decision, AggregateCache, bool]:
+    ) -> tuple[Decision, AggregateCache, bool]: ...
+
+    @overload
+    def process_or_rebuild(
+        self,
+        shape: QueryShape,
+        cache: SortedMultisetExtremumCache,
+        event: WriteEvent,
+        *,
+        apply_to_substrate: bool = False,
+        pk_col: str | None = None,
+    ) -> tuple[Decision, SortedMultisetExtremumCache, bool]: ...
+
+    def process_or_rebuild(
+        self,
+        shape: QueryShape,
+        cache: AggregateCache | SortedMultisetExtremumCache,
+        event: WriteEvent,
+        *,
+        apply_to_substrate: bool = False,
+        pk_col: str | None = None,
+    ) -> tuple[Decision, AggregateCache | SortedMultisetExtremumCache, bool]:
         """
         Certify and process `event` against `(shape, cache)`.
         If `apply_to_substrate=True`, first applies `event` to the SQL substrate.
         When the boundary decision is `PRESERVE` or `REPAIR`, returns `(decision, cache, False)`.
         When the boundary decision is `INVALIDATE` or `UNSUPPORTED` (`REREAD`), executes
-        a grouped cold rebuild on the SQL substrate via `AggregateCache.from_group_state()`
-        and returns `(decision, rebuilt_cache, True)`.
+        a grouped cold rebuild on the SQL substrate and returns `(decision, rebuilt_cache, True)`.
         """
         if apply_to_substrate:
             self.apply_write_event(event, pk_col=pk_col)
+
+        if isinstance(cache, SortedMultisetExtremumCache):
+            decision = cache.process(event)
+            if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR):
+                return decision, cache, False
+            self.rebuild_extremum_cache(cache)
+            return decision, cache, True
 
         decision = process_event(shape, cache, event)
         if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR):
@@ -477,12 +519,110 @@ class ColdRebuildSubstrate:
 
         return _provider
 
+    def build_extremum_window_sql(
+        self, ext_cache: SortedMultisetExtremumCache
+    ) -> tuple[str, list[str]]:
+        shape = ext_cache.shape
+        rel = normalize_relation(shape.relation)
+        q_table = _quote_ident(rel)
+        agg_col = (shape.agg_col or "").lower()
+        if not agg_col:
+            raise ValueError("SortedMultisetExtremumCache requires shape.agg_col")
+        q_agg = _quote_ident(agg_col)
+
+        group_col_keys = [gc.lower() for gc in shape.group_cols]
+        group_exprs = [_quote_ident(gc) for gc in group_col_keys]
+        direction = "ASC" if ext_cache.agg_fn == "min" else "DESC"
+        if self.backend == "sqlite":
+            order_expr = f"CAST({q_agg} AS TEXT) COLLATE SMPL_EXTREMUM_CMP {direction}"
+        else:
+            order_expr = f"{q_agg} {direction}"
+
+        partition_clause = (
+            f"PARTITION BY {', '.join(group_exprs)} " if group_exprs else ""
+        )
+        where_parts = [f"{q_agg} IS NOT NULL"]
+        for col, op, lit in shape.predicate.terms:
+            sql_op = "=" if op == "==" else op
+            where_parts.append(
+                f"{_quote_ident(col)} {sql_op} {_format_sql_literal(lit)}"
+            )
+
+        inner_select = [
+            *group_exprs,
+            f"{q_agg} AS __agg_val",
+            f"ROW_NUMBER() OVER ({partition_clause}ORDER BY {order_expr}) AS __rn",
+            f"COUNT(*) OVER ({partition_clause.strip()}) AS __grp_cnt",
+        ]
+        inner_sql = (
+            f"SELECT {', '.join(inner_select)} FROM {q_table} "
+            f"WHERE {' AND '.join(where_parts)}"
+        )
+        outer_cols = [*group_exprs, "__agg_val", "__rn", "__grp_cnt"]
+        sql = f"SELECT {', '.join(outer_cols)} FROM ({inner_sql}) AS __win"
+        if ext_cache.max_window_per_group is not None:
+            sql += f" WHERE __rn <= {int(ext_cache.max_window_per_group) + 1}"
+        order_tail = ", ".join([*group_exprs, "__rn"]) if group_exprs else "__rn"
+        sql += f" ORDER BY {order_tail}"
+        return sql, group_col_keys
+
     def rebuild_extremum_cache(
         self, ext_cache: SortedMultisetExtremumCache
     ) -> SortedMultisetExtremumCache:
         self.cold_rebuild_count += 1
-        rows = self.fetch_table_rows(ext_cache.shape.relation)
-        ext_cache.rebuild(rows)
+        shape = ext_cache.shape
+        agg_col = (shape.agg_col or "").lower()
+        if not agg_col or shape._has_unparsed_predicate:
+            rows = self.fetch_table_rows(shape.relation)
+            ext_cache.rebuild(rows)
+            return ext_cache
+
+        rel = normalize_relation(shape.relation)
+        dec_cols = self._table_decimal_cols.get(rel, set())
+        sql, group_col_keys = self.build_extremum_window_sql(ext_cache)
+        cur = self.conn.execute(sql)
+        fetched = cur.fetchall()
+
+        ext_cache.values.clear()
+        ext_cache._windows.clear()
+        ext_cache._group_counts.clear()
+        ext_cache._truncated_groups.clear()
+        ext_cache._truncation_bound.clear()
+        ext_cache.is_invalidated = False
+        ext_cache._from_rows = True
+
+        num_g = len(group_col_keys)
+        k_limit = ext_cache.max_window_per_group
+
+        for raw in fetched:
+            group_row: dict[str, Any] = {}
+            for c_name, val in zip(group_col_keys, raw[:num_g]):
+                if val is not None and c_name in dec_cols:
+                    group_row[c_name] = Decimal(str(val))
+                else:
+                    group_row[c_name] = self._normalize_group_val(val)
+            g_key = shape.extract_group_key(group_row)
+
+            raw_agg = raw[num_g]
+            rn = int(raw[num_g + 1])
+            grp_cnt = int(raw[num_g + 2])
+
+            if raw_agg is not None and (
+                agg_col in dec_cols or isinstance(raw_agg, float)
+            ):
+                comp_v = _comparable_extremum_val(Decimal(str(raw_agg)))
+            else:
+                comp_v = _comparable_extremum_val(raw_agg)
+
+            ext_cache._group_counts[g_key] = grp_cnt
+            win = ext_cache._windows.setdefault(g_key, [])
+            if k_limit is not None and rn > k_limit:
+                ext_cache._truncated_groups.add(g_key)
+                ext_cache._truncation_bound[g_key] = comp_v
+            else:
+                bisect.insort(win, comp_v)
+
+        ext_cache._refresh_all_values()
         return ext_cache
 
 

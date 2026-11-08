@@ -708,9 +708,11 @@ class TestMutations(unittest.TestCase):
         problems = audit_bandit_receipts(liar_loop.log, day, CACHEABLE)
         self.assertEqual(len(problems), 1)
         self.assertEqual(problems[0]["claimed_status"], "supported")
+        self.assertEqual(problems[0]["recount_status"], "refuted")
         self.assertNotEqual(
             problems[0]["claimed_db_reads"], problems[0]["recount_db_reads"]
         )
+        self.assertEqual([r for r in liar_loop.log if r.step == "learned"], [])
 
         honest_loop = Loop(
             _Proposer([cand]),
@@ -720,6 +722,51 @@ class TestMutations(unittest.TestCase):
         )
         honest_loop.run_once({}, history, run_label="e3-honest")
         self.assertEqual(audit_bandit_receipts(honest_loop.log, day, CACHEABLE), [])
+        self.assertEqual(len([r for r in honest_loop.log if r.step == "learned"]), 1)
+
+        # Also verify that an evaluator reporting honest db_reads and status="supported"
+        # on a genuinely beneficial prior, but inflating evidence["improvement"] to bypass
+        # PolicyAuthorizer(min_improvement=0.50), is caught by the receipt recount audit.
+        good_prior = {
+            n: [
+                1.0 + s.epochs_with_hit * 2.0,
+                1.0 + s.epochs_without_hit * 2.0,
+            ]
+            for n, s in flat_res.per_shape.items()
+        }
+        good_cand = Candidate(
+            "admission_prior",
+            {"prior": good_prior, "cap": 4},
+            "admission-prior-proposer",
+        )
+        honest_verdict = AdmissionReplayEvaluator().evaluate(good_cand, history)
+
+        class InflatedImprovementEvaluator:
+            name = "admission-replay-evaluator"
+
+            def evaluate(self, c: Candidate, h: Any) -> Verdict:
+                return Verdict(
+                    honest_verdict.status,
+                    self.name,
+                    "inflated_improvement",
+                    {**honest_verdict.evidence, "improvement": 0.99},
+                )
+
+        inflated_loop = Loop(
+            _Proposer([good_cand]),
+            InflatedImprovementEvaluator(),
+            PolicyAuthorizer(),
+            Policy(
+                "e3-inflated",
+                auto_approve_kinds=frozenset({"admission_prior"}),
+                min_improvement=0.50,
+            ),
+        )
+        inflated_loop.run_once({}, history, run_label="e3-inflated")
+        inflated_problems = audit_bandit_receipts(inflated_loop.log, day, CACHEABLE)
+        self.assertEqual(len(inflated_problems), 1)
+        self.assertAlmostEqual(inflated_problems[0]["claimed_improvement"], 0.99)
+        self.assertLess(inflated_problems[0]["recount_improvement"], 0.50)
 
     def test_g1_receipt_body_edited_hash_kept_is_caught(self) -> None:
         loop = Loop(
@@ -896,6 +943,13 @@ class TestMutations(unittest.TestCase):
         self.assertTrue(callable(tuning_pkg.audit_partition_receipts))
         self.assertTrue(callable(tuning_pkg.audit_config_receipts))
         self.assertTrue(callable(tuning_pkg.audit_bandit_receipts))
+        import smplcache.tuning.replay as replay_mod
+        from smplcache.tuning import replay as replay_fn
+
+        self.assertTrue(callable(tuning_pkg.replay))
+        self.assertTrue(callable(replay_mod))
+        self.assertTrue(callable(replay_fn))
+        self.assertEqual(replay_fn(ReceiptLog())["applied"], [])
 
 
 def test_bandit_and_engine_mutations_g1_through_g8_and_e1_e3_audits() -> None:
@@ -913,6 +967,94 @@ def test_bandit_and_engine_mutations_g1_through_g8_and_e1_e3_audits() -> None:
     suite.test_g7_evaluator_that_never_refutes_is_caught_by_recount_and_missing_learned_receipts()
     suite.test_g8_apply_raising_records_apply_failed_receipt()
     suite.test_no_external_ip_references_in_tuning_or_mutations_doc()
+
+
+def test_extremum_sql_extractor_top_k_substrate_and_tuning_e4() -> None:
+    from decimal import Decimal
+    from smplcache import (
+        ColdRebuildSubstrate,
+        HAS_DUCKDB,
+        SortedMultisetExtremumCache,
+        parse_sql,
+    )
+    from smplcache.tuning.experiments import run_e4
+
+    # 1. parse_sql extraction of MIN and MAX
+    res_max = parse_sql(
+        "SELECT region, MAX(amount) FROM orders GROUP BY region",
+        name="max_amount_by_region",
+        allow_extremum=True,
+    )
+    assert res_max.is_supported is True
+    assert res_max.shape is not None
+    assert res_max.shape.agg_fn == "max"
+    assert res_max.shape.agg_col == "amount"
+
+    # 2. Top-K SQL window seeding on ColdRebuildSubstrate
+    seed_orders = [
+        {"id": i, "region": "west", "amount": Decimal(i * 10)} for i in range(1, 7)
+    ]
+    for backend in ["sqlite"] + (["duckdb"] if HAS_DUCKDB else []):
+        sub = ColdRebuildSubstrate(backend=backend, database=":memory:")  # type: ignore[arg-type]
+        sub.create_and_seed_table("orders", seed_orders)
+        ext = SortedMultisetExtremumCache(shape=res_max.shape, window_size=2)
+        sub.rebuild_extremum_cache(ext)
+        assert ext.values == {"west": Decimal(60)}
+        assert ext._windows["west"] == [Decimal(50), Decimal(60)]
+        assert ext._group_counts["west"] == 6
+        assert "west" in ext._truncated_groups
+        assert ext._truncation_bound["west"] == Decimal(40)
+        sub.close()
+
+    # 3. Experiment E4 (min_max_multiset) supported with 0 oracle mismatches
+    day = generate_day(**SMALL)
+    plain = run_plain(day)
+    e4_res = run_e4(day, plain, min_max_window_k=16)
+    assert e4_res["receipt_chain_intact"] is True
+    admit = [s for s in e4_res["suggestions"] if s["kind"] == "admit_shape"]
+    assert len(admit) == 1
+    assert admit[0]["verdict"]["status"] == "supported"
+    assert admit[0]["verdict"]["evidence"]["oracle_mismatches"] == 0
+    assert admit[0]["verdict"]["evidence"]["hits_after"] > 0
+    assert admit[0]["verdict"]["evidence"]["repairs_after"] > 0
+
+    # 4. _extremum_shape_for on MIN aggregate_cols, SqlDatabase.query on MIN shape, and ungrouped MIN in CacheSim
+    min_inv_shape = QueryShape(
+        "inventory",
+        None,
+        None,
+        ("warehouse",),
+        name="min_qty_by_warehouse",
+        aggregate_cols=("min(quantity)",),
+    )
+    resolved_min_inv = rp._extremum_shape_for(min_inv_shape)
+    assert resolved_min_inv is not None
+    assert resolved_min_inv.agg_fn == "min"
+    assert resolved_min_inv.agg_col == "quantity"
+    assert resolved_min_inv.group_cols == ("warehouse",)
+
+    db = rp.SqlDatabase(day.seed_rows)
+    assert db.query(res_max.shape) != {}
+    ungrouped_min = parse_sql(
+        "SELECT MIN(amount) FROM orders WHERE status = 'paid'",
+        name="sum_amount_by_region",
+        allow_extremum=True,
+    ).shape
+    assert ungrouped_min is not None
+    ungrouped_sim = CacheSim(
+        day,
+        CacheConfig(
+            materialized=frozenset({"sum_amount_by_region"}),
+            min_max_window_k=16,
+            label="ungrouped-min",
+        ),
+        shapes=[
+            ungrouped_min if s.name == "sum_amount_by_region" else s
+            for s in benchmark_shapes()
+        ],
+    ).run()
+    assert ungrouped_sim.oracle_mismatches == 0
+    assert ungrouped_sim.per_shape["sum_amount_by_region"].hits > 0
 
 
 if __name__ == "__main__":

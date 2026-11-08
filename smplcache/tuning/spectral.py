@@ -318,10 +318,16 @@ def audit_partition_receipts(
             evidence.get("collateral_before"),
             evidence.get("collateral_after"),
         )
+        claimed_improvement = evidence.get("improvement")
+        improvement_mismatch = (
+            not isinstance(claimed_improvement, (int, float))
+            or abs(float(claimed_improvement) - improvement) > 1e-9
+        )
         if (
             claimed_rereads != (before.rereads, after.rereads)
             or claimed_collateral
             != (before.collateral_flushes, after.collateral_flushes)
+            or improvement_mismatch
             or expected != verdict["status"]
         ):
             problems.append(
@@ -334,6 +340,8 @@ def audit_partition_receipts(
                         before.collateral_flushes,
                         after.collateral_flushes,
                     ),
+                    "claimed_improvement": claimed_improvement,
+                    "recount_improvement": improvement,
                     "claimed_status": verdict["status"],
                     "recount_status": expected,
                 }

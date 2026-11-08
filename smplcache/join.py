@@ -1867,8 +1867,11 @@ def certify_join_event(
     caller_cols = frozenset(str(c).lower() for c in (event.changed_cols or set()))
     unavail_cols = frozenset(str(c).lower() for c in (event.unavailable_cols or set()))
 
+    pk_col = aux_state.pk_col_for(event_rel) if aux_state else "id"
     tbl_sec_cols = shape.table_security_cols(event_rel)
     tbl_fp = shape.table_fingerprint(event_rel)
+    tbl_req = shape.table_required_evidence(event_rel, pk_col=pk_col)
+    tbl_req_or_fp = tbl_fp | tbl_req
 
     group_cols = {
         col.lower()
@@ -1880,7 +1883,7 @@ def certify_join_event(
         for qualifier, col, _, _ in shape.predicate_terms
         if shape.qualifier_to_relation(qualifier) == event_rel
     }
-    join_key_cols = {aux_state.pk_col_for(event_rel) if aux_state else "id"}
+    join_key_cols = {pk_col}
     for join in shape.joins:
         if shape.qualifier_to_relation(join.left_qualifier) == event_rel:
             join_key_cols.add(join.left_key.lower())
@@ -1919,30 +1922,30 @@ def certify_join_event(
                 return Decision.invalidate("incomplete_update_images", cert)
             if event.changed_cols_complete is False:
                 return Decision.invalidate("unknown_changed_columns", cert)
-            if not (tbl_fp <= old_map.keys()):
+            if not (tbl_req_or_fp <= old_map.keys()):
                 return Decision.invalidate("missing_evidence_old", cert)
-            if not (tbl_fp <= new_map.keys()):
+            if not (tbl_req_or_fp <= new_map.keys()):
                 return Decision.invalidate("missing_evidence_new", cert)
         elif eff_op == "INSERT":
             if old_map or not event.new_image_complete:
                 return Decision.invalidate(
                     "incomplete_or_conflicting_insert_image", cert
                 )
-            if not (tbl_fp <= new_map.keys()):
+            if not (tbl_req_or_fp <= new_map.keys()):
                 return Decision.invalidate("missing_evidence_new", cert)
         elif eff_op == "DELETE":
             if new_map or not event.old_image_complete:
                 return Decision.invalidate(
                     "incomplete_or_conflicting_delete_image", cert
                 )
-            if not (tbl_fp <= old_map.keys()):
+            if not (tbl_req_or_fp <= old_map.keys()):
                 return Decision.invalidate("missing_evidence_old", cert)
 
     if unavail_cols & tbl_sec_cols:
         return Decision.invalidate("security_column_changed", cert)
 
-    if unavail_cols & tbl_fp:
-        cert.required_evidence = sorted(shape.table_required_evidence(event_rel))
+    if unavail_cols & tbl_req_or_fp:
+        cert.required_evidence = sorted(tbl_req)
         cert.available_evidence = sorted(
             (old_map.keys() & new_map.keys())
             if (old_map and new_map)
@@ -1957,7 +1960,7 @@ def certify_join_event(
         if op == "DELETE" and (new_map or not old_map):
             return Decision.invalidate("invalid_event_payload", cert)
         if op == "UPDATE" and (not old_map or not new_map):
-            cert.required_evidence = sorted(shape.table_required_evidence(event_rel))
+            cert.required_evidence = sorted(tbl_req)
             cert.available_evidence = sorted(old_map.keys() & new_map.keys())
             return Decision.invalidate("missing_evidence_for_repair", cert)
     else:
@@ -2007,9 +2010,9 @@ def certify_join_event(
     else:
         effective_changed = derived_cols
 
-    # Rule 3 & 4: UPDATE whose changed columns are disjoint from table_fingerprint(event_rel) -> preserve
+    # Rule 3 & 4: UPDATE whose changed columns are disjoint from table_fingerprint | table_required_evidence -> preserve
     if op not in ("INSERT", "DELETE"):
-        if not (effective_changed & tbl_fp):
+        if not (effective_changed & tbl_req_or_fp):
             return Decision.preserve("disjoint_columns", cert)
 
     # Rule 5: Security columns or non-aggregate projection shape -> invalidate
@@ -2024,13 +2027,12 @@ def certify_join_event(
     # Rule 6: Require valid JoinAuxState and full required evidence on old and new separately
     if aux_state is None or aux_state.is_invalidated:
         cert.required_evidence = [
-            *sorted(shape.table_required_evidence(event_rel)),
+            *sorted(tbl_req),
             "join_aux_state",
         ]
         return Decision.invalidate("missing_join_auxiliary_state", cert)
 
-    pk_col = aux_state.pk_col_for(event_rel)
-    req = shape.table_required_evidence(event_rel, pk_col=pk_col)
+    req = tbl_req
     cert.required_evidence = sorted(req)
 
     if op == "UPDATE":
@@ -2348,6 +2350,9 @@ class JoinCacheManager:
 
     def process(self, event: WriteEvent) -> Decision:
         return process_join_event(self.shape, self.cache, event, self.aux_state)
+
+    def process_event(self, event: WriteEvent) -> Decision:
+        return self.process(event)
 
     def rebuild(
         self,

@@ -316,7 +316,7 @@ class Predicate:
         return True
 
 
-AggFn = Literal["sum", "count", "count_star", "avg"]
+AggFn = Literal["sum", "count", "count_star", "avg", "min", "max"]
 
 
 @dataclass(frozen=True, init=False)
@@ -540,6 +540,9 @@ class WriteEvent:
                 "BEGIN",
                 "COMMIT",
                 "ROLLBACK",
+                "SAVEPOINT",
+                "ROLLBACK_TO_SAVEPOINT",
+                "RELEASE_SAVEPOINT",
             }:
                 raise ValueError("unsupported operation")
             explicit_operation = op_upper

@@ -47,10 +47,12 @@ ALLOWED_AST_NODE_TYPES = {
     exp.Sum,
     exp.Count,
     exp.Avg,
+    exp.Min,
+    exp.Max,
     exp.Star,
 }
 
-ALLOWED_JOIN_AST_NODE_TYPES = ALLOWED_AST_NODE_TYPES | {exp.Join}
+ALLOWED_JOIN_AST_NODE_TYPES = (ALLOWED_AST_NODE_TYPES - {exp.Min, exp.Max}) | {exp.Join}
 
 COMPARISON_NODE_TYPES = (
     exp.EQ,
@@ -174,6 +176,7 @@ def parse_sql(
     schema: Mapping[str, Any] | Iterable[str] | None = None,
     name: str = "extracted_shape",
     security_cols: Iterable[str] = (),
+    allow_extremum: bool = False,
 ) -> ExtractorResult:
     if not sql or not isinstance(sql, str) or not sql.strip():
         return ExtractorResult(False, reason="EmptyStatement")
@@ -302,7 +305,7 @@ def parse_sql(
                 return ExtractorResult(False, reason=err)
             if c_name not in projection_cols:
                 projection_cols.append(c_name)
-        elif type(target) in (exp.Sum, exp.Count, exp.Avg):
+        elif type(target) in (exp.Sum, exp.Count, exp.Avg, exp.Min, exp.Max):
             if agg_fn is not None:
                 return ExtractorResult(False, reason="MultipleAggregates")
             if any(
@@ -326,8 +329,12 @@ def parse_sql(
                     agg_fn = "sum"
                 elif type(target) is exp.Count:
                     agg_fn = "count"
-                else:
+                elif type(target) is exp.Avg:
                     agg_fn = "avg"
+                elif type(target) is exp.Min:
+                    agg_fn = "min"
+                else:
+                    agg_fn = "max"
             else:
                 return ExtractorResult(
                     False,
@@ -405,6 +412,13 @@ def parse_sql(
             return ExtractorResult(False, reason=err_w)
 
     pred = Predicate(terms=tuple(pred_terms))
+    is_extremum = agg_fn in ("min", "max")
+    supported = (not is_extremum) or bool(allow_extremum)
+    reason = (
+        "min_max_requires_auxiliary_state"
+        if (is_extremum and not allow_extremum)
+        else ""
+    )
     shape = QueryShape(
         relation=f"{schema_name}.{raw_table}" if schema_name else raw_table,
         agg_fn=agg_fn,
@@ -414,17 +428,19 @@ def parse_sql(
         projection_cols=frozenset(projection_cols),
         security_cols=frozenset(str(c).lower() for c in security_cols),
         name=name,
+        is_supported=supported,
+        unsupported_reason=reason,
     )
 
     return ExtractorResult(
-        is_supported=True,
+        is_supported=supported,
         relation=shape.relation,
         predicate_cols=set(pred.columns),
         aggregate_cols={agg_col} if agg_col is not None else set(),
         group_cols=set(group_cols_list),
         projection_cols=set(projection_cols),
         join_cols=set(),
-        reason="",
+        reason=reason,
         shape=shape,
     )
 

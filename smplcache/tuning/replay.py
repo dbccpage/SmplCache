@@ -31,10 +31,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 import random
+import re
 import sqlite3
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from smplcache.normal_forms import SortedMultisetExtremumCache
 from smplcache.smplcache import (
     AggregateCache,
     DecisionKind,
@@ -44,6 +46,7 @@ from smplcache.smplcache import (
     _values_equal,
     process_event,
 )
+from smplcache.substrate import ColdRebuildSubstrate
 
 TABLES: dict[str, tuple[str, ...]] = {
     "orders": ("id", "customer_id", "status", "amount", "region", "notes"),
@@ -389,6 +392,7 @@ class SqlDatabase:
 
     def __init__(self, seed_rows: Mapping[str, Sequence[Mapping[str, Any]]]) -> None:
         self.con = sqlite3.connect(":memory:")
+        self.substrate = ColdRebuildSubstrate(self.con, backend="sqlite")
         self.queries = 0
         for table, cols in TABLES.items():
             self.con.execute(f"CREATE TABLE {table} ({', '.join(cols)})")
@@ -428,7 +432,7 @@ class SqlDatabase:
         rows = self.rows(shape.relation)
         return (
             AggregateCache.from_rows(shape, rows).values
-            if shape.agg_fn is not None
+            if shape.agg_fn in ("sum", "count", "count_star", "avg")
             else _extremum(shape, rows)
         )
 
@@ -454,7 +458,17 @@ class SqlDatabase:
 def _extremum(
     shape: QueryShape, rows: Sequence[Mapping[str, Any]]
 ) -> dict[Any, Decimal | None]:
-    """Reference values for the unsupported MAX shape (it is always read from the database)."""
+    """Reference values for a MIN/MAX shape."""
+    ext_shape = _extremum_shape_for(shape)
+    if ext_shape is not None and ext_shape.agg_fn in ("min", "max"):
+        ext_vals = SortedMultisetExtremumCache.from_rows(
+            ext_shape,
+            rows,
+            agg_fn=ext_shape.agg_fn,
+        ).values
+        if len(ext_shape.group_cols) == 0:
+            return {(): ext_vals.get("extremum")}
+        return ext_vals
     out: dict[Any, Decimal | None] = {}
     for r in rows:
         key = r.get("region")
@@ -464,15 +478,52 @@ def _extremum(
     return out
 
 
+def _extremum_shape_for(shape: QueryShape) -> QueryShape | None:
+    if shape.agg_fn in ("min", "max") and shape.agg_col is not None:
+        return shape
+    raw_agg_col = shape.agg_col or ""
+    m = re.match(r"^\s*(min|max)\s*\(\s*([a-zA-Z0-9_]+)\s*\)\s*$", raw_agg_col, re.I)
+    if m is not None:
+        fn = m.group(1).lower()
+        col = m.group(2).lower()
+        group_cols = shape.group_cols or (
+            ("region",) if shape.name == "max_amount_by_region" else ()
+        )
+        return QueryShape(
+            shape.relation or "orders",
+            fn,
+            col,
+            group_cols,
+            shape.predicate,
+            name=shape.name,
+        )
+    if shape.name == "max_amount_by_region":
+        return QueryShape(
+            shape.relation or "orders",
+            "max",
+            "amount",
+            shape.group_cols or ("region",),
+            shape.predicate,
+            name=shape.name,
+        )
+    return None
+
+
 def shape_sql(shape: QueryShape) -> str:
     if shape.agg_fn is None:
-        return "SELECT region, MAX(amount) FROM orders GROUP BY region"
+        ext_shape = _extremum_shape_for(shape)
+        if ext_shape is None or ext_shape.agg_fn is None:
+            return "SELECT region, MAX(amount) FROM orders GROUP BY region"
+        shape = ext_shape
+    assert shape.agg_fn is not None
     parts = list(shape.group_cols)
     agg = {
         "sum": f"SUM({shape.agg_col})",
         "count": f"COUNT({shape.agg_col})",
         "count_star": "COUNT(*)",
         "avg": f"AVG({shape.agg_col})",
+        "min": f"MIN({shape.agg_col})",
+        "max": f"MAX({shape.agg_col})",
     }[shape.agg_fn]
     if shape.agg_fn == "avg":
         agg = f"SUM({shape.agg_col}) * 1.0 / COUNT({shape.agg_col})"
@@ -596,6 +647,7 @@ class CacheConfig:
     ttl_events: int | None = None  # TTL baseline only: no certification
     label: str = "plain"
     on_decision: Callable[[str, WriteEvent, DecisionKind, str], None] | None = None
+    min_max_window_k: int = 0
 
 
 class CacheSim:
@@ -615,7 +667,7 @@ class CacheSim:
         self.config = config
         self.shapes = {s.name: s for s in (shapes or benchmark_shapes())}
         self.db = SqlDatabase(day.seed_rows)
-        self.cached: dict[str, AggregateCache | None] = {}
+        self.cached: dict[str, AggregateCache | SortedMultisetExtremumCache | None] = {}
         self.cached_values: dict[str, dict[Any, Any]] = {}
         self.valid: dict[str, bool] = {}
         self.expires_at: dict[str, int] = {}
@@ -640,15 +692,35 @@ class CacheSim:
     def cached_groups(self) -> int:
         return sum(len(c.values) for c in self.cached.values() if c is not None)
 
+    def _is_admitted(self, name: str) -> bool:
+        shape = self.shapes[name]
+        if shape.agg_fn in ("sum", "count", "count_star", "avg"):
+            return True
+        if self.config.min_max_window_k > 0 and _extremum_shape_for(shape) is not None:
+            return True
+        return False
+
     def _materialize(self, name: str) -> None:
         shape = self.shapes[name]
         stats = self.result.per_shape[name]
         self.result.db_reads += 1
         stats.db_reads += 1
-        if shape.agg_fn is None:
+        ext_shape = (
+            _extremum_shape_for(shape) if self.config.min_max_window_k > 0 else None
+        )
+        if ext_shape is not None:
+            ext_cache = SortedMultisetExtremumCache(
+                shape=ext_shape,
+                agg_fn=ext_shape.agg_fn,  # type: ignore[arg-type]
+                window_size=self.config.min_max_window_k,
+            )
+            self.db.substrate.rebuild_extremum_cache(ext_cache)
+            cache: AggregateCache | SortedMultisetExtremumCache = ext_cache
+        elif shape.agg_fn is None:
             self.cached[name] = None  # outside the admitted fragment: never cached
             return
-        cache = AggregateCache.from_rows(shape, self.db.rows(shape.relation))
+        else:
+            cache = AggregateCache.from_rows(shape, self.db.rows(shape.relation))
         self.db.queries += 1
         self.cached[name] = cache
         self.valid[name] = True
@@ -689,7 +761,10 @@ class CacheSim:
             if shape.relation != event.relation:
                 continue
             t0 = time.perf_counter_ns()
-            decision = process_event(shape, cache, event)
+            if isinstance(cache, SortedMultisetExtremumCache):
+                decision = cache.process(event)
+            else:
+                decision = process_event(shape, cache, event)
             self.result.decision_latencies_ns.append(time.perf_counter_ns() - t0)
             stats = self.result.per_shape[name]
             if self.config.on_decision is not None:
@@ -735,7 +810,7 @@ class CacheSim:
         self.result.event_log.append((self.clock, "read", name))
         self.last_read[name] = self.clock
         self.read_count[name] = self.read_count.get(name, 0) + 1
-        if name not in self.config.materialized or shape.agg_fn is None:
+        if name not in self.config.materialized or not self._is_admitted(name):
             self.result.db_reads += 1
             stats.db_reads += 1
             if not self.fast:
@@ -778,7 +853,18 @@ class CacheSim:
             stats.epochs_with_hit += 1
         if not self.fast and self.result.hits % self.oracle_every == 0:
             self.result.oracle_checks += 1
-            if not values_match(cache.values, self.db.sql_check(shape), shape.agg_fn):
+            oracle_shape = (
+                cache.shape if isinstance(cache, SortedMultisetExtremumCache) else shape
+            )
+            cached_vals = (
+                {(): cache.values.get("extremum")}
+                if isinstance(cache, SortedMultisetExtremumCache)
+                and len(oracle_shape.group_cols) == 0
+                else cache.values
+            )
+            if not values_match(
+                cached_vals, self.db.sql_check(oracle_shape), oracle_shape.agg_fn
+            ):
                 self.result.oracle_mismatches += 1
 
     def run(self) -> ReplayResult:
@@ -844,3 +930,19 @@ def table_markdown(results: Iterable[ReplayResult]) -> str:
     for r in rows:
         lines.append("| " + " | ".join(str(r[c]) for c in cols) + " |")
     return "\n".join(lines)
+
+
+import sys as _sys
+import types as _types
+
+
+class _CallableReplayModule(_types.ModuleType):
+    """Submodule that is also callable as ``replay(log)`` from ``smplcache.tuning._engine``."""
+
+    def __call__(self, log: Any) -> dict[str, Any]:
+        from smplcache.tuning._engine import replay as _engine_replay
+
+        return _engine_replay(log)
+
+
+_sys.modules[__name__].__class__ = _CallableReplayModule

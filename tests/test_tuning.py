@@ -332,8 +332,8 @@ class TestMistakes(unittest.TestCase):
 
 
 class TestStorePort(unittest.TestCase):
-    def _decision(self, kind: DecisionKind) -> Decision:
-        cert = Certificate("s", "evt-1", "orders", kind, "")
+    def _decision(self, kind: DecisionKind, event_id: str = "evt-1") -> Decision:
+        cert = Certificate("s", event_id, "orders", kind, "")
         if kind == DecisionKind.REPAIR:
             return Decision.repair("value_change", cert)
         if kind == DecisionKind.PRESERVE:
@@ -349,11 +349,15 @@ class TestStorePort(unittest.TestCase):
         self.assertEqual(cert.reason_code, "repair_execution_unavailable")
         self.assertIsNone(store.get("k"))
         store.set("k", 2)
-        store.apply_certified_decision("k", self._decision(DecisionKind.PRESERVE))
+        # A different event: the canonical adapter refuses a conflicting
+        # receipt for the same (key, event_id).
+        store.apply_certified_decision(
+            "k", self._decision(DecisionKind.PRESERVE, "evt-2")
+        )
         self.assertEqual(store.get("k"), 2)
         with self.assertRaises(StoreApplicationError):
             store.apply_certified_decision(
-                "k", self._decision(DecisionKind.INVALIDATE)
+                "k", self._decision(DecisionKind.INVALIDATE, "evt-3")
             )  # cap reached, refused before touching
         self.assertEqual(store.get("k"), 2)
         self.assertEqual(len(store.get_certificates()), 2)

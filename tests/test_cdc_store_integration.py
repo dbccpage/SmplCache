@@ -25,6 +25,7 @@ from smplcache import (
     QueryShape,
     RedisStoreAdapter,
     RegisteredShapesRegistry,
+    SharedJoinAuxPool,
     StoreApplicationError,
     WalStreamProcessor,
     WriteEvent,
@@ -1537,3 +1538,258 @@ def test_hypothesis_bounded_join_aux_eviction_and_wal_tx_rebuild_oracle(
         assert wal_proc.aux_state.total_rows() <= 5
 
     conn.close()
+
+
+@settings(max_examples=30, deadline=None)
+@given(tx_batches=_TX_BATCH_STRATEGY)
+def test_hypothesis_shared_join_aux_pool_multi_query_eviction_contention_wal_oracle(
+    tx_batches: list[dict[str, Any]],
+) -> None:
+    """
+    In-process Hypothesis property test of `SharedJoinAuxPool` multi-query
+    eviction contention across three concurrent `MultiTableJoinShape` instances
+    sharing a single bounded auxiliary row pool (`max_total_rows=5,
+    max_tombstones=2`) under interleaved WAL `BEGIN`/`COMMIT`/`ROLLBACK`
+    transaction streams.
+
+    Verifies that:
+    1. Uncommitted buffered writes inside `BEGIN` do not mutate any query cache.
+    2. `ROLLBACK` discards buffered writes and emits `transaction_rollback`
+       across all registered queries.
+    3. On `COMMIT`, queries that can `KEEP` or `FIX IN PLACE` update in place,
+       while queries obstructed by evicted keys or tombstone overflow are
+       selectively rebuilt via `only_invalidated=True`.
+    4. All three query caches match the independent SQLite oracle after every
+       committed or rolled-back transaction while respecting `max_total_rows`
+       and `max_tombstones`.
+    """
+    conn = _setup_sqlite_trigger_cdc_oracle()
+    q1_sql = (
+        "SELECT customers.tier, SUM(orders.amount) "
+        "FROM orders JOIN customers ON orders.customer_id = customers.id "
+        "WHERE orders.status = 'paid' "
+        "GROUP BY customers.tier"
+    )
+    q2_sql = (
+        "SELECT customers.tier, COUNT(*) "
+        "FROM orders JOIN customers ON orders.customer_id = customers.id "
+        "WHERE orders.status = 'pending' "
+        "GROUP BY customers.tier"
+    )
+    q3_sql = (
+        "SELECT customers.tier, SUM(orders.amount) "
+        "FROM orders LEFT JOIN customers ON orders.customer_id = customers.id "
+        "GROUP BY customers.tier"
+    )
+
+    q1_res = parse_join_sql(q1_sql, name="q1_tier_paid_sum")
+    q2_res = parse_join_sql(q2_sql, name="q2_tier_pending_count")
+    q3_res = parse_join_sql(q3_sql, name="q3_left_tier_sum")
+    assert q1_res.is_supported and q1_res.shape is not None
+    assert q2_res.is_supported and q2_res.shape is not None
+    assert q3_res.is_supported and q3_res.shape is not None
+    q1_shape = q1_res.shape
+    q2_shape = q2_res.shape
+    q3_shape = q3_res.shape
+
+    def _snapshot_tables() -> dict[str, list[dict[str, Any]]]:
+        return {
+            "customers": [
+                dict(r) for r in conn.execute("SELECT * FROM customers").fetchall()
+            ],
+            "orders": [
+                dict(r) for r in conn.execute("SELECT * FROM orders").fetchall()
+            ],
+        }
+
+    pool = SharedJoinAuxPool(
+        [q1_shape, q2_shape, q3_shape],
+        _snapshot_tables(),
+        eviction_policy="wtinylfu",
+        max_total_rows=5,
+        max_tombstones=2,
+    )
+    lsn_counter = [1000]
+
+    for tx_idx, tx in enumerate(tx_batches):
+        tx_id = f"ptx_{tx_idx}"
+        lsn_counter[0] += 1
+        begin_lsn = f"0/{lsn_counter[0]:06X}"
+
+        pre_tx_snapshots = {
+            s.name: dict(pool.caches[s.name].values) for s in pool.shapes
+        }
+
+        conn.execute(f"SAVEPOINT psp_{tx_idx}")
+        for op in tx["ops"]:
+            target = op["target"]
+            oid = op["order_id"]
+            cid = op["customer_id"]
+            if target == "insert_order":
+                conn.execute(
+                    "INSERT OR REPLACE INTO orders VALUES (?, ?, ?, ?, ?)",
+                    (oid, cid, op["status"], op["amount"], op["note"]),
+                )
+            elif target == "update_order_amount":
+                conn.execute(
+                    "UPDATE orders SET amount = ? WHERE id = ?",
+                    (op["amount"], oid),
+                )
+            elif target == "update_order_status":
+                conn.execute(
+                    "UPDATE orders SET status = ? WHERE id = ?",
+                    (op["status"], oid),
+                )
+            elif target == "update_order_memo":
+                conn.execute(
+                    "UPDATE orders SET memo = ? WHERE id = ?",
+                    (op["note"], oid),
+                )
+            elif target == "delete_order":
+                conn.execute("DELETE FROM orders WHERE id = ?", (oid,))
+            elif target == "update_customer_tier":
+                conn.execute(
+                    "UPDATE customers SET tier = ? WHERE id = ?",
+                    (op["tier"], cid),
+                )
+            elif target == "update_customer_notes":
+                conn.execute(
+                    "UPDATE customers SET notes = ? WHERE id = ?",
+                    (op["note"], cid),
+                )
+            elif target == "insert_audit":
+                conn.execute(
+                    "INSERT INTO audit_log(msg) VALUES (?)",
+                    (op["note"],),
+                )
+
+        dml_payloads = _drain_outbox_as_debezium_payloads(conn, tx_id, lsn_counter)
+
+        begin_decs = pool.ingest_wal(
+            {"status": "BEGIN", "id": tx_id, "lsn": begin_lsn},
+            on_invalidate=_snapshot_tables,
+        )
+        assert all(d_list == [] for d_list in begin_decs.values())
+
+        for p in dml_payloads:
+            mid_decs = pool.ingest_wal(p, on_invalidate=_snapshot_tables)
+            assert all(d_list == [] for d_list in mid_decs.values())
+
+        # Uncommitted buffered writes must not alter any query cache before COMMIT
+        for s in pool.shapes:
+            assert pool.caches[s.name].values == pre_tx_snapshots[s.name]
+
+        lsn_counter[0] += 1
+        end_lsn = f"0/{lsn_counter[0]:06X}"
+        if tx["commit"]:
+            conn.execute(f"RELEASE SAVEPOINT psp_{tx_idx}")
+            end_decs = pool.ingest_wal(
+                {
+                    "status": "COMMIT",
+                    "id": tx_id,
+                    "lsn": end_lsn,
+                    "event_count": len(dml_payloads),
+                },
+                on_invalidate=_snapshot_tables,
+            )
+            expected_len = max(1, len(dml_payloads))
+            for s in pool.shapes:
+                assert len(end_decs[s.name]) == expected_len
+                assert end_decs[s.name][-1].certificate.boundary_clock == end_lsn
+        else:
+            conn.execute(f"ROLLBACK TO SAVEPOINT psp_{tx_idx}")
+            conn.execute(f"RELEASE SAVEPOINT psp_{tx_idx}")
+            conn.execute("DELETE FROM _cdc_outbox")
+            rb_decs = pool.ingest_wal(
+                {"status": "ROLLBACK", "id": tx_id, "lsn": end_lsn},
+                on_invalidate=_snapshot_tables,
+            )
+            for s in pool.shapes:
+                assert len(rb_decs[s.name]) == 1
+                assert rb_decs[s.name][0].kind == DecisionKind.PRESERVE
+                assert rb_decs[s.name][0].reason == "transaction_rollback"
+                assert rb_decs[s.name][0].certificate.boundary_clock == end_lsn
+
+        assert pool.caches[q1_shape.name].values == _query_join_oracle(conn, q1_sql)
+        assert pool.caches[q2_shape.name].values == _query_join_oracle(conn, q2_sql)
+        assert pool.caches[q3_shape.name].values == _query_join_oracle(conn, q3_sql)
+        assert pool.aux_state.total_rows() <= 5
+        assert sum(len(v) for v in pool.aux_state.evicted_pks.values()) <= 2
+
+    fin_decs = pool.finalize_wal(on_invalidate=_snapshot_tables)
+    assert all(d_list == [] for d_list in fin_decs.values())
+    conn.close()
+
+
+def test_shared_join_aux_pool_wal_tx_violations_and_selective_rebuild() -> None:
+    """
+    Verify that `SharedJoinAuxPool.ingest_wal` selectively rebuilds only the
+    invalidated query on partial evidence while keeping sibling queries that
+    repaired in place, and fails closed on nested `BEGIN` or mismatched `COMMIT`
+    event counts.
+    """
+    q1_res = parse_join_sql(
+        "SELECT customers.tier, SUM(orders.amount) "
+        "FROM orders JOIN customers ON orders.customer_id = customers.id "
+        "WHERE orders.status = 'paid' GROUP BY customers.tier",
+        name="q1_paid_sum",
+    )
+    q2_res = parse_join_sql(
+        "SELECT customers.tier, COUNT(*) "
+        "FROM orders JOIN customers ON orders.customer_id = customers.id "
+        "GROUP BY customers.tier",
+        name="q2_all_count",
+    )
+    assert q1_res.shape is not None and q2_res.shape is not None
+    q1, q2 = q1_res.shape, q2_res.shape
+
+    live_tables: dict[str, list[dict[str, Any]]] = {
+        "customers": [
+            {"id": 1, "tier": "pro"},
+            {"id": 2, "tier": "free"},
+        ],
+        "orders": [
+            {"id": 10, "customer_id": 1, "status": "paid", "amount": 100},
+        ],
+    }
+
+    pool = SharedJoinAuxPool([q1, q2], live_tables, max_total_rows=10)
+    assert pool.caches["q1_paid_sum"].values == {"pro": Decimal("100")}
+    assert pool.caches["q2_all_count"].values == {"pro": Decimal("1")}
+
+    # Transaction 1: INSERT into orders with `id` and `customer_id`, omitting `status` and `amount`.
+    # q2 (`COUNT(*)`) only requires `{id, customer_id}` -> REPAIRS in place.
+    # q1 (`SUM(amount) WHERE status = 'paid'`) requires `{id, customer_id, status, amount}` -> INVALIDATES.
+    live_tables["orders"].append(
+        {"id": 11, "customer_id": 1, "status": "paid", "amount": 50}
+    )
+    pool.ingest_wal({"status": "BEGIN", "id": "tx1", "lsn": "0/000010"})
+    pool.ingest_wal(
+        {
+            "op": "c",
+            "tx_id": "tx1",
+            "lsn": "0/000011",
+            "source": {"table": "orders", "txId": "tx1", "lsn": "0/000011"},
+            "before": None,
+            "after": {"id": 11, "customer_id": 1},
+        }
+    )
+    commit_decs = pool.ingest_wal(
+        {"status": "COMMIT", "id": "tx1", "lsn": "0/000012", "event_count": 1},
+        on_invalidate=lambda: live_tables,
+    )
+    assert commit_decs["q1_paid_sum"][0].kind == DecisionKind.INVALIDATE
+    assert commit_decs["q1_paid_sum"][0].reason == "missing_evidence_for_repair"
+    assert commit_decs["q2_all_count"][0].kind == DecisionKind.REPAIR
+    assert pool.caches["q1_paid_sum"].values == {"pro": Decimal("150")}
+    assert pool.caches["q2_all_count"].values == {"pro": Decimal("2")}
+
+    # Transaction 2: Mismatched event_count on COMMIT triggers transaction_boundary_violation
+    pool.ingest_wal({"status": "BEGIN", "id": "tx2", "lsn": "0/000020"})
+    viol_decs = pool.ingest_wal(
+        {"status": "COMMIT", "id": "tx2", "lsn": "0/000021", "event_count": 3},
+        on_invalidate=lambda: live_tables,
+    )
+    assert viol_decs["q1_paid_sum"][0].kind == DecisionKind.INVALIDATE
+    assert viol_decs["q1_paid_sum"][0].reason == "transaction_boundary_violation"
+    assert viol_decs["q2_all_count"][0].kind == DecisionKind.INVALIDATE

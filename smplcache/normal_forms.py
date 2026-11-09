@@ -1076,13 +1076,17 @@ def _sanitize_sql_ident(name: str) -> str:
 
 def _infer_sql_column_type(
     col_name: str,
-    dialect: Literal["postgres", "mssql"],
+    dialect: Literal["postgres", "mssql", "mysql"],
     explicit_types: Mapping[str, str] | None = None,
 ) -> str:
     if explicit_types and col_name in explicit_types:
-        raw_t = explicit_types[col_name].upper()
+        raw_t = explicit_types[col_name].upper().strip()
         if dialect == "mssql" and "TEXT" in raw_t:
             return "NVARCHAR(128)"
+        if dialect == "mysql" and (
+            "TEXT" in raw_t or raw_t in ("VARCHAR", "CHARACTER VARYING", "CHAR VARYING")
+        ):
+            return "VARCHAR(128)"
         return explicit_types[col_name]
     lower = col_name.lower()
     if lower == "id" or lower.endswith("_id"):
@@ -1094,7 +1098,7 @@ def _infer_sql_column_type(
         return "NUMERIC(12, 2)" if dialect == "postgres" else "DECIMAL(12, 2)"
     if any(tok in lower for tok in ("count", "qty", "quantity", "num", "age")):
         return "INTEGER" if dialect == "postgres" else "INT"
-    return "VARCHAR(128)" if dialect == "postgres" else "NVARCHAR(128)"
+    return "VARCHAR(128)" if dialect in ("postgres", "mysql") else "NVARCHAR(128)"
 
 
 @dataclass(frozen=True)
@@ -1102,6 +1106,11 @@ class ForeignKeySpec:
     child_table: str
     parent_table: str
     columns: tuple[str, ...]
+    parent_columns: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.parent_columns and self.columns:
+            object.__setattr__(self, "parent_columns", tuple(self.columns))
 
 
 @dataclass(frozen=True)
@@ -1112,7 +1121,7 @@ class SqlDdlBundle:
     constraints, and automatic foreign-key indexes for join maintenance.
     """
 
-    dialect: Literal["postgres", "mssql"]
+    dialect: Literal["postgres", "mssql", "mysql"]
     table_order: tuple[str, ...]
     statements: tuple[str, ...]
     foreign_keys: tuple[ForeignKeySpec, ...]
@@ -1125,15 +1134,15 @@ class SqlDdlBundle:
 def generate_sql_ddl(
     relations: Sequence[RelationalSchema],
     *,
-    dialect: Literal["postgres", "mssql"] = "postgres",
+    dialect: Literal["postgres", "mssql", "mysql"] = "postgres",
     include_fk_indexes: bool = True,
 ) -> SqlDdlBundle:
     """
-    Generate topologically sorted PostgreSQL 16 (`dialect="postgres"`) or
-    SQL Server 2022 T-SQL (`dialect="mssql"`) DDL statements for a decomposed
-    family of `RelationalSchema` tables.
+    Generate topologically sorted PostgreSQL 16 (`dialect="postgres"`),
+    SQL Server 2022 T-SQL (`dialect="mssql"`), or MySQL 8.4 (`dialect="mysql"`)
+    DDL statements for a decomposed family of `RelationalSchema` tables.
     """
-    if dialect not in ("postgres", "mssql"):
+    if dialect not in ("postgres", "mssql", "mysql"):
         raise ValueError(f"Unsupported SQL dialect: {dialect!r}")
 
     table_meta: list[dict[str, Any]] = []
@@ -1241,7 +1250,8 @@ def generate_sql_ddl(
             )
 
         body_sql = ",\n".join(col_lines)
-        create_stmt = f"CREATE TABLE {t_name} (\n{body_sql}\n);"
+        table_suffix = " ENGINE=InnoDB" if dialect == "mysql" else ""
+        create_stmt = f"CREATE TABLE {t_name} (\n{body_sql}\n){table_suffix};"
         statements.append(create_stmt)
 
         if include_fk_indexes:
@@ -1261,6 +1271,320 @@ def generate_sql_ddl(
         foreign_keys=tuple(all_fks),
         ddl_script="\n\n".join(statements),
     )
+
+
+def _clean_ddl_ident(raw: str) -> str:
+    cleaned = re.sub(r"\b(?:ASC|DESC)\b", "", str(raw), flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return ""
+    parts = [
+        p.strip().strip('"`[]') for p in cleaned.split(".") if p.strip().strip('"`[]')
+    ]
+    if not parts:
+        return ""
+    joined = ".".join(parts)
+    return normalize_relation(joined) if len(parts) > 1 else parts[0].lower()
+
+
+def _parse_ident_list(raw_cols: str) -> tuple[str, ...]:
+    cols: list[str] = []
+    for part in raw_cols.split(","):
+        cleaned = _clean_ddl_ident(part)
+        if cleaned:
+            cols.append(cleaned)
+    return tuple(cols)
+
+
+_CREATE_TABLE_BLOCK_RE = re.compile(
+    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_.\"[\]]+)\s*\((.*?)\)\s*(?:ENGINE\s*=\s*[A-Za-z0-9_]+\s*)?(?:;|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_TABLE_PK_RE = re.compile(
+    r"\bPRIMARY\s+KEY\s*(?:CLUSTERED|NONCLUSTERED)?\s*\(([^)]+)\)",
+    re.IGNORECASE,
+)
+_INLINE_PK_RE = re.compile(
+    r"(?:^|,)\s*([\"`[]?[A-Za-z_][A-Za-z0-9_]*[\"`\]]?)\s+[A-Za-z0-9_(),\s]+?\bPRIMARY\s+KEY\b(?!\s*\()",
+    re.IGNORECASE | re.MULTILINE,
+)
+_ALTER_PK_RE = re.compile(
+    r"\bALTER\s+TABLE\s+(?:ONLY\s+)?([A-Za-z0-9_.\"[\]]+)\s+ADD\s+(?:CONSTRAINT\s+[A-Za-z0-9_.\"[\]]+\s+)?PRIMARY\s+KEY\s*(?:CLUSTERED|NONCLUSTERED)?\s*\(([^)]+)\)",
+    re.IGNORECASE,
+)
+_TABLE_FK_RE = re.compile(
+    r"\bFOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+([A-Za-z0-9_.\"[\]]+)\s*(?:\(([^)]+)\))?",
+    re.IGNORECASE,
+)
+_INLINE_FK_RE = re.compile(
+    r"(?:^|,)\s*([\"`[]?[A-Za-z_][A-Za-z0-9_]*[\"`\]]?)\s+[^,()]+?(?:\([0-9,\s]+\))?[^,()]*?\bREFERENCES\s+([A-Za-z0-9_.\"[\]]+)\s*(?:\(([^)]+)\))?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_ALTER_FK_RE = re.compile(
+    r"\bALTER\s+TABLE\s+(?:ONLY\s+)?([A-Za-z0-9_.\"[\]]+)\s+ADD\s+(?:CONSTRAINT\s+[A-Za-z0-9_.\"[\]]+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+([A-Za-z0-9_.\"[\]]+)\s*(?:\(([^)]+)\))?",
+    re.IGNORECASE,
+)
+
+
+def extract_schema_primary_keys(
+    ddl_sql: str, *, dialect: str = "postgres"
+) -> dict[str, str]:
+    """
+    Extract `{normalized_table_name: primary_key_column}` from a SQL DDL script
+    (`CREATE TABLE` and `ALTER TABLE ... ADD PRIMARY KEY`) across PostgreSQL,
+    T-SQL (`mssql`/`tsql`), and SQLite dialects.
+    """
+    if not ddl_sql or not str(ddl_sql).strip():
+        return {}
+    pks: dict[str, str] = {}
+    eff_dialect = "tsql" if dialect.lower() == "mssql" else dialect.lower()
+    try:
+        import sqlglot
+        from sqlglot import exp
+
+        def _tbl_ident(tbl_expr: Any) -> str:
+            if isinstance(tbl_expr, exp.Table):
+                db = _clean_ddl_ident(tbl_expr.db) if tbl_expr.db else ""
+                name = _clean_ddl_ident(tbl_expr.name)
+                return f"{db}.{name}" if db and name else name
+            return _clean_ddl_ident(str(tbl_expr))
+
+        def _col_ident(col_expr: Any) -> str:
+            if isinstance(col_expr, exp.Ordered):
+                col_expr = col_expr.this
+            return _clean_ddl_ident(getattr(col_expr, "name", "") or str(col_expr))
+
+        for stmt in sqlglot.parse(ddl_sql, read=eff_dialect):
+            if stmt is None:
+                continue
+            if isinstance(stmt, exp.Create) and isinstance(stmt.this, exp.Schema):
+                tbl_name = _tbl_ident(stmt.this.this)
+                if not tbl_name:
+                    continue
+                for expr in stmt.this.expressions:
+                    if isinstance(expr, exp.PrimaryKey):
+                        pk_cols = [
+                            _col_ident(c) for c in expr.expressions if _col_ident(c)
+                        ]
+                        if pk_cols:
+                            pks[tbl_name] = pk_cols[0]
+                    elif isinstance(expr, exp.Constraint):
+                        for sub in expr.expressions:
+                            if isinstance(sub, exp.PrimaryKey):
+                                pk_cols = [
+                                    _col_ident(c)
+                                    for c in sub.expressions
+                                    if _col_ident(c)
+                                ]
+                                if pk_cols:
+                                    pks[tbl_name] = pk_cols[0]
+                    elif isinstance(expr, exp.ColumnDef):
+                        c_name = _clean_ddl_ident(expr.name)
+                        for cc in expr.args.get("constraints") or []:
+                            if isinstance(
+                                getattr(cc, "kind", None),
+                                exp.PrimaryKeyColumnConstraint,
+                            ):
+                                if c_name:
+                                    pks.setdefault(tbl_name, c_name)
+            elif isinstance(stmt, exp.Alter):
+                tbl_name = _tbl_ident(stmt.this)
+                if tbl_name:
+                    for pk_node in stmt.find_all(exp.PrimaryKey):
+                        pk_cols = [
+                            _col_ident(c) for c in pk_node.expressions if _col_ident(c)
+                        ]
+                        if pk_cols:
+                            pks[tbl_name] = pk_cols[0]
+    except Exception:
+        pass
+
+    for match in _CREATE_TABLE_BLOCK_RE.finditer(ddl_sql):
+        tbl_name = _clean_ddl_ident(match.group(1))
+        body = match.group(2)
+        if not tbl_name:
+            continue
+        t_pk = _TABLE_PK_RE.search(body)
+        if t_pk:
+            cols = _parse_ident_list(t_pk.group(1))
+            if cols:
+                pks.setdefault(tbl_name, cols[0])
+                continue
+        in_pk = _INLINE_PK_RE.search(body)
+        if in_pk:
+            col = _clean_ddl_ident(in_pk.group(1))
+            if col and col not in ("constraint", "primary", "foreign", "unique"):
+                pks.setdefault(tbl_name, col)
+
+    for match in _ALTER_PK_RE.finditer(ddl_sql):
+        tbl_name = _clean_ddl_ident(match.group(1))
+        cols = _parse_ident_list(match.group(2))
+        if tbl_name and cols:
+            pks[tbl_name] = cols[0]
+
+    return pks
+
+
+def extract_schema_foreign_keys(
+    ddl_sql: str, *, dialect: str = "postgres"
+) -> tuple[ForeignKeySpec, ...]:
+    """
+    Extract foreign-key specifications (`ForeignKeySpec`) from a SQL DDL script
+    (`CREATE TABLE` inline `REFERENCES`, table-level `FOREIGN KEY (...) REFERENCES ...`,
+    and `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY (...) REFERENCES ...`)
+    across PostgreSQL, T-SQL (`mssql`/`tsql`), and SQLite dialects.
+    """
+    if not ddl_sql or not str(ddl_sql).strip():
+        return ()
+
+    pks = extract_schema_primary_keys(ddl_sql, dialect=dialect)
+    seen: set[tuple[str, str, tuple[str, ...], tuple[str, ...]]] = set()
+    ordered_fks: list[ForeignKeySpec] = []
+
+    def _add_fk(
+        child_tbl: str,
+        parent_tbl: str,
+        c_cols: tuple[str, ...],
+        p_cols: tuple[str, ...],
+    ) -> None:
+        if not child_tbl or not parent_tbl or not c_cols:
+            return
+        eff_p_cols = p_cols
+        if not eff_p_cols:
+            if parent_tbl in pks and len(c_cols) == 1:
+                eff_p_cols = (pks[parent_tbl],)
+            else:
+                bare_parent = parent_tbl.split(".")[-1]
+                matched_pk = next(
+                    (
+                        pk_v
+                        for pk_k, pk_v in pks.items()
+                        if pk_k.split(".")[-1] == bare_parent
+                    ),
+                    None,
+                )
+                if matched_pk is not None and len(c_cols) == 1:
+                    eff_p_cols = (matched_pk,)
+                else:
+                    eff_p_cols = c_cols
+        key = (child_tbl, parent_tbl, c_cols, eff_p_cols)
+        if key not in seen:
+            seen.add(key)
+            ordered_fks.append(
+                ForeignKeySpec(
+                    child_table=child_tbl,
+                    parent_table=parent_tbl,
+                    columns=c_cols,
+                    parent_columns=eff_p_cols,
+                )
+            )
+
+    eff_dialect = "tsql" if dialect.lower() == "mssql" else dialect.lower()
+    try:
+        import sqlglot
+        from sqlglot import exp
+
+        def _tbl_ident(tbl_expr: Any) -> str:
+            if isinstance(tbl_expr, exp.Table):
+                db = _clean_ddl_ident(tbl_expr.db) if tbl_expr.db else ""
+                name = _clean_ddl_ident(tbl_expr.name)
+                return f"{db}.{name}" if db and name else name
+            return _clean_ddl_ident(str(tbl_expr))
+
+        def _col_ident(col_expr: Any) -> str:
+            if isinstance(col_expr, exp.Ordered):
+                col_expr = col_expr.this
+            return _clean_ddl_ident(getattr(col_expr, "name", "") or str(col_expr))
+
+        def _extract_ref_node(
+            ref_node: Any,
+        ) -> tuple[str, tuple[str, ...]] | None:
+            if not isinstance(ref_node, exp.Reference):
+                return None
+            ref_this = ref_node.this
+            if isinstance(ref_this, exp.Schema):
+                p_tbl = _tbl_ident(ref_this.this)
+                p_cols = tuple(
+                    _col_ident(c) for c in ref_this.expressions if _col_ident(c)
+                )
+                return p_tbl, p_cols
+            if isinstance(ref_this, exp.Table):
+                p_tbl = _tbl_ident(ref_this)
+                return p_tbl, ()
+            return None
+
+        for stmt in sqlglot.parse(ddl_sql, read=eff_dialect):
+            if stmt is None:
+                continue
+            if isinstance(stmt, exp.Create) and isinstance(stmt.this, exp.Schema):
+                child_tbl = _tbl_ident(stmt.this.this)
+                if not child_tbl:
+                    continue
+                for expr in stmt.this.expressions:
+                    fk_nodes: list[Any] = []
+                    if isinstance(expr, exp.ForeignKey):
+                        fk_nodes.append(expr)
+                    elif isinstance(expr, exp.Constraint):
+                        for sub in expr.expressions:
+                            if isinstance(sub, exp.ForeignKey):
+                                fk_nodes.append(sub)
+                    elif isinstance(expr, exp.ColumnDef):
+                        c_name = _clean_ddl_ident(expr.name)
+                        for cc in expr.args.get("constraints") or []:
+                            kind = getattr(cc, "kind", None)
+                            if isinstance(kind, exp.Reference):
+                                parsed_ref = _extract_ref_node(kind)
+                                if parsed_ref is not None and c_name:
+                                    _add_fk(
+                                        child_tbl,
+                                        parsed_ref[0],
+                                        (c_name,),
+                                        parsed_ref[1],
+                                    )
+                    for fk_node in fk_nodes:
+                        c_cols = tuple(
+                            _col_ident(c) for c in fk_node.expressions if _col_ident(c)
+                        )
+                        ref_info = _extract_ref_node(fk_node.args.get("reference"))
+                        if ref_info is not None and c_cols:
+                            _add_fk(child_tbl, ref_info[0], c_cols, ref_info[1])
+            elif isinstance(stmt, exp.Alter):
+                child_tbl = _tbl_ident(stmt.this)
+                for fk_node in stmt.find_all(exp.ForeignKey):
+                    c_cols = tuple(
+                        _col_ident(c) for c in fk_node.expressions if _col_ident(c)
+                    )
+                    ref_info = _extract_ref_node(fk_node.args.get("reference"))
+                    if ref_info is not None and child_tbl and c_cols:
+                        _add_fk(child_tbl, ref_info[0], c_cols, ref_info[1])
+    except Exception:
+        pass
+
+    for match in _CREATE_TABLE_BLOCK_RE.finditer(ddl_sql):
+        child_tbl = _clean_ddl_ident(match.group(1))
+        body = match.group(2)
+        if not child_tbl:
+            continue
+        for fk_m in _TABLE_FK_RE.finditer(body):
+            c_cols = _parse_ident_list(fk_m.group(1))
+            parent_tbl = _clean_ddl_ident(fk_m.group(2))
+            p_cols = _parse_ident_list(fk_m.group(3)) if fk_m.group(3) else ()
+            _add_fk(child_tbl, parent_tbl, c_cols, p_cols)
+        for in_m in _INLINE_FK_RE.finditer(body):
+            col_tok = _clean_ddl_ident(in_m.group(1))
+            if col_tok in ("constraint", "foreign", "primary", "unique", "check"):
+                continue
+            parent_tbl = _clean_ddl_ident(in_m.group(2))
+            p_cols = _parse_ident_list(in_m.group(3)) if in_m.group(3) else ()
+            _add_fk(child_tbl, parent_tbl, (col_tok,), p_cols)
+
+    for alt_m in _ALTER_FK_RE.finditer(ddl_sql):
+        child_tbl = _clean_ddl_ident(alt_m.group(1))
+        c_cols = _parse_ident_list(alt_m.group(2))
+        parent_tbl = _clean_ddl_ident(alt_m.group(3))
+        p_cols = _parse_ident_list(alt_m.group(4)) if alt_m.group(4) else ()
+        _add_fk(child_tbl, parent_tbl, c_cols, p_cols)
+
+    return tuple(ordered_fks)
 
 
 @dataclass(frozen=True)
@@ -1940,6 +2264,8 @@ __all__ = [
     "decompose_bcnf",
     "decompose_bcnf_tree",
     "detect_fd_redundant_group_cols",
+    "extract_schema_foreign_keys",
+    "extract_schema_primary_keys",
     "find_candidate_keys",
     "find_elementary_keys",
     "generate_sql_ddl",

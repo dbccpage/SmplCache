@@ -502,6 +502,12 @@ a:focus-visible {
   margin-bottom: 0.15rem;
 }
 
+.strip-card.status-verified .strip-label,
+.strip-card.status-withheld .strip-label,
+.strip-card.status-mismatch .strip-label {
+  color: var(--text-secondary);
+}
+
 .strip-value {
   font-size: 1.02rem;
   font-weight: 600;

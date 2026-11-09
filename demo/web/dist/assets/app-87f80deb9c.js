@@ -1460,17 +1460,17 @@ function renderApp() {
 
       <!-- Progressive Disclosure Inspector -->
       <section id="inspector-section" class="inspector-section panel-card" aria-label="Engineering evidence and SQL shape inspector">
-        <div class="inspector-tabs" role="tablist">
-          <button type="button" class="scenario-tab ${state.inspectorTab === "certificate" ? "active" : ""}" data-inspector="certificate">
+        <div class="inspector-tabs" role="tablist" aria-label="Engineering inspector tabs">
+          <button type="button" role="tab" aria-selected="${state.inspectorTab === "certificate"}" class="scenario-tab ${state.inspectorTab === "certificate" ? "active" : ""}" data-inspector="certificate">
             Decision Certificate &amp; Query Log
           </button>
-          <button type="button" class="scenario-tab ${state.inspectorTab === "sql" ? "active" : ""}" data-inspector="sql">
+          <button type="button" role="tab" aria-selected="${state.inspectorTab === "sql"}" class="scenario-tab ${state.inspectorTab === "sql" ? "active" : ""}" data-inspector="sql">
             Inspect the SQL &amp; AST Allowlist Rejections
           </button>
-          <button type="button" class="scenario-tab ${state.inspectorTab === "normalizer" ? "active" : ""}" data-inspector="normalizer">
+          <button type="button" role="tab" aria-selected="${state.inspectorTab === "normalizer"}" class="scenario-tab ${state.inspectorTab === "normalizer" ? "active" : ""}" data-inspector="normalizer">
             Schema Normalizer &amp; Doctor (3NF/BCNF + Tableau Chase)
           </button>
-          <button type="button" class="scenario-tab ${state.inspectorTab === "architecture" ? "active" : ""}" data-inspector="architecture">
+          <button type="button" role="tab" aria-selected="${state.inspectorTab === "architecture"}" class="scenario-tab ${state.inspectorTab === "architecture" ? "active" : ""}" data-inspector="architecture">
             Architecture, Timings &amp; Scoped Claims
           </button>
         </div>

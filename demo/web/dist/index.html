@@ -137,7 +137,7 @@ th.id, td.id { width: 48px; font-family: var(--mono); color: var(--ink-2); }
       </nav>
     </div>
   </header>
-  <div class="wrap">
+  <main class="wrap">
   <header>
     <h1>Change one row. The cached answer fixes itself, or says why it won't.</h1>
     <p class="lede">Redis holds the answer but not which rows it came from, so every write throws it away. SmplCache makes one of three moves per change, and never guesses.</p>
@@ -182,7 +182,7 @@ th.id, td.id { width: 48px; font-family: var(--mono); color: var(--ink-2); }
       <div class="label">Paid revenue by region</div>
       <div class="card">
         <table>
-          <thead><tr><th class="id">Id</th><th>Region</th><th class="num">Cached answer</th><th class="num">Database says</th><th></th></tr></thead>
+          <thead><tr><th class="id">Id</th><th>Region</th><th class="num">Cached answer</th><th class="num">Database says</th><th class="chk" scope="col" aria-label="Match">✓</th></tr></thead>
           <tbody id="rows">
             <tr><td class="id">1</td><td>North America</td><td class="num">$27,092.00</td><td class="num">$27,092.00</td><td class="chk">✓</td></tr>
             <tr><td class="id">2</td><td>Europe</td><td class="num">$21,602.00</td><td class="num">$21,602.00</td><td class="chk">✓</td></tr>
@@ -264,7 +264,7 @@ th.id, td.id { width: 48px; font-family: var(--mono); color: var(--ink-2); }
   </div>
 
   <p class="foot">Numbers come from the SmplCache demo data (1,000 orders, 250 customers). Query counts are this demo only, not a benchmark. The materialized view is counted as refreshed after each change.</p>
-</div>
+</main>
   <footer class="an-footer">
     <div class="an-footer__in">
       <span>Anomalon · SmplCache Live · Proprietary (All Rights Reserved)</span>

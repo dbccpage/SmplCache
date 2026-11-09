@@ -48,7 +48,10 @@ duckdb = [
 live = [
     "psycopg[binary]>=3.1.0",
     "pymssql>=2.2.0",
+    "pymysql>=1.1.0",
+    "cryptography>=41.0.0",
     "pymongo>=4.6.0",
+    "redis>=5.0.0",
 ]
 dev = [
     "pytest>=7.0",
@@ -70,6 +73,6 @@ include = ["smplcache", "smplcache.*"]
 testpaths = ["tests", "demo/tests"]
 
 [[tool.mypy.overrides]]
-module = ["duckdb", "duckdb.*", "psycopg", "psycopg.*", "pymssql", "pymssql.*", "pymongo", "pymongo.*"]
+module = ["duckdb", "duckdb.*", "psycopg", "psycopg.*", "pymssql", "pymssql.*", "pymysql", "pymysql.*", "pymongo", "pymongo.*", "redis", "redis.*"]
 ignore_missing_imports = true
 

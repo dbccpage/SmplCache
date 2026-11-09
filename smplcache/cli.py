@@ -1469,8 +1469,10 @@ def normalize_workload_or_schema(
         bcnf_res = decompose_bcnf(rs)
         chase_3nf = tableau_chase(rs, [t.attributes for t in tables_3nf])
         chase_bcnf = tableau_chase(rs, [t.attributes for t in bcnf_res.tables])
-        sql_dialect: Literal["postgres", "mssql"] = (
-            "mssql" if dialect == "mssql" else "postgres"
+        sql_dialect: Literal["postgres", "mssql", "mysql"] = (
+            "mssql"
+            if dialect == "mssql"
+            else ("mysql" if dialect == "mysql" else "postgres")
         )
         ddl_3nf = generate_sql_ddl(tables_3nf, dialect=sql_dialect).ddl_script
         ddl_bcnf = generate_sql_ddl(bcnf_res.tables, dialect=sql_dialect).ddl_script
@@ -3065,7 +3067,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     normalize_parser.add_argument(
         "--dialect",
-        choices=["postgres", "mssql"],
+        choices=["postgres", "mssql", "mysql"],
         default="postgres",
         help="SQL dialect for migration DDL (default: postgres)",
     )

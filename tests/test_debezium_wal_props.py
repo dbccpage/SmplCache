@@ -204,6 +204,8 @@ def wal_stream_scenario_strategy(
             )
         )
 
+        base_lsn = 1000 + b_idx * 100
+
         if block_mode == "ddl_schema_change":
             target_tbl = draw(st.sampled_from(["public.orders", "public.customers"]))
             if wire_format == "debezium":
@@ -213,7 +215,7 @@ def wal_stream_scenario_strategy(
                         "source": {
                             "schema": "public",
                             "table": target_tbl.split(".")[-1],
-                            "lsn": 1000 + b_idx,
+                            "lsn": base_lsn,
                         },
                         "ddl": f"ALTER TABLE {target_tbl} ADD COLUMN promo_code TEXT",
                     },
@@ -221,7 +223,7 @@ def wal_stream_scenario_strategy(
             else:
                 msg = {
                     "action": "M",
-                    "lsn": f"0/{1000 + b_idx}",
+                    "lsn": f"0/{base_lsn:X}",
                     "prefix": "ddl",
                     "content": f"ALTER TABLE {target_tbl} ADD COLUMN promo_code TEXT",
                 }
@@ -236,7 +238,7 @@ def wal_stream_scenario_strategy(
                         "source": {
                             "schema": "public",
                             "table": "orders",
-                            "lsn": 2000 + b_idx,
+                            "lsn": base_lsn,
                         },
                     }
                 }
@@ -245,7 +247,7 @@ def wal_stream_scenario_strategy(
                     "action": "T",
                     "schema": "public",
                     "table": "orders",
-                    "lsn": f"0/{2000 + b_idx}",
+                    "lsn": f"0/{base_lsn:X}",
                 }
             sim_rows.clear()
             tx_blocks.append(("truncate", [msg], [("truncate", None, {})]))
@@ -291,7 +293,7 @@ def wal_stream_scenario_strategy(
                                 "source": {
                                     "schema": "public",
                                     "table": "orders",
-                                    "lsn": 3000 + b_idx * 10 + op_idx,
+                                    "lsn": base_lsn + op_idx,
                                 },
                                 "transaction": {"id": tx_id},
                             },
@@ -328,7 +330,7 @@ def wal_stream_scenario_strategy(
                                 "source": {
                                     "schema": "public",
                                     "table": "orders",
-                                    "lsn": 3000 + b_idx * 10 + op_idx,
+                                    "lsn": base_lsn + op_idx,
                                 },
                                 "transaction": {"id": tx_id},
                             },
@@ -385,7 +387,7 @@ def wal_stream_scenario_strategy(
                             "source": {
                                 "schema": "public",
                                 "table": "orders",
-                                "lsn": 3000 + b_idx * 10 + op_idx,
+                                "lsn": base_lsn + op_idx,
                             },
                             "transaction": {"id": tx_id},
                         },

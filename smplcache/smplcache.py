@@ -79,6 +79,8 @@ def _to_decimal(val: Any) -> Decimal:
     if isinstance(val, Decimal):
         if val.is_nan() or val.is_infinite():
             raise ValueError("NaN or infinite Decimal is not supported")
+        if val == 0 and val.is_signed():
+            return abs(val)
         return val
     if isinstance(val, int):
         return Decimal(val)
@@ -605,6 +607,9 @@ class AggregateCache:
     _from_rows: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.values, Mapping):
+            self.values = {}
+            return
         normalized_values: dict[Any, Any] = {}
         for k, v in list(self.values.items()):
             norm_k = k if isinstance(k, tuple) else _normalize_group_atom(k)
@@ -959,7 +964,7 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
         if (
             shape.agg_fn in ("sum", "avg")
             and shape.agg_col is not None
-            and isinstance(row.get(shape.agg_col), float)
+            and isinstance(row.get(shape.agg_col), (bool, float))
         ):
             return Decision.invalidate("invalid_evidence_type", cert)
         if any(isinstance(row.get(col), float) for col in shape.predicate.columns):

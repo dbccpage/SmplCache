@@ -335,14 +335,32 @@ def parse_wal_record(
             )
             else None
         )
-        evt_v1 = _decode_wal2json_v1_change(
-            dict(body),
-            int(body.get("idx", 0)),
-            default_lsn=def_lsn,
-            replica_identity_full=bool(body.get("replica_identity_full", False)),
-            complete_relations=complete_relations,
-            numeric_cols=numeric_cols,
-        )
+        try:
+            evt_v1 = _decode_wal2json_v1_change(
+                dict(body),
+                int(body.get("idx", 0)),
+                default_lsn=def_lsn,
+                replica_identity_full=bool(body.get("replica_identity_full", False)),
+                complete_relations=complete_relations,
+                numeric_cols=numeric_cols,
+            )
+        except ValueError:
+            raw_tbl = str(body.get("table", "")).strip() or "*"
+            bad_lsn = def_lsn or "malformed_wal2json_v1"
+            bad_evt = WriteEvent(
+                relation=raw_tbl,
+                event_id=bad_lsn,
+                explicit_operation="SCHEMA_CHANGE",
+                schema_change=True,
+                boundary_clock=bad_lsn,
+            )
+            return WalParsedRecord(
+                record_kind="SCHEMA_CHANGE",
+                tx_id=xid_v1,
+                event=bad_evt,
+                relation=normalize_relation(raw_tbl) or "*",
+                lsn=bad_lsn,
+            )
         v1_col_types: dict[str, str] = {}
         if isinstance(body.get("columnnames"), list) and isinstance(
             body.get("columntypes"), list
@@ -701,6 +719,7 @@ def adapt_wal_payload(
     *,
     toast_placeholder: str = DEBEZIUM_UNAVAILABLE_VALUE,
     numeric_cols: Iterable[str] = (),
+    complete_relations: Iterable[str] = (),
 ) -> WriteEvent:
     """
     Convert a single Debezium or PostgreSQL `wal2json` / `pgoutput` payload into
@@ -710,6 +729,7 @@ def adapt_wal_payload(
         payload,
         toast_placeholder=toast_placeholder,
         numeric_cols=numeric_cols,
+        complete_relations=complete_relations,
     )
     if rec.event is not None:
         return rec.event
@@ -722,35 +742,59 @@ def adapt_wal_payload(
     )
 
 
-InvalidateCallback = Callable[[], AggregateCache | tuple[AggregateCache, JoinAuxState]]
+CacheTarget = AggregateCache | SortedMultisetExtremumCache | JoinCacheManager
+_CacheT = TypeVar(
+    "_CacheT", AggregateCache, SortedMultisetExtremumCache, JoinCacheManager
+)
+InvalidateCallback = Callable[[], Any]
 
 
 @dataclass
 class WalStreamProcessor:
     """
     Stateful WAL stream processor enforcing transaction boundaries (`BEGIN`,
-    `COMMIT`/`END`, `ROLLBACK`/`ABORT`) and detecting mid-stream schema
-    evolution (both explicit DDL messages and implicit column-set / column-type
-    drift) across both single-table `QueryShape` and multi-table
-    `MultiTableJoinShape` (with `aux_state: JoinAuxState`).
+    `COMMIT`/`END`, `ROLLBACK`/`ABORT`, `SAVEPOINT`, `ROLLBACK_TO_SAVEPOINT`,
+    `RELEASE_SAVEPOINT`), decoding `wal2json` v1/v2 and Debezium envelopes, and
+    detecting mid-stream schema evolution (both explicit DDL messages and
+    implicit column-set / column-type drift) across single-table `QueryShape`
+    (`AggregateCache` and `SortedMultisetExtremumCache`) and multi-table
+    `MultiTableJoinShape` (`AggregateCache` + `JoinAuxState` or `JoinCacheManager`).
     """
 
     shape: QueryShape | MultiTableJoinShape
     aux_state: JoinAuxState | None = None
     toast_placeholder: str = DEBEZIUM_UNAVAILABLE_VALUE
     numeric_cols: frozenset[str] = field(default_factory=frozenset)
+    complete_relations: frozenset[str] = field(default_factory=frozenset)
     strict_transactions: bool = False
     is_invalidated: bool = field(default=False, init=False)
     last_boundary_clock: str | None = field(default=None, init=False)
     _sequence_clock: int = field(default=0, init=False)
     _active_tx_id: str | None = field(default=None, init=False)
     _tx_buffer: list[WalParsedRecord] = field(default_factory=list, init=False)
+    _savepoints: list[tuple[str, int]] = field(default_factory=list, init=False)
     _known_table_types: dict[str, dict[str, str]] = field(
         default_factory=dict, init=False
     )
     _known_table_cols: dict[str, frozenset[str]] = field(
         default_factory=dict, init=False
     )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "numeric_cols",
+            frozenset(str(c).lower() for c in self.numeric_cols),
+        )
+        object.__setattr__(
+            self,
+            "complete_relations",
+            frozenset(
+                normalize_relation(str(r))
+                for r in self.complete_relations
+                if str(r).strip()
+            ),
+        )
 
     @property
     def boundary_clock(self) -> str | None:
@@ -782,15 +826,60 @@ class WalStreamProcessor:
 
     def _invoke_on_invalidate(
         self,
-        cache: AggregateCache,
+        cache: _CacheT,
         on_invalidate: InvalidateCallback | None,
-    ) -> AggregateCache:
+    ) -> _CacheT:
         self.is_invalidated = True
+        if isinstance(cache, JoinCacheManager):
+            cache.aux_state.is_invalidated = True
+            self.aux_state = cache.aux_state
+        elif isinstance(cache, SortedMultisetExtremumCache):
+            cache.is_invalidated = True
         if self.aux_state is not None:
             self.aux_state.is_invalidated = True
         if on_invalidate is None:
             return cache
         rebuilt = on_invalidate()
+        if isinstance(cache, JoinCacheManager):
+            if isinstance(rebuilt, JoinCacheManager):
+                self.aux_state = rebuilt.aux_state
+                if not rebuilt.aux_state.is_invalidated:
+                    self.is_invalidated = False
+                return rebuilt  # type: ignore[return-value]
+            if isinstance(rebuilt, tuple) and len(rebuilt) == 2:
+                cache.cache = rebuilt[0]
+                cache.aux_state = rebuilt[1]
+                self.aux_state = rebuilt[1]
+                if not cache.aux_state.is_invalidated:
+                    self.is_invalidated = False
+                return cache
+            if isinstance(rebuilt, Mapping):
+                cache.rebuild(rebuilt)
+                self.aux_state = cache.aux_state
+                if not cache.aux_state.is_invalidated:
+                    self.is_invalidated = False
+                return cache
+            self.aux_state = cache.aux_state
+            if not cache.aux_state.is_invalidated:
+                self.is_invalidated = False
+            return cache
+
+        if isinstance(cache, SortedMultisetExtremumCache):
+            if isinstance(rebuilt, SortedMultisetExtremumCache):
+                if not rebuilt.is_invalidated:
+                    self.is_invalidated = False
+                return rebuilt  # type: ignore[return-value]
+            if isinstance(rebuilt, Sequence) and not isinstance(
+                rebuilt, (str, bytes, bytearray)
+            ):
+                cache.rebuild(rebuilt)
+                if not cache.is_invalidated:
+                    self.is_invalidated = False
+                return cache
+            if not cache.is_invalidated:
+                self.is_invalidated = False
+            return cache
+
         if isinstance(rebuilt, tuple) and len(rebuilt) == 2:
             self.aux_state = rebuilt[1]
             rebuilt_cache = rebuilt[0]
@@ -799,16 +888,22 @@ class WalStreamProcessor:
         if isinstance(self.shape, MultiTableJoinShape) and (
             self.aux_state is None or self.aux_state.is_invalidated
         ):
-            return rebuilt_cache
+            return rebuilt_cache  # type: ignore[return-value]
         self.is_invalidated = False
-        return rebuilt_cache
+        return rebuilt_cache  # type: ignore[return-value]
 
     def _certify_only(self, evt: WriteEvent) -> Decision:
         if isinstance(self.shape, MultiTableJoinShape):
             return certify_join_event(self.shape, evt, self.aux_state)
         return certify_event(self.shape, evt)
 
-    def _process_only(self, cache: AggregateCache, evt: WriteEvent) -> Decision:
+    def _process_only(self, cache: CacheTarget, evt: WriteEvent) -> Decision:
+        if isinstance(cache, JoinCacheManager):
+            dec = cache.process(evt)
+            self.aux_state = cache.aux_state
+            return dec
+        if isinstance(cache, SortedMultisetExtremumCache):
+            return cache.process(evt)
         if isinstance(self.shape, MultiTableJoinShape):
             return process_join_event(self.shape, cache, evt, self.aux_state)
         return process_event(self.shape, cache, evt)
@@ -841,11 +936,31 @@ class WalStreamProcessor:
         )
         return Decision.preserve(reason, cert)
 
+    def _reset_schema_tracking_for_ddl(self, rec: WalParsedRecord) -> None:
+        rel = rec.relation or "*"
+        if rel == "*":
+            self._known_table_cols.clear()
+            self._known_table_types.clear()
+            return
+        bare_rel = rel.split(".")[-1]
+        for k in list(self._known_table_cols.keys()):
+            if k == rel or k.split(".")[-1] == bare_rel:
+                self._known_table_cols.pop(k, None)
+        for k in list(self._known_table_types.keys()):
+            if k == rel or k.split(".")[-1] == bare_rel:
+                self._known_table_types.pop(k, None)
+
     def _check_implicit_schema_evolution(self, rec: WalParsedRecord) -> bool:
         """
         Returns True if `rec` exhibits column-type or full-row column-set drift
         for `rec.relation` compared to previously observed schema metadata.
         """
+        if rec.record_kind == "SCHEMA_CHANGE" or (
+            rec.event is not None and rec.event.schema_change
+        ):
+            self._reset_schema_tracking_for_ddl(rec)
+            return False
+
         rel = rec.relation
         if not rel or rel == "*":
             return False
@@ -873,6 +988,14 @@ class WalStreamProcessor:
             prev_cols = self._known_table_cols.get(rel)
             if prev_cols is None:
                 self._known_table_cols[rel] = observed_cols
+                if (
+                    evt.operation == "UPDATE"
+                    and evt.old
+                    and (rel in self.complete_relations or len(evt.old) > 1)
+                ):
+                    old_cols = frozenset(str(k).lower() for k in evt.old.keys())
+                    if old_cols != observed_cols:
+                        return True
             elif observed_cols != prev_cols:
                 self._known_table_cols[rel] = observed_cols
                 return True
@@ -882,9 +1005,11 @@ class WalStreamProcessor:
     def _apply_single_record(
         self,
         rec: WalParsedRecord,
-        cache: AggregateCache,
+        cache: _CacheT,
         on_invalidate: InvalidateCallback | None = None,
-    ) -> tuple[Decision, AggregateCache]:
+    ) -> tuple[Decision, _CacheT]:
+        if isinstance(cache, JoinCacheManager):
+            self.aux_state = cache.aux_state
         rec_clock = self._advance_boundary_clock(
             rec.lsn
             or (rec.event.boundary_clock if rec.event else None)
@@ -899,8 +1024,10 @@ class WalStreamProcessor:
                 schema_change=True,
                 boundary_clock=rec_clock,
             )
-            dec = self._stamp_decision_clock(self._certify_only(schema_evt), rec_clock)
-            if dec.kind == DecisionKind.INVALIDATE:
+            dec = self._stamp_decision_clock(
+                self._process_only(cache, schema_evt), rec_clock
+            )
+            if dec.kind in (DecisionKind.INVALIDATE, DecisionKind.UNSUPPORTED):
                 cache = self._invoke_on_invalidate(cache, on_invalidate)
             return dec, cache
 
@@ -920,24 +1047,162 @@ class WalStreamProcessor:
     def ingest(
         self,
         payload: Mapping[str, Any],
-        cache: AggregateCache,
+        cache: _CacheT,
         on_invalidate: InvalidateCallback | None = None,
-    ) -> tuple[list[Decision], AggregateCache]:
+    ) -> tuple[list[Decision], _CacheT]:
         """
-        Ingest a single WAL payload. Returns `(decisions_emitted, updated_cache)`.
-        While inside an open `BEGIN ...` transaction, data events (including
-        multi-table writes across `customers`, `orders`, `warehouses`) are buffered
-        until `COMMIT` (or discarded on `ROLLBACK`).
+        Ingest a single WAL payload or `wal2json` v1 transaction batch.
+        Returns `(decisions_emitted, updated_cache)`.
+        While inside an open `BEGIN ...` transaction, data events and savepoints
+        are buffered until `COMMIT` (or discarded on `ROLLBACK` / sliced on
+        `ROLLBACK_TO_SAVEPOINT`).
         """
+        if isinstance(cache, JoinCacheManager):
+            self.aux_state = cache.aux_state
+
+        if isinstance(payload, Mapping):
+            body: Mapping[str, Any] = (
+                payload["payload"]
+                if isinstance(payload.get("payload"), Mapping)
+                else payload
+            )
+            if "change" in body and isinstance(body.get("change"), list):
+                batch_tx_id = (
+                    str(body.get("xid"))
+                    if body.get("xid") is not None
+                    else (
+                        str(body.get("txId"))
+                        if body.get("txId") is not None
+                        else (
+                            str(body.get("id")) if body.get("id") is not None else None
+                        )
+                    )
+                )
+                raw_batch_lsn = body.get("nextlsn", body.get("lsn", batch_tx_id))
+                batch_lsn = (
+                    str(raw_batch_lsn)
+                    if raw_batch_lsn is not None and str(raw_batch_lsn) != ""
+                    else None
+                )
+                decoder = PostgresLogicalStreamDecoder(
+                    target_schema="",
+                    complete_relations=self.complete_relations,
+                    numeric_cols=self.numeric_cols,
+                )
+                try:
+                    events = decoder.decode_wal2json_payload(
+                        dict(body),
+                        complete_relations=self.complete_relations,
+                        numeric_cols=self.numeric_cols,
+                        toast_placeholder=self.toast_placeholder,
+                    )
+                except ValueError:
+                    self._tx_buffer.clear()
+                    self._savepoints.clear()
+                    self._active_tx_id = None
+                    dec = self._make_tx_violation_decision(
+                        "malformed_wal_batch", batch_tx_id, batch_lsn
+                    )
+                    cache = self._invoke_on_invalidate(cache, on_invalidate)
+                    return [dec], cache
+                raw_changes = body.get("change", [])
+                parsed_records: list[WalParsedRecord] = []
+                for idx, evt in enumerate(events):
+                    c_types: dict[str, str] = {}
+                    if idx < len(raw_changes) and isinstance(raw_changes[idx], Mapping):
+                        ch = raw_changes[idx]
+                        c_names = ch.get("columnnames", [])
+                        c_tlist = ch.get("columntypes", [])
+                        if (
+                            isinstance(c_names, list)
+                            and isinstance(c_tlist, list)
+                            and len(c_names) == len(c_tlist)
+                        ):
+                            c_types = {
+                                str(n).lower(): str(t).lower()
+                                for n, t in zip(c_names, c_tlist)
+                            }
+                    parsed_records.append(
+                        WalParsedRecord(
+                            record_kind="DATA",
+                            tx_id=batch_tx_id,
+                            event=evt,
+                            relation=normalize_relation(evt.relation),
+                            column_types=c_types,
+                            lsn=evt.boundary_clock or batch_lsn,
+                        )
+                    )
+
+                if self._active_tx_id is not None:
+                    if (
+                        batch_tx_id is not None
+                        and self._active_tx_id != "__anonymous_tx__"
+                        and batch_tx_id != self._active_tx_id
+                    ):
+                        self._tx_buffer.clear()
+                        self._savepoints.clear()
+                        self._active_tx_id = None
+                        dec = self._make_tx_violation_decision(
+                            "transaction_boundary_violation", batch_tx_id, batch_lsn
+                        )
+                        cache = self._invoke_on_invalidate(cache, on_invalidate)
+                        return [dec], cache
+                    self._tx_buffer.extend(parsed_records)
+                    return [], cache
+
+                if (
+                    self.strict_transactions
+                    and batch_tx_id is None
+                    and batch_lsn is None
+                ):
+                    dec = self._make_tx_violation_decision(
+                        "transaction_boundary_violation", batch_tx_id, batch_lsn
+                    )
+                    cache = self._invoke_on_invalidate(cache, on_invalidate)
+                    return [dec], cache
+
+                decisions_batch: list[Decision] = []
+                tx_invalidated = False
+                for item in parsed_records:
+                    if tx_invalidated:
+                        self._check_implicit_schema_evolution(item)
+                        d = self._make_tx_violation_decision(
+                            "cache_requires_rebuild", item.tx_id, item.lsn
+                        )
+                        decisions_batch.append(d)
+                    else:
+                        d, cache = self._apply_single_record(item, cache, None)
+                        decisions_batch.append(d)
+                        if d.kind in (
+                            DecisionKind.INVALIDATE,
+                            DecisionKind.UNSUPPORTED,
+                        ):
+                            tx_invalidated = True
+
+                if tx_invalidated:
+                    cache = self._invoke_on_invalidate(cache, on_invalidate)
+
+                if not decisions_batch:
+                    decisions_batch.append(
+                        self._make_preserve_tx_decision(
+                            "empty_transaction", batch_tx_id, batch_lsn
+                        )
+                    )
+                elif batch_lsn is not None:
+                    self._advance_boundary_clock(batch_lsn)
+                return decisions_batch, cache
+
         rec = parse_wal_record(
             payload,
             toast_placeholder=self.toast_placeholder,
             numeric_cols=self.numeric_cols,
+            complete_relations=self.complete_relations,
         )
 
         if rec.record_kind == "BEGIN":
             if self._active_tx_id is not None:
                 self._tx_buffer.clear()
+                self._savepoints.clear()
                 self._active_tx_id = None
                 dec = self._make_tx_violation_decision(
                     "transaction_boundary_violation", rec.tx_id, rec.lsn
@@ -947,6 +1212,65 @@ class WalStreamProcessor:
             self._advance_boundary_clock(rec.lsn or rec.tx_id)
             self._active_tx_id = rec.tx_id or "__anonymous_tx__"
             self._tx_buffer = []
+            self._savepoints = []
+            return [], cache
+
+        if rec.record_kind in (
+            "SAVEPOINT",
+            "ROLLBACK_TO_SAVEPOINT",
+            "RELEASE_SAVEPOINT",
+        ):
+            if self._active_tx_id is None or (
+                rec.tx_id is not None
+                and self._active_tx_id != "__anonymous_tx__"
+                and rec.tx_id != self._active_tx_id
+            ):
+                self._tx_buffer.clear()
+                self._savepoints.clear()
+                self._active_tx_id = None
+                dec = self._make_tx_violation_decision(
+                    "transaction_boundary_violation", rec.tx_id, rec.lsn
+                )
+                cache = self._invoke_on_invalidate(cache, on_invalidate)
+                return [dec], cache
+
+            sp_target = rec.savepoint_name or "__default_sp__"
+            if rec.record_kind == "SAVEPOINT":
+                self._savepoints.append((sp_target, len(self._tx_buffer)))
+                if rec.lsn is not None:
+                    self._advance_boundary_clock(rec.lsn)
+                return [], cache
+
+            found_idx: int | None = None
+            for idx in range(len(self._savepoints) - 1, -1, -1):
+                if self._savepoints[idx][0] == sp_target:
+                    found_idx = idx
+                    break
+
+            if found_idx is None:
+                self._tx_buffer.clear()
+                self._savepoints.clear()
+                self._active_tx_id = None
+                dec = self._make_tx_violation_decision(
+                    "transaction_boundary_violation", rec.tx_id, rec.lsn
+                )
+                cache = self._invoke_on_invalidate(cache, on_invalidate)
+                return [dec], cache
+
+            if rec.record_kind == "ROLLBACK_TO_SAVEPOINT":
+                _, saved_len = self._savepoints[found_idx]
+                self._tx_buffer = self._tx_buffer[:saved_len]
+                self._savepoints = self._savepoints[: found_idx + 1]
+                return [
+                    self._make_preserve_tx_decision(
+                        "savepoint_rollback", rec.tx_id, rec.lsn
+                    )
+                ], cache
+
+            # RELEASE_SAVEPOINT
+            self._savepoints = self._savepoints[:found_idx]
+            if rec.lsn is not None:
+                self._advance_boundary_clock(rec.lsn)
             return [], cache
 
         if rec.record_kind == "ROLLBACK":
@@ -969,6 +1293,7 @@ class WalStreamProcessor:
                 and rec.tx_id != self._active_tx_id
             ):
                 self._tx_buffer.clear()
+                self._savepoints.clear()
                 self._active_tx_id = None
                 dec = self._make_tx_violation_decision(
                     "transaction_boundary_violation", rec.tx_id, rec.lsn
@@ -977,6 +1302,7 @@ class WalStreamProcessor:
                 return [dec], cache
 
             self._tx_buffer.clear()
+            self._savepoints.clear()
             self._active_tx_id = None
             return [
                 self._make_preserve_tx_decision(
@@ -998,6 +1324,7 @@ class WalStreamProcessor:
                 and rec.tx_id != self._active_tx_id
             ):
                 self._tx_buffer.clear()
+                self._savepoints.clear()
                 self._active_tx_id = None
                 dec = self._make_tx_violation_decision(
                     "transaction_boundary_violation", rec.tx_id, rec.lsn
@@ -1010,6 +1337,7 @@ class WalStreamProcessor:
                 and rec.expected_event_count != len(self._tx_buffer)
             ):
                 self._tx_buffer.clear()
+                self._savepoints.clear()
                 self._active_tx_id = None
                 dec = self._make_tx_violation_decision(
                     "transaction_boundary_violation", rec.tx_id, rec.lsn
@@ -1019,6 +1347,7 @@ class WalStreamProcessor:
 
             buffered = list(self._tx_buffer)
             self._tx_buffer.clear()
+            self._savepoints.clear()
             self._active_tx_id = None
 
             decisions: list[Decision] = []
@@ -1057,6 +1386,7 @@ class WalStreamProcessor:
                 and rec.tx_id != self._active_tx_id
             ):
                 self._tx_buffer.clear()
+                self._savepoints.clear()
                 self._active_tx_id = None
                 dec = self._make_tx_violation_decision(
                     "transaction_boundary_violation", rec.tx_id, rec.lsn
@@ -1078,9 +1408,9 @@ class WalStreamProcessor:
 
     def finalize(
         self,
-        cache: AggregateCache,
+        cache: _CacheT,
         on_invalidate: InvalidateCallback | None = None,
-    ) -> tuple[list[Decision], AggregateCache]:
+    ) -> tuple[list[Decision], _CacheT]:
         """
         Check for dangling uncommitted transactions at the end of a WAL stream.
         If `strict_transactions` is True, an unclosed transaction triggers
@@ -1092,6 +1422,7 @@ class WalStreamProcessor:
 
         dangling_tx = self._active_tx_id
         self._tx_buffer.clear()
+        self._savepoints.clear()
         self._active_tx_id = None
         if self.strict_transactions:
             dec = self._make_tx_violation_decision(
@@ -1155,6 +1486,7 @@ def _decode_wal2json_v1_change(
     replica_identity_full: bool = False,
     complete_relations: Iterable[str] = (),
     numeric_cols: Iterable[str] = (),
+    toast_placeholder: str = DEBEZIUM_UNAVAILABLE_VALUE,
 ) -> WriteEvent:
     operation = _cdc_operation(change.get("kind", change.get("action")))
     if (
@@ -1167,10 +1499,15 @@ def _decode_wal2json_v1_change(
     if type(table) is not str or not table:
         raise ValueError("CDC table must be a nonempty string")
     names = change.get("columnnames", [])
-    new = _cdc_row(names, change.get("columnvalues", []))
+    new = (
+        {}
+        if operation == "DELETE" and "columnvalues" not in change
+        else _cdc_row(names, change.get("columnvalues", []))
+    )
     old: dict[str, Any] = {}
     if "oldvalues" in change:
-        old = _cdc_row(names, change["oldvalues"])
+        old_names = change.get("oldnames", names)
+        old = _cdc_row(old_names, change["oldvalues"])
     keys = change.get("oldkeys", {})
     if not isinstance(keys, dict):
         raise ValueError("CDC oldkeys must be an object")
@@ -1183,56 +1520,121 @@ def _decode_wal2json_v1_change(
     if operation == "DELETE" and new:
         raise ValueError("DELETE cannot carry a new image")
 
-    num_set = frozenset(str(c).lower() for c in numeric_cols)
-    col_types: dict[str, str] = {}
-    if isinstance(change.get("columnnames"), list) and isinstance(
-        change.get("columntypes"), list
-    ):
-        for cn, ct in zip(change["columnnames"], change["columntypes"]):
-            if isinstance(cn, str) and isinstance(ct, str) and cn and ct:
-                col_types[cn.lower()] = ct.lower()
-    if num_set or col_types:
-        old = {
-            k: _coerce_wal_value(
-                str(k).lower(), v, col_types.get(str(k).lower()), num_set
-            )
-            for k, v in old.items()
-        }
-        new = {
-            k: _coerce_wal_value(
-                str(k).lower(), v, col_types.get(str(k).lower()), num_set
-            )
-            for k, v in new.items()
-        }
-
-    comp_rels = {normalize_relation(r) for r in complete_relations if str(r).strip()}
-    rel_norm = normalize_relation(table)
-    is_complete = bool(replica_identity_full or (rel_norm and rel_norm in comp_rels))
-    old_complete = is_complete and (operation == "INSERT" or bool(old))
-    new_complete = is_complete and (operation == "DELETE" or bool(new))
-    changed_cols = (
-        {
-            k
-            for k in (set(old) | set(new))
-            if not (k in old and k in new and old[k] == new[k])
-        }
-        if (is_complete and operation == "UPDATE" and old and new)
-        else (set(old) | set(new))
+    numeric_cols_set = frozenset(str(c).lower() for c in numeric_cols)
+    toast_placeholders = frozenset(
+        {toast_placeholder, DEBEZIUM_UNAVAILABLE_VALUE, WAL2JSON_UNAVAILABLE_VALUE}
     )
+    col_types: dict[str, str] = {}
+    raw_col_types = change.get("columntypes")
+    if isinstance(raw_col_types, list) and len(raw_col_types) == len(names):
+        col_types = {
+            str(n).lower(): str(t).lower()
+            for n, t in zip(names, raw_col_types)
+            if isinstance(n, str) and isinstance(t, str) and n and t
+        }
+    raw_key_types = keys.get("keytypes")
+    key_names = keys.get("keynames", [])
+    if isinstance(raw_key_types, list) and len(raw_key_types) == len(key_names):
+        for n, t in zip(key_names, raw_key_types):
+            if isinstance(n, str) and isinstance(t, str) and n and t:
+                col_types.setdefault(n.lower(), t.lower())
+
+    raw_old_keys = set(old.keys())
+    unavail_cols: set[str] = set()
+    if numeric_cols_set or col_types:
+        coerced_old: dict[str, Any] = {}
+        for k, v in old.items():
+            ck = str(k).lower()
+            if isinstance(v, str) and v in toast_placeholders:
+                unavail_cols.add(ck)
+                continue
+            coerced_old[k] = _coerce_wal_value(
+                ck, v, col_types.get(ck), numeric_cols_set
+            )
+        old = coerced_old
+
+        coerced_new: dict[str, Any] = {}
+        for k, v in new.items():
+            ck = str(k).lower()
+            if isinstance(v, str) and v in toast_placeholders:
+                unavail_cols.add(ck)
+                continue
+            coerced_new[k] = _coerce_wal_value(
+                ck, v, col_types.get(ck), numeric_cols_set
+            )
+        new = coerced_new
+    else:
+        for k, v in list(old.items()):
+            if isinstance(v, str) and v in toast_placeholders:
+                unavail_cols.add(str(k).lower())
+                old.pop(k, None)
+        for k, v in list(new.items()):
+            if isinstance(v, str) and v in toast_placeholders:
+                unavail_cols.add(str(k).lower())
+                new.pop(k, None)
+
+    complete_rels_norm = {
+        normalize_relation(str(r)) for r in complete_relations if str(r).strip()
+    }
+    norm_tbl = normalize_relation(table)
+    is_complete_rel = (
+        replica_identity_full
+        or (bool(norm_tbl) and norm_tbl in complete_rels_norm)
+        or "*" in complete_rels_norm
+        or bool(change.get("replica_identity_full"))
+    )
+
+    old_complete = False
+    new_complete = False
+    changed_complete = False
+    changed_cols_set: set[str] = set(old) | set(new)
+
+    if is_complete_rel:
+        has_all_old_cols = (
+            "oldvalues" in change
+            or bool(change.get("old_image_complete"))
+            or (bool(names) and isinstance(names, list) and raw_old_keys >= set(names))
+            or (
+                operation == "DELETE"
+                and not names
+                and len(raw_old_keys) > 1
+                and change.get("old_image_complete") is not False
+            )
+        )
+        if operation == "INSERT" and bool(new):
+            old_complete = True
+            new_complete = True
+            changed_complete = True
+            changed_cols_set = set(new)
+        elif operation == "DELETE" and has_all_old_cols:
+            old_complete = True
+            new_complete = True
+            changed_complete = True
+            changed_cols_set = set(old)
+        elif operation == "UPDATE" and has_all_old_cols and bool(new):
+            old_complete = True
+            new_complete = True
+            changed_complete = True
+            changed_cols_set = {
+                k
+                for k in (set(old) | set(new))
+                if k not in old or k not in new or not _values_equal(old[k], new[k])
+            }
 
     raw_lsn = change.get("nextlsn", change.get("lsn", default_lsn))
     lsn_str = str(raw_lsn) if raw_lsn is not None and str(raw_lsn) != "" else "0"
     return WriteEvent(
         relation=table,
-        changed_cols=changed_cols,
+        changed_cols=changed_cols_set,
         old=old,
         new=new,
         event_id=f"wal_{lsn_str}_{idx}",
         operation=operation,
+        unavailable_cols=unavail_cols,
         boundary_clock=lsn_str if lsn_str != "0" else None,
         old_image_complete=old_complete,
         new_image_complete=new_complete,
-        changed_cols_complete=is_complete,
+        changed_cols_complete=changed_complete,
     )
 
 
@@ -1243,15 +1645,36 @@ class PostgresLogicalStreamDecoder:
 
     Observed tuples do not establish replica-identity or schema completeness;
     `old_image_complete`, `new_image_complete`, and `changed_cols_complete`
-    therefore remain `False` so same-relation certification invalidates safely
-    unless completeness is separately established.
+    therefore remain `False` by default so same-relation certification
+    invalidates safely unless completeness is established via
+    `replica_identity_full=True` or `complete_relations`.
     """
 
-    def __init__(self, target_schema: str = "public") -> None:
+    def __init__(
+        self,
+        target_schema: str = "public",
+        *,
+        replica_identity_full: bool = False,
+        complete_relations: Iterable[str] = (),
+        numeric_cols: Iterable[str] = (),
+    ) -> None:
         self.target_schema = target_schema
+        self.replica_identity_full = replica_identity_full
+        self.complete_relations: frozenset[str] = frozenset(
+            normalize_relation(str(r)) for r in complete_relations if str(r).strip()
+        )
+        self.numeric_cols: frozenset[str] = frozenset(
+            str(c).lower() for c in numeric_cols
+        )
 
     def decode_wal2json_payload(
-        self, raw_payload: str | dict[str, Any]
+        self,
+        raw_payload: str | dict[str, Any],
+        *,
+        replica_identity_full: bool | None = None,
+        complete_relations: Iterable[str] | None = None,
+        numeric_cols: Iterable[str] | None = None,
+        toast_placeholder: str = DEBEZIUM_UNAVAILABLE_VALUE,
     ) -> list[WriteEvent]:
         data = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
         if not isinstance(data, dict):
@@ -1263,6 +1686,23 @@ class PostgresLogicalStreamDecoder:
             "nextlsn", data.get("lsn", data.get("xid", data.get("txId")))
         )
         top_lsn_str = str(top_lsn) if top_lsn is not None else None
+        eff_full = (
+            self.replica_identity_full
+            if replica_identity_full is None
+            else replica_identity_full
+        ) or bool(data.get("replica_identity_full"))
+        eff_complete = (
+            self.complete_relations
+            if complete_relations is None
+            else frozenset(
+                normalize_relation(str(r)) for r in complete_relations if str(r).strip()
+            )
+        )
+        eff_numeric = (
+            self.numeric_cols
+            if numeric_cols is None
+            else frozenset(str(c).lower() for c in numeric_cols)
+        )
         events: list[WriteEvent] = []
         for idx, change in enumerate(changes):
             if not isinstance(change, dict):
@@ -1272,7 +1712,17 @@ class PostgresLogicalStreamDecoder:
                 and change.get("schema", "public") != self.target_schema
             ):
                 continue
-            events.append(_decode_wal2json_v1_change(change, idx, top_lsn_str))
+            events.append(
+                _decode_wal2json_v1_change(
+                    change,
+                    idx,
+                    top_lsn_str,
+                    replica_identity_full=eff_full,
+                    complete_relations=eff_complete,
+                    numeric_cols=eff_numeric,
+                    toast_placeholder=toast_placeholder,
+                )
+            )
         return events
 
     def decode_pgoutput_dict(
@@ -1282,6 +1732,9 @@ class PostgresLogicalStreamDecoder:
         old_tuple: dict[str, Any] | None,
         new_tuple: dict[str, Any] | None,
         event_id: str = "pgout_001",
+        *,
+        replica_identity_full: bool | None = None,
+        complete_relations: Iterable[str] | None = None,
     ) -> WriteEvent:
         operation = _cdc_operation(action)
         if type(table) is not str or not table:
@@ -1296,14 +1749,55 @@ class PostgresLogicalStreamDecoder:
             raise ValueError("INSERT cannot carry an old image")
         if operation == "DELETE" and new:
             raise ValueError("DELETE cannot carry a new image")
+
+        eff_full = (
+            self.replica_identity_full
+            if replica_identity_full is None
+            else replica_identity_full
+        )
+        eff_complete = (
+            self.complete_relations
+            if complete_relations is None
+            else frozenset(
+                normalize_relation(str(r)) for r in complete_relations if str(r).strip()
+            )
+        )
+        is_complete = (
+            eff_full or normalize_relation(table) in eff_complete or "*" in eff_complete
+        )
+        old_complete = False
+        new_complete = False
+        changed_complete = False
+        changed_cols_set: set[str] = set(old) | set(new)
+        if is_complete:
+            if operation == "INSERT" and bool(new):
+                old_complete = True
+                new_complete = True
+                changed_complete = True
+                changed_cols_set = set(new)
+            elif operation == "DELETE" and bool(old):
+                old_complete = True
+                new_complete = True
+                changed_complete = True
+                changed_cols_set = set(old)
+            elif operation == "UPDATE" and bool(old) and bool(new):
+                old_complete = True
+                new_complete = True
+                changed_complete = True
+                changed_cols_set = {
+                    k
+                    for k in (set(old) | set(new))
+                    if k not in old or k not in new or not _values_equal(old[k], new[k])
+                }
+
         return WriteEvent(
             relation=table,
-            changed_cols=set(old) | set(new),
+            changed_cols=changed_cols_set,
             old=old,
             new=new,
             event_id=event_id,
             operation=operation,
-            old_image_complete=False,
-            new_image_complete=False,
-            changed_cols_complete=False,
+            old_image_complete=old_complete,
+            new_image_complete=new_complete,
+            changed_cols_complete=changed_complete,
         )

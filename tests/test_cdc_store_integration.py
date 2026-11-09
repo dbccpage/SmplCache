@@ -2435,3 +2435,1453 @@ def test_store_adapter_in_place_repair_and_cold_rebuild_oracle() -> None:
     assert explicit_aux.eviction_policy == "wtinylfu"
     assert explicit_aux.max_total_rows == 50
     sub.close()
+
+
+def _drain_outbox_as_wal2json_v1_changes(
+    conn: sqlite3.Connection,
+    *,
+    incomplete_oldkeys_only: bool = False,
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT seq, relation, op, old_json, new_json FROM _cdc_outbox ORDER BY seq"
+    ).fetchall()
+    conn.execute("DELETE FROM _cdc_outbox")
+    changes: list[dict[str, Any]] = []
+    for r in rows:
+        rel = r["relation"]
+        op = r["op"]
+        old_d = json.loads(r["old_json"]) if r["old_json"] else {}
+        new_d = json.loads(r["new_json"]) if r["new_json"] else {}
+        if op == "c":
+            cols = list(new_d.keys())
+            changes.append(
+                {
+                    "kind": "insert",
+                    "schema": "public",
+                    "table": rel,
+                    "columnnames": cols,
+                    "columnvalues": [new_d[c] for c in cols],
+                }
+            )
+        elif op == "u":
+            cols = list(new_d.keys())
+            old_cols = list(old_d.keys())
+            if incomplete_oldkeys_only:
+                changes.append(
+                    {
+                        "kind": "update",
+                        "schema": "public",
+                        "table": rel,
+                        "columnnames": cols,
+                        "columnvalues": [new_d[c] for c in cols],
+                        "oldkeys": {
+                            "keynames": ["id"],
+                            "keyvalues": [old_d.get("id")],
+                        },
+                    }
+                )
+            else:
+                changes.append(
+                    {
+                        "kind": "update",
+                        "schema": "public",
+                        "table": rel,
+                        "columnnames": cols,
+                        "columnvalues": [new_d[c] for c in cols],
+                        "oldkeys": {
+                            "keynames": old_cols,
+                            "keyvalues": [old_d[c] for c in old_cols],
+                        },
+                    }
+                )
+        elif op == "d":
+            old_cols = list(old_d.keys())
+            if incomplete_oldkeys_only:
+                changes.append(
+                    {
+                        "kind": "delete",
+                        "schema": "public",
+                        "table": rel,
+                        "oldkeys": {
+                            "keynames": ["id"],
+                            "keyvalues": [old_d.get("id")],
+                        },
+                    }
+                )
+            else:
+                changes.append(
+                    {
+                        "kind": "delete",
+                        "schema": "public",
+                        "table": rel,
+                        "columnnames": old_cols,
+                        "oldvalues": [old_d[c] for c in old_cols],
+                        "oldkeys": {
+                            "keynames": old_cols,
+                            "keyvalues": [old_d[c] for c in old_cols],
+                        },
+                    }
+                )
+    return changes
+
+
+_SAVEPOINT_WAL2JSON_STRATEGY = st.lists(
+    st.fixed_dictionaries(
+        {
+            "mode": st.sampled_from(
+                [
+                    "nested_savepoint_commit",
+                    "wal2json_v1_batch_complete",
+                    "wal2json_v1_batch_incomplete",
+                    "wal2json_v1_single_in_tx",
+                ]
+            ),
+            "rollback_sp2": st.booleans(),
+            "rollback_sp1": st.booleans(),
+            "op1": _TX_OP_STRATEGY,
+            "op2": _TX_OP_STRATEGY,
+            "op3": _TX_OP_STRATEGY,
+        }
+    ),
+    min_size=1,
+    max_size=6,
+)
+
+
+@settings(max_examples=25, deadline=None)
+@given(steps=_SAVEPOINT_WAL2JSON_STRATEGY)
+def test_hypothesis_wal_savepoint_and_wal2json_v1_stream_processor_oracle(
+    steps: list[dict[str, Any]],
+) -> None:
+    """
+    Update 4 + Test 5:
+    Exercises `WalStreamProcessor` (imported from `smplcache.wal_stream`) against
+    a SQLite `ColdRebuildSubstrate` oracle across:
+    1. Nested `SAVEPOINT sp1` -> writes -> `SAVEPOINT sp2` -> writes ->
+       `ROLLBACK TO SAVEPOINT sp2` -> writes -> `ROLLBACK TO SAVEPOINT sp1` ->
+       writes -> `RELEASE SAVEPOINT sp1` -> `COMMIT`.
+    2. Savepoint boundary violations (`SAVEPOINT` outside transaction,
+       `ROLLBACK TO SAVEPOINT` unknown savepoint, `RELEASE SAVEPOINT` unknown
+       savepoint) triggering fail-closed `transaction_boundary_violation`
+       invalidation and cold rebuild from SQLite.
+    3. `wal2json` v1 transaction batches (`{"nextlsn": ..., "xid": ..., "change": [...]}`)
+       and single change records, both with `complete_relations={"orders", "customers"}`
+       (certifying in-place `REPAIR` and `PRESERVE`) and with incomplete
+       `oldkeys`-only updates (triggering `INVALIDATE` and cold rebuild from SQLite).
+    4. Exact cache parity with the SQLite oracle after every transaction on
+       single-table `AggregateCache`, `SortedMultisetExtremumCache`, and
+       multi-table `JoinCacheManager`.
+    """
+    from smplcache import parse_sql
+    from smplcache.debezium import parse_wal_record
+    from smplcache.wal_stream import (
+        PostgresLogicalStreamDecoder as WalDecoderReexport,
+        WalStreamProcessor as WalProcReexport,
+        parse_wal_record as parse_wal_reexport,
+    )
+
+    assert WalProcReexport is WalStreamProcessor
+    assert WalDecoderReexport is PostgresLogicalStreamDecoder
+    assert parse_wal_reexport is parse_wal_record
+
+    conn = _setup_sqlite_trigger_cdc_oracle()
+    conn.execute("PRAGMA recursive_triggers = ON")
+    sub = ColdRebuildSubstrate(conn)
+
+    sum_sql = (
+        "SELECT customer_id, SUM(amount) "
+        "FROM orders WHERE status = 'paid' "
+        "GROUP BY customer_id"
+    )
+    min_sql = (
+        "SELECT customer_id, MIN(amount) "
+        "FROM orders WHERE status = 'paid' "
+        "GROUP BY customer_id"
+    )
+    join_sql = (
+        "SELECT customers.tier, SUM(orders.amount) "
+        "FROM orders JOIN customers ON orders.customer_id = customers.id "
+        "WHERE orders.status = 'paid' "
+        "GROUP BY customers.tier"
+    )
+
+    sum_shape = parse_sql(sum_sql, name="sp_orders_sum").shape
+    min_shape = parse_sql(min_sql, name="sp_orders_min", allow_extremum=True).shape
+    join_shape = parse_join_sql(join_sql, name="sp_join_sum").shape
+    assert sum_shape is not None
+    assert min_shape is not None
+    assert join_shape is not None
+
+    sum_cache = sub.rebuild_aggregate_cache(sum_shape)
+    min_cache = SortedMultisetExtremumCache.from_rows(
+        min_shape, sub.fetch_table_rows("orders"), max_window_per_group=16
+    )
+    join_mgr = JoinCacheManager(
+        join_shape,
+        {
+            "orders": sub.fetch_table_rows("orders"),
+            "customers": sub.fetch_table_rows("customers"),
+        },
+    )
+
+    def _rebuild_sum() -> AggregateCache:
+        return sub.rebuild_aggregate_cache(sum_shape)
+
+    def _rebuild_min() -> SortedMultisetExtremumCache:
+        return sub.rebuild_extremum_cache(min_cache)
+
+    def _rebuild_join_mgr() -> JoinCacheManager:
+        sub.rebuild_join_manager(join_mgr)
+        return join_mgr
+
+    complete_rels = frozenset({"orders", "customers"})
+    sum_proc = WalProcReexport(shape=sum_shape, complete_relations=complete_rels)
+    min_proc = WalProcReexport(shape=min_shape, complete_relations=complete_rels)
+    join_proc = WalProcReexport(shape=join_shape, complete_relations=complete_rels)
+
+    def _ingest_all(
+        payload: dict[str, Any],
+    ) -> tuple[list[Decision], list[Decision], list[Decision]]:
+        nonlocal sum_cache, min_cache, join_mgr
+        d_sum, sum_cache = sum_proc.ingest(
+            payload, sum_cache, on_invalidate=_rebuild_sum
+        )
+        d_min, min_cache = min_proc.ingest(
+            payload, min_cache, on_invalidate=_rebuild_min
+        )
+        d_join, join_mgr = join_proc.ingest(
+            payload, join_mgr, on_invalidate=_rebuild_join_mgr
+        )
+        return d_sum, d_min, d_join
+
+    def _assert_oracle_parity() -> None:
+        expected_sum = {
+            r[0]: Decimal(r[1])
+            for r in conn.execute(sum_sql).fetchall()
+            if r[1] is not None
+        }
+        expected_min = {
+            r[0]: r[1] for r in conn.execute(min_sql).fetchall() if r[1] is not None
+        }
+        expected_join = _query_join_oracle(conn, join_sql)
+        assert sum_cache.values == expected_sum
+        assert min_cache.values == expected_min
+        assert join_mgr.cache.values == expected_join
+
+    # --- Deterministic Part A: Nested SAVEPOINTs + wal2json v1 single changes ---
+    conn.execute("SAVEPOINT det_tx")
+    d_b, _, _ = _ingest_all({"status": "BEGIN", "id": "tx_det_1", "lsn": "0/000010"})
+    assert d_b == []
+
+    # Write before sp1: update order 1 amount 100 -> 120
+    conn.execute("UPDATE orders SET amount = 120 WHERE id = 1")
+    ch_pre = _drain_outbox_as_wal2json_v1_changes(conn)[0]
+    ch_pre["xid"] = "tx_det_1"
+    ch_pre["lsn"] = "0/000011"
+    _ingest_all(ch_pre)
+
+    # Create SAVEPOINT sp1
+    conn.execute("SAVEPOINT sp1")
+    _ingest_all(
+        {"status": "SAVEPOINT", "id": "tx_det_1", "savepoint": "sp1", "lsn": "0/000012"}
+    )
+
+    # Write after sp1: insert order 4 (paid, amount 40)
+    conn.execute("INSERT INTO orders VALUES (4, 1, 'paid', 40, 'm_sp1')")
+    ch_sp1 = _drain_outbox_as_wal2json_v1_changes(conn)[0]
+    ch_sp1["xid"] = "tx_det_1"
+    ch_sp1["lsn"] = "0/000013"
+    _ingest_all(ch_sp1)
+
+    # Create nested SAVEPOINT sp2
+    conn.execute("SAVEPOINT sp2")
+    _ingest_all(
+        {"status": "SAVEPOINT", "id": "tx_det_1", "savepoint": "sp2", "lsn": "0/000014"}
+    )
+
+    # Write after sp2: delete order 2
+    conn.execute("DELETE FROM orders WHERE id = 2")
+    ch_sp2 = _drain_outbox_as_wal2json_v1_changes(conn)[0]
+    ch_sp2["xid"] = "tx_det_1"
+    ch_sp2["lsn"] = "0/000015"
+    _ingest_all(ch_sp2)
+
+    # Rollback to sp2 (discards delete of order 2, keeps order 4 and order 1 update)
+    conn.execute("ROLLBACK TO SAVEPOINT sp2")
+    d_rb2, _, _ = _ingest_all(
+        {
+            "status": "ROLLBACK_TO_SAVEPOINT",
+            "id": "tx_det_1",
+            "savepoint": "sp2",
+            "lsn": "0/000016",
+        }
+    )
+    assert len(d_rb2) == 1 and d_rb2[0].kind == DecisionKind.PRESERVE
+    assert d_rb2[0].reason == "savepoint_rollback"
+
+    # Rollback to sp1 (discards order 4 insert as well, keeps order 1 amount=120)
+    conn.execute("ROLLBACK TO SAVEPOINT sp1")
+    d_rb1, _, _ = _ingest_all(
+        {
+            "status": "ROLLBACK",
+            "id": "tx_det_1",
+            "savepoint": "sp1",
+            "lsn": "0/000017",
+        }
+    )
+    assert len(d_rb1) == 1 and d_rb1[0].reason == "savepoint_rollback"
+
+    # Write after rolling back to sp1: update order 2 memo (disjoint preserve)
+    conn.execute("UPDATE orders SET memo = 'm2_after_sp1' WHERE id = 2")
+    ch_after_sp1 = _drain_outbox_as_wal2json_v1_changes(conn)[0]
+    ch_after_sp1["xid"] = "tx_det_1"
+    ch_after_sp1["lsn"] = "0/000018"
+    _ingest_all(ch_after_sp1)
+
+    # Release sp1 and commit
+    conn.execute("RELEASE SAVEPOINT sp1")
+    conn.execute("RELEASE SAVEPOINT det_tx")
+    d_rel, _, _ = _ingest_all(
+        {
+            "status": "RELEASE_SAVEPOINT",
+            "id": "tx_det_1",
+            "savepoint": "sp1",
+            "lsn": "0/000019",
+        }
+    )
+    assert d_rel == []
+
+    d_c_sum, d_c_min, d_c_join = _ingest_all(
+        {"status": "COMMIT", "id": "tx_det_1", "lsn": "0/00001A", "event_count": 2}
+    )
+    assert [d.kind for d in d_c_sum] == [DecisionKind.REPAIR, DecisionKind.PRESERVE]
+    assert [d.kind for d in d_c_min] == [DecisionKind.REPAIR, DecisionKind.PRESERVE]
+    assert [d.kind for d in d_c_join] == [DecisionKind.REPAIR, DecisionKind.PRESERVE]
+    _assert_oracle_parity()
+
+    # --- Deterministic Part B: Savepoint boundary violations fail closed ---
+    # 1. SAVEPOINT outside an open transaction
+    d_viol1, _, _ = _ingest_all(
+        {
+            "status": "SAVEPOINT",
+            "id": "tx_none",
+            "savepoint": "sp_bad",
+            "lsn": "0/000020",
+        }
+    )
+    assert len(d_viol1) == 1 and d_viol1[0].kind == DecisionKind.INVALIDATE
+    assert d_viol1[0].reason == "transaction_boundary_violation"
+    _assert_oracle_parity()
+
+    # 2. ROLLBACK TO SAVEPOINT for unknown savepoint inside a transaction
+    _ingest_all({"status": "BEGIN", "id": "tx_viol2", "lsn": "0/000021"})
+    d_viol2, _, _ = _ingest_all(
+        {
+            "status": "ROLLBACK_TO_SAVEPOINT",
+            "id": "tx_viol2",
+            "savepoint": "nonexistent_sp",
+            "lsn": "0/000022",
+        }
+    )
+    assert len(d_viol2) == 1 and d_viol2[0].kind == DecisionKind.INVALIDATE
+    assert d_viol2[0].reason == "transaction_boundary_violation"
+    _assert_oracle_parity()
+
+    # 3. RELEASE SAVEPOINT for unknown savepoint inside a transaction
+    _ingest_all({"status": "BEGIN", "id": "tx_viol3", "lsn": "0/000023"})
+    d_viol3, _, _ = _ingest_all(
+        {
+            "status": "RELEASE_SAVEPOINT",
+            "id": "tx_viol3",
+            "savepoint": "nonexistent_sp",
+            "lsn": "0/000024",
+        }
+    )
+    assert len(d_viol3) == 1 and d_viol3[0].kind == DecisionKind.INVALIDATE
+    assert d_viol3[0].reason == "transaction_boundary_violation"
+    _assert_oracle_parity()
+
+    # --- Deterministic Part C: wal2json v1 batch envelope (complete vs incomplete) ---
+    conn.execute("UPDATE orders SET amount = 90 WHERE id = 2")
+    conn.execute("UPDATE customers SET notes = 'c_note' WHERE id = 1")
+    batch_complete = {
+        "xid": 701,
+        "nextlsn": "0/000030",
+        "change": _drain_outbox_as_wal2json_v1_changes(
+            conn, incomplete_oldkeys_only=False
+        ),
+    }
+    d_bc_sum, d_bc_min, d_bc_join = _ingest_all(batch_complete)
+    assert [d.kind for d in d_bc_sum] == [DecisionKind.REPAIR, DecisionKind.PRESERVE]
+    assert [d.kind for d in d_bc_min] == [DecisionKind.REPAIR, DecisionKind.PRESERVE]
+    assert [d.kind for d in d_bc_join] == [DecisionKind.REPAIR, DecisionKind.PRESERVE]
+    _assert_oracle_parity()
+
+    conn.execute("UPDATE orders SET amount = 110 WHERE id = 2")
+    batch_incomplete = {
+        "xid": 702,
+        "nextlsn": "0/000031",
+        "change": _drain_outbox_as_wal2json_v1_changes(
+            conn, incomplete_oldkeys_only=True
+        ),
+    }
+    d_bi_sum, d_bi_min, d_bi_join = _ingest_all(batch_incomplete)
+    assert d_bi_sum[0].kind == DecisionKind.INVALIDATE
+    assert d_bi_min[0].kind == DecisionKind.INVALIDATE
+    assert d_bi_join[0].kind == DecisionKind.INVALIDATE
+    _assert_oracle_parity()
+
+    # 3b. Toast placeholder on an unrelated column (`memo`) in `oldkeys` for a
+    # `complete_relations` table preserves `old_image_complete=True` while
+    # marking `memo` in `unavailable_cols`, certifying in-place REPAIR:
+    conn.execute("UPDATE orders SET amount = 95 WHERE id = 2")
+    toast_changes = _drain_outbox_as_wal2json_v1_changes(
+        conn, incomplete_oldkeys_only=False
+    )
+    toast_changes[0]["oldkeys"]["keyvalues"][4] = "__wal2json_unchanged_toast__"
+    d_toast_sum, d_toast_min, d_toast_join = _ingest_all(
+        {"xid": 703, "nextlsn": "0/000032", "change": toast_changes}
+    )
+    assert [d.kind for d in d_toast_sum] == [DecisionKind.REPAIR]
+    assert [d.kind for d in d_toast_min] == [DecisionKind.REPAIR]
+    assert [d.kind for d in d_toast_join] == [DecisionKind.REPAIR]
+    _assert_oracle_parity()
+
+    # 3c. Malformed wal2json v1 batch (`columnnames` / `columnvalues` length mismatch)
+    # fails closed with `malformed_wal_batch` and rebuilds from SQLite:
+    d_malf_sum, d_malf_min, d_malf_join = _ingest_all(
+        {
+            "xid": 704,
+            "nextlsn": "0/000033",
+            "change": [
+                {
+                    "kind": "insert",
+                    "table": "orders",
+                    "columnnames": ["id", "customer_id"],
+                    "columnvalues": [999],
+                }
+            ],
+        }
+    )
+    assert (
+        d_malf_sum[0].kind == DecisionKind.INVALIDATE
+        and d_malf_sum[0].reason == "malformed_wal_batch"
+    )
+    assert (
+        d_malf_min[0].kind == DecisionKind.INVALIDATE
+        and d_malf_min[0].reason == "malformed_wal_batch"
+    )
+    assert (
+        d_malf_join[0].kind == DecisionKind.INVALIDATE
+        and d_malf_join[0].reason == "malformed_wal_batch"
+    )
+    _assert_oracle_parity()
+
+    # --- Hypothesis Part D: Randomized savepoints & wal2json v1 batches ---
+    def _exec_op(op: dict[str, Any]) -> None:
+        target = op["target"]
+        oid = op["order_id"]
+        cid = op["customer_id"]
+        if target == "insert_order":
+            conn.execute(
+                "INSERT OR REPLACE INTO orders VALUES (?, ?, ?, ?, ?)",
+                (oid, cid, op["status"], op["amount"], op["note"]),
+            )
+        elif target == "update_order_amount":
+            conn.execute(
+                "UPDATE orders SET amount = ? WHERE id = ?",
+                (op["amount"], oid),
+            )
+        elif target == "update_order_status":
+            conn.execute(
+                "UPDATE orders SET status = ? WHERE id = ?",
+                (op["status"], oid),
+            )
+        elif target == "update_order_memo":
+            conn.execute(
+                "UPDATE orders SET memo = ? WHERE id = ?",
+                (op["note"], oid),
+            )
+        elif target == "delete_order":
+            conn.execute("DELETE FROM orders WHERE id = ?", (oid,))
+        elif target == "update_customer_tier":
+            conn.execute(
+                "UPDATE customers SET tier = ? WHERE id = ?",
+                (op["tier"], cid),
+            )
+        elif target == "update_customer_notes":
+            conn.execute(
+                "UPDATE customers SET notes = ? WHERE id = ?",
+                (op["note"], cid),
+            )
+        elif target == "insert_audit":
+            conn.execute(
+                "INSERT INTO audit_log(msg) VALUES (?)",
+                (op["note"],),
+            )
+
+    lsn_seq = 1000
+    for step_idx, step in enumerate(steps):
+        tx_id = f"hyp_sp_tx_{step_idx}"
+        mode = step["mode"]
+        lsn_seq += 1
+
+        if mode == "nested_savepoint_commit":
+            conn.execute("SAVEPOINT outer_tx")
+            _ingest_all({"status": "BEGIN", "id": tx_id, "lsn": f"0/{lsn_seq:06X}"})
+
+            _exec_op(step["op1"])
+            for ch in _drain_outbox_as_wal2json_v1_changes(conn):
+                lsn_seq += 1
+                ch["xid"] = tx_id
+                ch["lsn"] = f"0/{lsn_seq:06X}"
+                _ingest_all(ch)
+
+            conn.execute("SAVEPOINT sp1")
+            lsn_seq += 1
+            _ingest_all(
+                {
+                    "status": "SAVEPOINT",
+                    "id": tx_id,
+                    "savepoint": "sp1",
+                    "lsn": f"0/{lsn_seq:06X}",
+                }
+            )
+
+            _exec_op(step["op2"])
+            for ch in _drain_outbox_as_wal2json_v1_changes(conn):
+                lsn_seq += 1
+                ch["xid"] = tx_id
+                ch["lsn"] = f"0/{lsn_seq:06X}"
+                _ingest_all(ch)
+
+            conn.execute("SAVEPOINT sp2")
+            lsn_seq += 1
+            _ingest_all(
+                {
+                    "status": "SAVEPOINT",
+                    "id": tx_id,
+                    "savepoint": "sp2",
+                    "lsn": f"0/{lsn_seq:06X}",
+                }
+            )
+
+            _exec_op(step["op3"])
+            for ch in _drain_outbox_as_wal2json_v1_changes(conn):
+                lsn_seq += 1
+                ch["xid"] = tx_id
+                ch["lsn"] = f"0/{lsn_seq:06X}"
+                _ingest_all(ch)
+
+            if step["rollback_sp2"]:
+                conn.execute("ROLLBACK TO SAVEPOINT sp2")
+                conn.execute("DELETE FROM _cdc_outbox")
+                lsn_seq += 1
+                _ingest_all(
+                    {
+                        "status": "ROLLBACK_TO_SAVEPOINT",
+                        "id": tx_id,
+                        "savepoint": "sp2",
+                        "lsn": f"0/{lsn_seq:06X}",
+                    }
+                )
+
+            if step["rollback_sp1"]:
+                conn.execute("ROLLBACK TO SAVEPOINT sp1")
+                conn.execute("DELETE FROM _cdc_outbox")
+                lsn_seq += 1
+                _ingest_all(
+                    {
+                        "status": "ROLLBACK_TO_SAVEPOINT",
+                        "id": tx_id,
+                        "savepoint": "sp1",
+                        "lsn": f"0/{lsn_seq:06X}",
+                    }
+                )
+
+            conn.execute("RELEASE SAVEPOINT sp1")
+            conn.execute("RELEASE SAVEPOINT outer_tx")
+            lsn_seq += 1
+            _ingest_all(
+                {
+                    "status": "RELEASE_SAVEPOINT",
+                    "id": tx_id,
+                    "savepoint": "sp1",
+                    "lsn": f"0/{lsn_seq:06X}",
+                }
+            )
+            lsn_seq += 1
+            _ingest_all({"status": "COMMIT", "id": tx_id, "lsn": f"0/{lsn_seq:06X}"})
+
+        elif mode in ("wal2json_v1_batch_complete", "wal2json_v1_batch_incomplete"):
+            incomplete = mode == "wal2json_v1_batch_incomplete"
+            _exec_op(step["op1"])
+            _exec_op(step["op2"])
+            changes = _drain_outbox_as_wal2json_v1_changes(
+                conn, incomplete_oldkeys_only=incomplete
+            )
+            lsn_seq += 1
+            _ingest_all(
+                {
+                    "xid": tx_id,
+                    "nextlsn": f"0/{lsn_seq:06X}",
+                    "change": changes,
+                }
+            )
+
+        else:  # wal2json_v1_single_in_tx
+            _ingest_all({"action": "B", "xid": tx_id, "lsn": f"0/{lsn_seq:06X}"})
+            _exec_op(step["op1"])
+            batch = {
+                "xid": tx_id,
+                "nextlsn": f"0/{lsn_seq + 1:06X}",
+                "change": _drain_outbox_as_wal2json_v1_changes(conn),
+            }
+            lsn_seq += 2
+            _ingest_all(batch)
+            _ingest_all({"action": "C", "xid": tx_id, "lsn": f"0/{lsn_seq:06X}"})
+
+        _assert_oracle_parity()
+
+    sub.close()
+
+
+_MULTI_SAVEPOINT_SCHEMA_DRIFT_STEP_STRATEGY = st.fixed_dictionaries(
+    {
+        "op_pre": _TX_OP_STRATEGY,
+        "op_sp1": _TX_OP_STRATEGY,
+        "op_sp2": _TX_OP_STRATEGY,
+        "op_sp3": _TX_OP_STRATEGY,
+        "drift_stage": st.sampled_from(["none", "sp1", "sp2", "sp3"]),
+        "drift_kind": st.sampled_from(
+            ["explicit_ddl", "implicit_col_set", "implicit_col_type"]
+        ),
+        "drift_relation": st.sampled_from(["orders", "customers", "audit_log"]),
+        "sp3_action": st.sampled_from(["rollback", "release", "keep"]),
+        "sp2_action": st.sampled_from(["rollback", "release", "keep"]),
+        "sp1_action": st.sampled_from(["rollback", "release", "keep"]),
+        "outer_commit": st.booleans(),
+    }
+)
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    tx_steps=st.lists(
+        _MULTI_SAVEPOINT_SCHEMA_DRIFT_STEP_STRATEGY, min_size=1, max_size=6
+    )
+)
+def test_hypothesis_multi_savepoint_nested_rollback_release_and_mid_tx_schema_drift(
+    tx_steps: list[dict[str, Any]],
+) -> None:
+    """
+    Multi-savepoint nested rollback and release Hypothesis fuzzing across
+    `WalStreamProcessor` targeting `SortedMultisetExtremumCache` (both MIN and MAX)
+    and `JoinCacheManager` under interleaved `SAVEPOINT`, `ROLLBACK_TO_SAVEPOINT`,
+    `RELEASE_SAVEPOINT`, and mid-transaction schema-drift events.
+
+    Invariants verified:
+    1. Savepoint stack & schema-tracking isolation: Any DML or mid-transaction
+       schema-drift event (explicit DDL `SCHEMA_CHANGE`, implicit column-set drift,
+       or implicit column-type drift) buffered inside a savepoint `sp_k` that is
+       subsequently rolled back via `ROLLBACK_TO_SAVEPOINT` (or outer `ROLLBACK`)
+       is discarded without mutating `SortedMultisetExtremumCache` or
+       `JoinCacheManager` and without polluting `_known_table_cols` or
+       `_known_table_types`.
+    2. Shadowed savepoints & destroyed-savepoint violations: Shadowed savepoint
+       names (`SAVEPOINT sp1` nested inside `SAVEPOINT sp1`) resolve to the
+       innermost active savepoint, and referencing an inner savepoint after an
+       outer `ROLLBACK_TO_SAVEPOINT` or `RELEASE_SAVEPOINT` fails closed with
+       `DecisionKind.INVALIDATE` (`reason == "transaction_boundary_violation"`).
+    3. Committed mid-transaction schema-drift relation selectivity: Surviving
+       schema-drift events on `"audit_log"` preserve both `SortedMultisetExtremumCache`
+       and `JoinCacheManager`; surviving schema-drift events on `"customers"`
+       preserve `SortedMultisetExtremumCache` (`orders`) while invalidating and
+       rebuilding `JoinCacheManager` (`orders JOIN customers`); surviving
+       schema-drift events on `"orders"` invalidate and rebuild both.
+    4. Exact ground-truth parity: After every transaction, `min_cache.values`,
+       `max_cache.values`, and `join_mgr.cache.values` match the SQLite
+       `ColdRebuildSubstrate` oracle.
+    """
+    conn = _setup_sqlite_trigger_cdc_oracle()
+    conn.execute("PRAGMA recursive_triggers = ON")
+    sub = ColdRebuildSubstrate(conn)
+
+    min_sql = (
+        "SELECT customer_id, MIN(amount) "
+        "FROM orders WHERE status = 'paid' "
+        "GROUP BY customer_id"
+    )
+    max_sql = (
+        "SELECT customer_id, MAX(amount) "
+        "FROM orders WHERE status = 'paid' "
+        "GROUP BY customer_id"
+    )
+    join_sql = (
+        "SELECT customers.tier, SUM(orders.amount) "
+        "FROM orders JOIN customers ON orders.customer_id = customers.id "
+        "WHERE orders.status = 'paid' "
+        "GROUP BY customers.tier"
+    )
+
+    # Construct extremum shapes directly via QueryShape to exercise direct MIN/MAX shapes
+    min_shape = QueryShape(
+        relation="orders",
+        agg_fn="min",
+        agg_col="amount",
+        group_cols=("customer_id",),
+        predicate=Predicate.from_eq("status", "paid"),
+        name="sp_drift_orders_min",
+    )
+    max_shape = QueryShape(
+        relation="orders",
+        agg_fn="max",
+        agg_col="amount",
+        group_cols=("customer_id",),
+        predicate=Predicate.from_eq("status", "paid"),
+        name="sp_drift_orders_max",
+    )
+    join_shape = parse_join_sql(join_sql, name="sp_drift_join_sum").shape
+    assert join_shape is not None
+
+    min_cache = SortedMultisetExtremumCache.from_rows(
+        min_shape, sub.fetch_table_rows("orders"), agg_fn="min", max_window_per_group=4
+    )
+    max_cache = SortedMultisetExtremumCache.from_rows(
+        max_shape, sub.fetch_table_rows("orders"), agg_fn="max", max_window_per_group=4
+    )
+    join_mgr = JoinCacheManager(
+        join_shape,
+        {
+            "orders": sub.fetch_table_rows("orders"),
+            "customers": sub.fetch_table_rows("customers"),
+        },
+        eviction_policy="wtinylfu",
+        max_total_rows=12,
+    )
+
+    complete_rels = frozenset({"orders", "customers", "audit_log"})
+    min_proc = WalStreamProcessor(shape=min_shape, complete_relations=complete_rels)
+    max_proc = WalStreamProcessor(shape=max_shape, complete_relations=complete_rels)
+    join_proc = WalStreamProcessor(shape=join_shape, complete_relations=complete_rels)
+
+    def _rebuild_min() -> Sequence[Mapping[str, Any]]:
+        # Return raw table rows to verify WalStreamProcessor._invoke_on_invalidate
+        # sequence-rebuild path for SortedMultisetExtremumCache
+        return sub.fetch_table_rows("orders")
+
+    def _rebuild_max() -> SortedMultisetExtremumCache:
+        return sub.rebuild_extremum_cache(max_cache)
+
+    def _rebuild_join() -> Mapping[str, Sequence[Mapping[str, Any]]]:
+        return {
+            "orders": sub.fetch_table_rows("orders"),
+            "customers": sub.fetch_table_rows("customers"),
+        }
+
+    def _ingest_all(
+        payload: Mapping[str, Any],
+    ) -> tuple[list[Decision], list[Decision], list[Decision]]:
+        nonlocal min_cache, max_cache, join_mgr
+        d_min, min_cache = min_proc.ingest(
+            payload, min_cache, on_invalidate=_rebuild_min
+        )
+        d_max, max_cache = max_proc.ingest(
+            payload, max_cache, on_invalidate=_rebuild_max
+        )
+        d_join, join_mgr = join_proc.ingest(
+            payload, join_mgr, on_invalidate=_rebuild_join
+        )
+        return d_min, d_max, d_join
+
+    def _assert_oracle_parity() -> None:
+        expected_min = {
+            r[0]: Decimal(r[1])
+            for r in conn.execute(min_sql).fetchall()
+            if r[1] is not None
+        }
+        expected_max = {
+            r[0]: Decimal(r[1])
+            for r in conn.execute(max_sql).fetchall()
+            if r[1] is not None
+        }
+        expected_join = _query_join_oracle(conn, join_sql)
+        assert min_cache.is_invalidated is False
+        assert max_cache.is_invalidated is False
+        assert join_mgr.aux_state.is_invalidated is False
+        assert min_proc.is_invalidated is False
+        assert max_proc.is_invalidated is False
+        assert join_proc.is_invalidated is False
+        assert min_cache.values == expected_min
+        assert max_cache.values == expected_max
+        assert join_mgr.cache.values == expected_join
+
+    _ORDERS_STD_TYPES = ["int4", "int4", "text", "int4", "text"]
+    _CUSTOMERS_STD_TYPES = ["int4", "text", "text"]
+    _AUDIT_STD_TYPES = ["int4", "text"]
+
+    def _std_types_for(rel: str, cols: list[str]) -> list[str]:
+        if rel == "orders" and len(cols) == 5:
+            return list(_ORDERS_STD_TYPES)
+        if rel == "customers" and len(cols) == 3:
+            return list(_CUSTOMERS_STD_TYPES)
+        if rel == "audit_log" and len(cols) == 2:
+            return list(_AUDIT_STD_TYPES)
+        return ["text" for _ in cols]
+
+    def _drain_changes_with_types(
+        tx_id: str, lsn_box: list[int]
+    ) -> list[dict[str, Any]]:
+        changes = _drain_outbox_as_wal2json_v1_changes(conn)
+        for ch in changes:
+            lsn_box[0] += 1
+            ch["xid"] = tx_id
+            ch["lsn"] = f"0/{lsn_box[0]:06X}"
+            if "columnnames" in ch and isinstance(ch["columnnames"], list):
+                ch["columntypes"] = _std_types_for(
+                    str(ch.get("table", "")), ch["columnnames"]
+                )
+        return changes
+
+    def _make_schema_drift_payload(
+        drift_kind: str,
+        rel: str,
+        tx_id: str,
+        lsn_str: str,
+    ) -> list[dict[str, Any]]:
+        if drift_kind == "explicit_ddl":
+            return [
+                {
+                    "action": "M",
+                    "xid": tx_id,
+                    "lsn": lsn_str,
+                    "table": rel,
+                    "prefix": "ddl",
+                    "content": f"ALTER TABLE {rel} ADD COLUMN drift_tag TEXT",
+                }
+            ]
+        if drift_kind == "implicit_col_type":
+            if rel == "orders":
+                row = dict(
+                    conn.execute("SELECT * FROM orders ORDER BY id LIMIT 1").fetchone()
+                )
+                cols = ["id", "customer_id", "status", "amount", "memo"]
+                vals = [row[c] for c in cols]
+                drifted_types = ["int4", "int4", "text", "numeric", "text"]
+            elif rel == "customers":
+                row = dict(
+                    conn.execute(
+                        "SELECT * FROM customers ORDER BY id LIMIT 1"
+                    ).fetchone()
+                )
+                cols = ["id", "tier", "notes"]
+                vals = [row[c] for c in cols]
+                drifted_types = ["int4", "varchar(64)", "text"]
+            else:
+                cols = ["id", "msg"]
+                vals = [1, "audit_msg"]
+                drifted_types = ["bigint", "text"]
+            return [
+                {
+                    "kind": "update",
+                    "xid": tx_id,
+                    "lsn": lsn_str,
+                    "schema": "public",
+                    "table": rel,
+                    "columnnames": cols,
+                    "columntypes": drifted_types,
+                    "columnvalues": vals,
+                    "oldkeys": {"keynames": cols, "keyvalues": vals},
+                },
+                {
+                    "action": "M",
+                    "xid": tx_id,
+                    "lsn": lsn_str,
+                    "table": rel,
+                    "prefix": "ddl",
+                    "content": f"ALTER TABLE {rel} ALTER COLUMN TYPE",
+                },
+            ]
+        # implicit_col_set
+        if rel == "orders":
+            row = dict(
+                conn.execute("SELECT * FROM orders ORDER BY id LIMIT 1").fetchone()
+            )
+            base_cols = ["id", "customer_id", "status", "amount", "memo"]
+            base_vals = [row[c] for c in base_cols]
+            base_types = list(_ORDERS_STD_TYPES)
+        elif rel == "customers":
+            row = dict(
+                conn.execute("SELECT * FROM customers ORDER BY id LIMIT 1").fetchone()
+            )
+            base_cols = ["id", "tier", "notes"]
+            base_vals = [row[c] for c in base_cols]
+            base_types = list(_CUSTOMERS_STD_TYPES)
+        else:
+            base_cols = ["id", "msg"]
+            base_vals = [1, "audit_msg"]
+            base_types = list(_AUDIT_STD_TYPES)
+        drift_cols = base_cols + ["ephemeral_drift_col"]
+        drift_vals = base_vals + ["drift_val"]
+        drift_types = base_types + ["text"]
+        return [
+            {
+                "kind": "update",
+                "xid": tx_id,
+                "lsn": lsn_str,
+                "schema": "public",
+                "table": rel,
+                "columnnames": drift_cols,
+                "columntypes": drift_types,
+                "columnvalues": drift_vals,
+                "oldkeys": {"keynames": base_cols, "keyvalues": base_vals},
+            },
+            {
+                "action": "M",
+                "xid": tx_id,
+                "lsn": lsn_str,
+                "table": rel,
+                "prefix": "ddl",
+                "content": f"ALTER TABLE {rel} DROP COLUMN ephemeral_drift_col",
+            },
+        ]
+
+    lsn_box = [2000]
+
+    # -----------------------------------------------------------------------
+    # Deterministic Check 1: Multi-savepoint nested rollback of mid-tx schema drift
+    # (sp1 -> DML -> sp2 -> schema drift on orders/customers -> sp3 -> DML ->
+    #  ROLLBACK TO sp2 -> RELEASE sp2 -> DML -> RELEASE sp1 -> COMMIT)
+    # -----------------------------------------------------------------------
+    conn.execute("SAVEPOINT det_outer_1")
+    _ingest_all({"status": "BEGIN", "id": "tx_sp_drift_1", "lsn": "0/000100"})
+
+    # Baseline DML before sp1 so _known_table_cols and _known_table_types are populated
+    conn.execute("UPDATE orders SET amount = 60 WHERE id = 1")
+    conn.execute("UPDATE customers SET notes = 'c1_init' WHERE id = 1")
+    for ch in _drain_changes_with_types("tx_sp_drift_1", lsn_box):
+        _ingest_all(ch)
+
+    conn.execute("SAVEPOINT sp1")
+    _ingest_all(
+        {
+            "status": "SAVEPOINT",
+            "id": "tx_sp_drift_1",
+            "savepoint": "sp1",
+            "lsn": "0/000105",
+        }
+    )
+    conn.execute("INSERT INTO orders VALUES (4, 1, 'paid', 25, 'm_sp1')")
+    for ch in _drain_changes_with_types("tx_sp_drift_1", lsn_box):
+        _ingest_all(ch)
+
+    conn.execute("SAVEPOINT sp2")
+    _ingest_all(
+        {
+            "status": "SAVEPOINT",
+            "id": "tx_sp_drift_1",
+            "savepoint": "sp2",
+            "lsn": "0/000110",
+        }
+    )
+
+    # Inject all three flavors of schema drift inside sp2 (which will be rolled back!)
+    for p in _make_schema_drift_payload(
+        "implicit_col_set", "orders", "tx_sp_drift_1", "0/000111"
+    ):
+        _ingest_all(p)
+    for p in _make_schema_drift_payload(
+        "implicit_col_type", "customers", "tx_sp_drift_1", "0/000112"
+    ):
+        _ingest_all(p)
+
+    conn.execute("SAVEPOINT sp3")
+    _ingest_all(
+        {
+            "status": "SAVEPOINT",
+            "id": "tx_sp_drift_1",
+            "savepoint": "sp3",
+            "lsn": "0/000113",
+        }
+    )
+    conn.execute("DELETE FROM orders WHERE id = 2")
+    for ch in _drain_changes_with_types("tx_sp_drift_1", lsn_box):
+        _ingest_all(ch)
+
+    # Rollback to sp2: discards sp3's DELETE AND sp2's schema-drift events!
+    conn.execute("ROLLBACK TO SAVEPOINT sp2")
+    conn.execute("DELETE FROM _cdc_outbox")
+    d_rb_sp2_min, d_rb_sp2_max, d_rb_sp2_join = _ingest_all(
+        {
+            "status": "ROLLBACK_TO_SAVEPOINT",
+            "id": "tx_sp_drift_1",
+            "savepoint": "sp2",
+            "lsn": "0/000114",
+        }
+    )
+    assert d_rb_sp2_min[0].reason == "savepoint_rollback"
+    assert d_rb_sp2_max[0].reason == "savepoint_rollback"
+    assert d_rb_sp2_join[0].reason == "savepoint_rollback"
+
+    # Release sp2 and sp1, then add a normal DML write and COMMIT
+    conn.execute("RELEASE SAVEPOINT sp2")
+    _ingest_all(
+        {
+            "status": "RELEASE_SAVEPOINT",
+            "id": "tx_sp_drift_1",
+            "savepoint": "sp2",
+            "lsn": "0/000115",
+        }
+    )
+    conn.execute("UPDATE orders SET memo = 'after_sp2_rel' WHERE id = 2")
+    for ch in _drain_changes_with_types("tx_sp_drift_1", lsn_box):
+        _ingest_all(ch)
+
+    conn.execute("RELEASE SAVEPOINT sp1")
+    conn.execute("RELEASE SAVEPOINT det_outer_1")
+    _ingest_all(
+        {
+            "status": "RELEASE_SAVEPOINT",
+            "id": "tx_sp_drift_1",
+            "savepoint": "sp1",
+            "lsn": "0/000116",
+        }
+    )
+    d_c1_min, d_c1_max, d_c1_join = _ingest_all(
+        {"status": "COMMIT", "id": "tx_sp_drift_1", "lsn": "0/000117"}
+    )
+    # None of the rolled-back schema drift events may trigger INVALIDATE!
+    assert all(d.kind in (DecisionKind.REPAIR, DecisionKind.PRESERVE) for d in d_c1_min)
+    assert all(d.kind in (DecisionKind.REPAIR, DecisionKind.PRESERVE) for d in d_c1_max)
+    assert all(
+        d.kind in (DecisionKind.REPAIR, DecisionKind.PRESERVE) for d in d_c1_join
+    )
+    _assert_oracle_parity()
+
+    # -----------------------------------------------------------------------
+    # Deterministic Check 2: Shadowed savepoint names (`sp_shadow` inside `sp_shadow`)
+    # and destroyed-savepoint violation (`ROLLBACK TO sp3` after `ROLLBACK TO sp1`)
+    # -----------------------------------------------------------------------
+    conn.execute("SAVEPOINT det_outer_2")
+    _ingest_all({"status": "BEGIN", "id": "tx_sp_shadow", "lsn": "0/000120"})
+    conn.execute("SAVEPOINT sp_shadow")
+    _ingest_all(
+        {
+            "status": "SAVEPOINT",
+            "id": "tx_sp_shadow",
+            "savepoint": "sp_shadow",
+            "lsn": "0/000121",
+        }
+    )
+    conn.execute("UPDATE orders SET amount = 15 WHERE id = 4")
+    for ch in _drain_changes_with_types("tx_sp_shadow", lsn_box):
+        _ingest_all(ch)
+
+    # Nested shadowed savepoint with the same name `sp_shadow`
+    conn.execute("SAVEPOINT sp_shadow")
+    _ingest_all(
+        {
+            "status": "SAVEPOINT",
+            "id": "tx_sp_shadow",
+            "savepoint": "sp_shadow",
+            "lsn": "0/000122",
+        }
+    )
+    for p in _make_schema_drift_payload(
+        "explicit_ddl", "orders", "tx_sp_shadow", "0/000123"
+    ):
+        _ingest_all(p)
+
+    # Rollback to innermost `sp_shadow` and release it, keeping outer `sp_shadow`
+    conn.execute("ROLLBACK TO SAVEPOINT sp_shadow")
+    conn.execute("RELEASE SAVEPOINT sp_shadow")
+    _ingest_all(
+        {
+            "status": "ROLLBACK_TO_SAVEPOINT",
+            "id": "tx_sp_shadow",
+            "savepoint": "sp_shadow",
+            "lsn": "0/000124",
+        }
+    )
+    _ingest_all(
+        {
+            "status": "RELEASE_SAVEPOINT",
+            "id": "tx_sp_shadow",
+            "savepoint": "sp_shadow",
+            "lsn": "0/000125",
+        }
+    )
+    conn.execute("RELEASE SAVEPOINT sp_shadow")
+    conn.execute("RELEASE SAVEPOINT det_outer_2")
+    _ingest_all(
+        {
+            "status": "RELEASE_SAVEPOINT",
+            "id": "tx_sp_shadow",
+            "savepoint": "sp_shadow",
+            "lsn": "0/000126",
+        }
+    )
+    d_cs_min, d_cs_max, d_cs_join = _ingest_all(
+        {"status": "COMMIT", "id": "tx_sp_shadow", "lsn": "0/000127"}
+    )
+    assert [d.kind for d in d_cs_min] == [DecisionKind.REPAIR]
+    assert [d.kind for d in d_cs_max] == [DecisionKind.REPAIR]
+    assert [d.kind for d in d_cs_join] == [DecisionKind.REPAIR]
+    _assert_oracle_parity()
+
+    # Destroyed inner savepoint violation: rolling back to sp1 destroys sp2
+    _ingest_all({"status": "BEGIN", "id": "tx_sp_destroyed", "lsn": "0/000130"})
+    _ingest_all(
+        {
+            "status": "SAVEPOINT",
+            "id": "tx_sp_destroyed",
+            "savepoint": "sp1",
+            "lsn": "0/000131",
+        }
+    )
+    _ingest_all(
+        {
+            "status": "SAVEPOINT",
+            "id": "tx_sp_destroyed",
+            "savepoint": "sp2",
+            "lsn": "0/000132",
+        }
+    )
+    _ingest_all(
+        {
+            "status": "ROLLBACK_TO_SAVEPOINT",
+            "id": "tx_sp_destroyed",
+            "savepoint": "sp1",
+            "lsn": "0/000133",
+        }
+    )
+    d_dest_min, d_dest_max, d_dest_join = _ingest_all(
+        {
+            "status": "ROLLBACK_TO_SAVEPOINT",
+            "id": "tx_sp_destroyed",
+            "savepoint": "sp2",
+            "lsn": "0/000134",
+        }
+    )
+    assert d_dest_min[0].kind == DecisionKind.INVALIDATE
+    assert d_dest_min[0].reason == "transaction_boundary_violation"
+    assert d_dest_max[0].kind == DecisionKind.INVALIDATE
+    assert d_dest_join[0].kind == DecisionKind.INVALIDATE
+    _assert_oracle_parity()
+
+    # -----------------------------------------------------------------------
+    # Deterministic Check 3: Released savepoint with mid-tx schema drift on
+    # `customers` (selectively invalidates JoinCacheManager while preserving
+    # SortedMultisetExtremumCache on `orders`)
+    # -----------------------------------------------------------------------
+    _ingest_all({"status": "BEGIN", "id": "tx_sp_cust_drift", "lsn": "0/000140"})
+    _ingest_all(
+        {
+            "status": "SAVEPOINT",
+            "id": "tx_sp_cust_drift",
+            "savepoint": "sp1",
+            "lsn": "0/000141",
+        }
+    )
+    for p in _make_schema_drift_payload(
+        "implicit_col_set", "customers", "tx_sp_cust_drift", "0/000142"
+    ):
+        _ingest_all(p)
+    _ingest_all(
+        {
+            "status": "RELEASE_SAVEPOINT",
+            "id": "tx_sp_cust_drift",
+            "savepoint": "sp1",
+            "lsn": "0/000143",
+        }
+    )
+    d_cd_min, d_cd_max, d_cd_join = _ingest_all(
+        {"status": "COMMIT", "id": "tx_sp_cust_drift", "lsn": "0/000144"}
+    )
+    assert all(
+        d.kind == DecisionKind.PRESERVE and d.reason == "unrelated_relation"
+        for d in d_cd_min
+    )
+    assert all(
+        d.kind == DecisionKind.PRESERVE and d.reason == "unrelated_relation"
+        for d in d_cd_max
+    )
+    assert d_cd_join[0].kind == DecisionKind.INVALIDATE
+    assert d_cd_join[0].reason == "schema_evolution"
+    _assert_oracle_parity()
+
+    # -----------------------------------------------------------------------
+    # Hypothesis Fuzz Loop: Multi-savepoint (sp1 -> sp2 -> sp3) with interleaved
+    # SAVEPOINT, ROLLBACK_TO_SAVEPOINT, RELEASE_SAVEPOINT, and mid-tx schema drift
+    # -----------------------------------------------------------------------
+    def _exec_sql_op(op: dict[str, Any]) -> None:
+        target = op["target"]
+        oid = op["order_id"]
+        cid = op["customer_id"]
+        if target == "insert_order":
+            conn.execute(
+                "INSERT OR REPLACE INTO orders VALUES (?, ?, ?, ?, ?)",
+                (oid, cid, op["status"], op["amount"], op["note"]),
+            )
+        elif target == "update_order_amount":
+            conn.execute(
+                "UPDATE orders SET amount = ? WHERE id = ?",
+                (op["amount"], oid),
+            )
+        elif target == "update_order_status":
+            conn.execute(
+                "UPDATE orders SET status = ? WHERE id = ?",
+                (op["status"], oid),
+            )
+        elif target == "update_order_memo":
+            conn.execute(
+                "UPDATE orders SET memo = ? WHERE id = ?",
+                (op["note"], oid),
+            )
+        elif target == "delete_order":
+            conn.execute("DELETE FROM orders WHERE id = ?", (oid,))
+        elif target == "update_customer_tier":
+            conn.execute(
+                "UPDATE customers SET tier = ? WHERE id = ?",
+                (op["tier"], cid),
+            )
+        elif target == "update_customer_notes":
+            conn.execute(
+                "UPDATE customers SET notes = ? WHERE id = ?",
+                (op["note"], cid),
+            )
+        elif target == "insert_audit":
+            conn.execute(
+                "INSERT INTO audit_log(msg) VALUES (?)",
+                (op["note"],),
+            )
+
+    for idx, step in enumerate(tx_steps):
+        tx_id = f"fuzz_msp_tx_{idx}"
+        lsn_box[0] += 1
+        conn.execute("SAVEPOINT fuzz_outer")
+        _ingest_all({"status": "BEGIN", "id": tx_id, "lsn": f"0/{lsn_box[0]:06X}"})
+
+        # Stage 0: pre-savepoint write
+        _exec_sql_op(step["op_pre"])
+        for ch in _drain_changes_with_types(tx_id, lsn_box):
+            _ingest_all(ch)
+
+        # Savepoint sp1
+        conn.execute("SAVEPOINT sp1")
+        lsn_box[0] += 1
+        _ingest_all(
+            {
+                "status": "SAVEPOINT",
+                "id": tx_id,
+                "savepoint": "sp1",
+                "lsn": f"0/{lsn_box[0]:06X}",
+            }
+        )
+        _exec_sql_op(step["op_sp1"])
+        for ch in _drain_changes_with_types(tx_id, lsn_box):
+            _ingest_all(ch)
+        if step["drift_stage"] == "sp1":
+            lsn_box[0] += 1
+            for p in _make_schema_drift_payload(
+                step["drift_kind"],
+                step["drift_relation"],
+                tx_id,
+                f"0/{lsn_box[0]:06X}",
+            ):
+                _ingest_all(p)
+
+        # Savepoint sp2
+        conn.execute("SAVEPOINT sp2")
+        lsn_box[0] += 1
+        _ingest_all(
+            {
+                "status": "SAVEPOINT",
+                "id": tx_id,
+                "savepoint": "sp2",
+                "lsn": f"0/{lsn_box[0]:06X}",
+            }
+        )
+        _exec_sql_op(step["op_sp2"])
+        for ch in _drain_changes_with_types(tx_id, lsn_box):
+            _ingest_all(ch)
+        if step["drift_stage"] == "sp2":
+            lsn_box[0] += 1
+            for p in _make_schema_drift_payload(
+                step["drift_kind"],
+                step["drift_relation"],
+                tx_id,
+                f"0/{lsn_box[0]:06X}",
+            ):
+                _ingest_all(p)
+
+        # Savepoint sp3
+        conn.execute("SAVEPOINT sp3")
+        lsn_box[0] += 1
+        _ingest_all(
+            {
+                "status": "SAVEPOINT",
+                "id": tx_id,
+                "savepoint": "sp3",
+                "lsn": f"0/{lsn_box[0]:06X}",
+            }
+        )
+        _exec_sql_op(step["op_sp3"])
+        for ch in _drain_changes_with_types(tx_id, lsn_box):
+            _ingest_all(ch)
+        if step["drift_stage"] == "sp3":
+            lsn_box[0] += 1
+            for p in _make_schema_drift_payload(
+                step["drift_kind"],
+                step["drift_relation"],
+                tx_id,
+                f"0/{lsn_box[0]:06X}",
+            ):
+                _ingest_all(p)
+
+        # Resolve sp3
+        if step["sp3_action"] == "rollback":
+            conn.execute("ROLLBACK TO SAVEPOINT sp3")
+            conn.execute("DELETE FROM _cdc_outbox")
+            lsn_box[0] += 1
+            _ingest_all(
+                {
+                    "status": "ROLLBACK_TO_SAVEPOINT",
+                    "id": tx_id,
+                    "savepoint": "sp3",
+                    "lsn": f"0/{lsn_box[0]:06X}",
+                }
+            )
+        elif step["sp3_action"] == "release":
+            conn.execute("RELEASE SAVEPOINT sp3")
+            lsn_box[0] += 1
+            _ingest_all(
+                {
+                    "status": "RELEASE_SAVEPOINT",
+                    "id": tx_id,
+                    "savepoint": "sp3",
+                    "lsn": f"0/{lsn_box[0]:06X}",
+                }
+            )
+
+        # Resolve sp2
+        if step["sp2_action"] == "rollback":
+            conn.execute("ROLLBACK TO SAVEPOINT sp2")
+            conn.execute("DELETE FROM _cdc_outbox")
+            lsn_box[0] += 1
+            _ingest_all(
+                {
+                    "status": "ROLLBACK_TO_SAVEPOINT",
+                    "id": tx_id,
+                    "savepoint": "sp2",
+                    "lsn": f"0/{lsn_box[0]:06X}",
+                }
+            )
+        elif step["sp2_action"] == "release":
+            conn.execute("RELEASE SAVEPOINT sp2")
+            lsn_box[0] += 1
+            _ingest_all(
+                {
+                    "status": "RELEASE_SAVEPOINT",
+                    "id": tx_id,
+                    "savepoint": "sp2",
+                    "lsn": f"0/{lsn_box[0]:06X}",
+                }
+            )
+
+        # Resolve sp1
+        if step["sp1_action"] == "rollback":
+            conn.execute("ROLLBACK TO SAVEPOINT sp1")
+            conn.execute("DELETE FROM _cdc_outbox")
+            lsn_box[0] += 1
+            _ingest_all(
+                {
+                    "status": "ROLLBACK_TO_SAVEPOINT",
+                    "id": tx_id,
+                    "savepoint": "sp1",
+                    "lsn": f"0/{lsn_box[0]:06X}",
+                }
+            )
+        elif step["sp1_action"] == "release":
+            conn.execute("RELEASE SAVEPOINT sp1")
+            lsn_box[0] += 1
+            _ingest_all(
+                {
+                    "status": "RELEASE_SAVEPOINT",
+                    "id": tx_id,
+                    "savepoint": "sp1",
+                    "lsn": f"0/{lsn_box[0]:06X}",
+                }
+            )
+
+        # Determine whether any injected schema drift survived savepoint rollbacks
+        drift_survived = False
+        if step["drift_stage"] == "sp1":
+            drift_survived = step["sp1_action"] != "rollback"
+        elif step["drift_stage"] == "sp2":
+            drift_survived = (
+                step["sp2_action"] != "rollback" and step["sp1_action"] != "rollback"
+            )
+        elif step["drift_stage"] == "sp3":
+            drift_survived = (
+                step["sp3_action"] != "rollback"
+                and step["sp2_action"] != "rollback"
+                and step["sp1_action"] != "rollback"
+            )
+
+        lsn_box[0] += 1
+        if step["outer_commit"]:
+            conn.execute("RELEASE SAVEPOINT fuzz_outer")
+            d_min_c, d_max_c, d_join_c = _ingest_all(
+                {"status": "COMMIT", "id": tx_id, "lsn": f"0/{lsn_box[0]:06X}"}
+            )
+            if not drift_survived:
+                assert all(
+                    d.reason != "schema_evolution" for d in d_min_c + d_max_c + d_join_c
+                )
+            else:
+                d_rel = step["drift_relation"]
+                if d_rel == "audit_log":
+                    assert all(
+                        d.reason != "schema_evolution"
+                        for d in d_min_c + d_max_c + d_join_c
+                    )
+                elif d_rel == "customers":
+                    assert all(
+                        d.reason != "schema_evolution" for d in d_min_c + d_max_c
+                    )
+                    assert any(
+                        d.kind == DecisionKind.INVALIDATE
+                        and d.reason == "schema_evolution"
+                        for d in d_join_c
+                    )
+                elif d_rel == "orders":
+                    assert any(
+                        d.kind == DecisionKind.INVALIDATE
+                        and d.reason == "schema_evolution"
+                        for d in d_min_c
+                    )
+                    assert any(
+                        d.kind == DecisionKind.INVALIDATE
+                        and d.reason == "schema_evolution"
+                        for d in d_max_c
+                    )
+                    assert any(
+                        d.kind == DecisionKind.INVALIDATE
+                        and d.reason == "schema_evolution"
+                        for d in d_join_c
+                    )
+        else:
+            conn.execute("ROLLBACK TO SAVEPOINT fuzz_outer")
+            conn.execute("RELEASE SAVEPOINT fuzz_outer")
+            conn.execute("DELETE FROM _cdc_outbox")
+            d_min_rb, d_max_rb, d_join_rb = _ingest_all(
+                {"status": "ROLLBACK", "id": tx_id, "lsn": f"0/{lsn_box[0]:06X}"}
+            )
+            assert d_min_rb[0].reason == "transaction_rollback"
+            assert d_max_rb[0].reason == "transaction_rollback"
+            assert d_join_rb[0].reason == "transaction_rollback"
+
+        _assert_oracle_parity()
+
+    sub.close()

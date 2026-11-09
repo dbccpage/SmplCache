@@ -49,6 +49,7 @@ from smplcache.normal_forms import (
     tableau_chase,
 )
 from smplcache.smplcache import (
+    AggregateCache,
     DecisionKind,
     QueryShape,
     WriteEvent,
@@ -1786,24 +1787,29 @@ def _load_wal_records_from_path(
 
     if stripped.startswith("{") and "\n" not in stripped:
         parsed_obj = json.loads(stripped)
-        if isinstance(parsed_obj, dict) and "records" in parsed_obj:
-            return (
-                list(parsed_obj["records"]),
-                parsed_obj.get("initial_tables"),
-                parsed_obj.get("sql"),
-            )
+        if isinstance(parsed_obj, dict):
+            for stream_key in ("records", "write_stream", "events"):
+                if isinstance(parsed_obj.get(stream_key), list):
+                    return (
+                        list(parsed_obj[stream_key]),
+                        parsed_obj.get("initial_tables"),
+                        parsed_obj.get("sql"),
+                    )
         return [parsed_obj], None, None
 
     try:
         parsed_all = json.loads(stripped)
         if isinstance(parsed_all, list):
             return [dict(x) for x in parsed_all], None, None
-        if isinstance(parsed_all, dict) and "records" in parsed_all:
-            return (
-                [dict(x) for x in parsed_all["records"]],
-                parsed_all.get("initial_tables"),
-                parsed_all.get("sql"),
-            )
+        if isinstance(parsed_all, dict):
+            for stream_key in ("records", "write_stream", "events"):
+                if isinstance(parsed_all.get(stream_key), list):
+                    return (
+                        [dict(x) for x in parsed_all[stream_key]],
+                        parsed_all.get("initial_tables"),
+                        parsed_all.get("sql"),
+                    )
+            return [parsed_all], None, None
     except json.JSONDecodeError:
         pass
 
@@ -2051,7 +2057,808 @@ def run_ingest(args: argparse.Namespace) -> None:
         print("=" * 72)
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def _format_fingerprint(fp: Any) -> str | None:
+    if fp is None:
+        return None
+    if isinstance(fp, str):
+        return fp
+    if isinstance(fp, tuple) and len(fp) == 2 and isinstance(fp[1], (set, frozenset)):
+        return f"{fp[0]}:{','.join(sorted(str(x) for x in fp[1]))}"
+    if isinstance(fp, (set, frozenset)):
+        return ",".join(sorted(str(x) for x in fp))
+    return str(fp)
+
+
+def _extract_sql_shape_info(
+    sql: str,
+    *,
+    name: str = "extracted_shape",
+    dialect: str = "postgres",
+    allow_extremum: bool = False,
+    security_cols: Sequence[str] = (),
+) -> tuple[dict[str, Any], Any]:
+    res = parse_sql(
+        sql,
+        name=name,
+        dialect=dialect,
+        security_cols=security_cols,
+        allow_extremum=allow_extremum,
+    )
+    if res.is_supported and res.shape is not None:
+        shape = res.shape
+        return (
+            {
+                "name": shape.name,
+                "sql": sql,
+                "dialect": dialect,
+                "is_supported": True,
+                "reason": res.reason,
+                "shape_type": "single_table",
+                "relations": [shape.relation],
+                "fingerprint": _format_fingerprint(shape.fingerprint()),
+                "required_evidence": sorted(shape.required_evidence()),
+                "agg_fn": shape.agg_fn,
+                "agg_col": shape.agg_col,
+                "group_cols": list(shape.group_cols),
+                "predicate_cols": sorted(shape.predicate_cols),
+                "join_cols": sorted(shape.join_cols),
+                "security_cols": sorted(shape.security_cols),
+            },
+            shape,
+        )
+
+    if "join" in res.reason.lower() or " JOIN " in sql.upper():
+        join_sec_cols = [
+            tuple(c.split(".", 1)) if "." in c else ("", c) for c in security_cols
+        ]
+        j_res = parse_join_sql(
+            sql,
+            name=name,
+            dialect=dialect,
+            security_cols=join_sec_cols,  # type: ignore[arg-type]
+        )
+        if j_res.is_supported and j_res.shape is not None:
+            j_shape = j_res.shape
+            all_req: set[str] = set()
+            all_pred: set[str] = set()
+            all_join: set[str] = set()
+            fp_parts: list[str] = []
+            for rel in sorted(j_shape.relations()):
+                deps = j_shape.table_dependency_set(rel)
+                for col in j_shape.table_required_evidence(rel):
+                    all_req.add(f"{rel}.{col}")
+                for col in deps["filter_cols"]:
+                    all_pred.add(f"{rel}.{col}")
+                for col in deps["join_keys"]:
+                    all_join.add(f"{rel}.{col}")
+                fp_cols = sorted(j_shape.table_fingerprint(rel))
+                fp_parts.append(f"{rel}({','.join(fp_cols)})")
+            return (
+                {
+                    "name": j_shape.name,
+                    "sql": sql,
+                    "dialect": dialect,
+                    "is_supported": True,
+                    "reason": j_res.reason,
+                    "shape_type": "join",
+                    "relations": sorted(j_shape.relations()),
+                    "fingerprint": ";".join(fp_parts),
+                    "required_evidence": sorted(all_req),
+                    "agg_fn": j_shape.agg_fn,
+                    "agg_col": j_shape.agg_col[1] if j_shape.agg_col else None,
+                    "group_cols": [f"{r}.{c}" for r, c in j_shape.group_cols],
+                    "predicate_cols": sorted(all_pred),
+                    "join_cols": sorted(all_join),
+                    "security_cols": sorted(
+                        f"{q}.{c}" if q else c for q, c in j_shape.security_cols
+                    ),
+                },
+                j_shape,
+            )
+        return (
+            {
+                "name": name,
+                "sql": sql,
+                "dialect": dialect,
+                "is_supported": False,
+                "reason": j_res.reason,
+                "shape_type": "join",
+                "relations": [],
+                "fingerprint": None,
+                "required_evidence": [],
+                "agg_fn": None,
+                "agg_col": None,
+                "group_cols": [],
+                "predicate_cols": [],
+                "join_cols": [],
+                "security_cols": sorted(security_cols),
+            },
+            j_res.shape,
+        )
+
+    return (
+        {
+            "name": name,
+            "sql": sql,
+            "dialect": dialect,
+            "is_supported": False,
+            "reason": res.reason,
+            "shape_type": "single_table",
+            "relations": (
+                [res.shape.relation] if res.shape and res.shape.relation else []
+            ),
+            "fingerprint": (
+                _format_fingerprint(res.shape.fingerprint()) if res.shape else None
+            ),
+            "required_evidence": [],
+            "agg_fn": res.shape.agg_fn if res.shape else None,
+            "agg_col": res.shape.agg_col if res.shape else None,
+            "group_cols": list(res.shape.group_cols) if res.shape else [],
+            "predicate_cols": sorted(res.shape.predicate_cols) if res.shape else [],
+            "join_cols": sorted(res.shape.join_cols) if res.shape else [],
+            "security_cols": sorted(security_cols),
+        },
+        res.shape,
+    )
+
+
+def run_extract(args: argparse.Namespace) -> None:
+    sql_str = getattr(args, "sql_opt", None) or getattr(args, "sql", None)
+    if not sql_str:
+        raise ValueError(
+            "extract requires a SQL query via positional argument or --sql"
+        )
+    sec_cols = [
+        c.strip().lower()
+        for c in (getattr(args, "security_cols", "") or "").split(",")
+        if c.strip()
+    ]
+    info, _ = _extract_sql_shape_info(
+        sql_str,
+        name=getattr(args, "name", "extracted_shape"),
+        dialect=getattr(args, "dialect", "postgres"),
+        allow_extremum=bool(getattr(args, "allow_extremum", False)),
+        security_cols=sec_cols,
+    )
+    fmt = getattr(args, "format", "json")
+    if fmt == "json":
+        print(json.dumps(info, indent=2))
+    elif fmt == "markdown":
+        print(f"# Extracted Shape `{info['name']}`\n")
+        print(f"- **Supported:** `{info['is_supported']}` (`{info['reason']}`)")
+        print(f"- **Type:** `{info['shape_type']}`")
+        print(f"- **Relations:** `{', '.join(info['relations'])}`")
+        print(f"- **Fingerprint:** `{info['fingerprint']}`")
+        print(f"- **Required Evidence:** `{', '.join(info['required_evidence'])}`")
+    else:
+        print(
+            f"Shape: {info['name']} (supported={info['is_supported']}, type={info['shape_type']})"
+        )
+        print(f"Reason: {info['reason']}")
+        print(f"Relations: {', '.join(info['relations'])}")
+        print(f"Fingerprint: {info['fingerprint']}")
+        print(f"Required Evidence: {', '.join(info['required_evidence'])}")
+
+
+def _dict_to_write_event(raw: Mapping[str, Any], idx: int = 0) -> WriteEvent:
+    from smplcache.wal_stream import adapt_wal_payload
+
+    if "relation" in raw and (
+        "old" in raw or "new" in raw or "explicit_operation" in raw
+    ):
+        old_d = dict(raw.get("old") or {})
+        new_d = dict(raw.get("new") or {})
+        ch_cols = raw.get("changed_cols")
+        unavail = raw.get("unavailable_cols")
+        return WriteEvent(
+            relation=str(raw["relation"]),
+            changed_cols=set(ch_cols) if isinstance(ch_cols, list) else None,
+            old=old_d,
+            new=new_d,
+            event_id=str(raw.get("event_id", f"evt_{idx}")),
+            explicit_operation=raw.get("explicit_operation") or raw.get("operation"),
+            unavailable_cols=set(unavail) if isinstance(unavail, list) else set(),
+            schema_change=bool(raw.get("schema_change", False)),
+            boundary_clock=raw.get("boundary_clock"),
+            old_image_complete=bool(raw.get("old_image_complete", True)),
+            new_image_complete=bool(raw.get("new_image_complete", True)),
+            changed_cols_complete=bool(raw.get("changed_cols_complete", True)),
+        )
+    return adapt_wal_payload(raw)
+
+
+def run_certify(args: argparse.Namespace) -> None:
+    from pathlib import Path
+    from smplcache.join import JoinAuxState, MultiTableJoinShape, certify_join_event
+
+    allow_ext = bool(getattr(args, "allow_extremum", False))
+    shapes: list[Any] = []
+    events: list[WriteEvent] = []
+    initial_tables: dict[str, list[dict[str, Any]]] | None = None
+
+    if getattr(args, "sql", None):
+        _, sh = _extract_sql_shape_info(
+            args.sql, name="cli_shape", allow_extremum=allow_ext
+        )
+        if sh is not None:
+            shapes.append(sh)
+
+    if getattr(args, "event", None):
+        raw_ev = args.event
+        ev_data = (
+            json.loads(Path(raw_ev).read_text(encoding="utf-8"))
+            if Path(raw_ev).is_file()
+            else json.loads(raw_ev)
+        )
+        if isinstance(ev_data, list):
+            events.extend(_dict_to_write_event(x, i) for i, x in enumerate(ev_data))
+        elif isinstance(ev_data, dict):
+            events.append(_dict_to_write_event(ev_data, 0))
+
+    if getattr(args, "workload_file", None):
+        wf_data = json.loads(Path(args.workload_file).read_text(encoding="utf-8"))
+        if isinstance(wf_data, dict):
+            if isinstance(wf_data.get("initial_tables"), dict):
+                initial_tables = wf_data["initial_tables"]
+            if not shapes and "queries" in wf_data:
+                for i, q in enumerate(wf_data["queries"]):
+                    q_name = q.get("name", f"q_{i}")
+                    if "sql" in q:
+                        _, sh = _extract_sql_shape_info(
+                            q["sql"],
+                            name=q_name,
+                            dialect=q.get("dialect", "postgres"),
+                            allow_extremum=allow_ext or bool(q.get("allow_extremum")),
+                            security_cols=q.get("security_cols", []),
+                        )
+                        if sh is not None:
+                            shapes.append(sh)
+            if not events:
+                stream_list = wf_data.get("write_stream", wf_data.get("events", []))
+                if isinstance(stream_list, list) and stream_list:
+                    events.extend(
+                        _dict_to_write_event(x, i) for i, x in enumerate(stream_list)
+                    )
+                elif "relation" in wf_data or "op" in wf_data or "kind" in wf_data:
+                    events.append(_dict_to_write_event(wf_data, 0))
+        elif isinstance(wf_data, list) and not events:
+            events.extend(_dict_to_write_event(x, i) for i, x in enumerate(wf_data))
+
+    counts = {"preserve": 0, "repair": 0, "invalidate": 0, "unsupported": 0}
+    certs_out: list[dict[str, Any]] = []
+
+    from smplcache.join import JoinCacheManager
+    from smplcache.normal_forms import SortedMultisetExtremumCache
+
+    for sh in shapes:
+        join_mgr = (
+            JoinCacheManager(sh, initial_tables)
+            if isinstance(sh, MultiTableJoinShape) and initial_tables is not None
+            else None
+        )
+        ext_cache: SortedMultisetExtremumCache | None = None
+        if (
+            not isinstance(sh, MultiTableJoinShape)
+            and getattr(sh, "is_supported", False)
+            and getattr(sh, "agg_fn", None) in ("min", "max")
+        ):
+            seed_rows = (
+                list(initial_tables.get(sh.relation, []))
+                if initial_tables is not None
+                else []
+            )
+            ext_cache = SortedMultisetExtremumCache.from_rows(
+                sh, seed_rows, max_window_per_group=16
+            )
+
+        for evt in events:
+            if isinstance(sh, MultiTableJoinShape):
+                dec = (
+                    join_mgr.process(evt)
+                    if join_mgr is not None
+                    else certify_join_event(sh, evt, None)
+                )
+            elif ext_cache is not None:
+                if (
+                    initial_tables is None
+                    and not ext_cache._from_rows
+                    or (initial_tables is None and not ext_cache.values and evt.old)
+                ):
+                    old_low = {str(k).lower(): v for k, v in (evt.old or {}).items()}
+                    if sh.required_evidence() <= old_low.keys():
+                        ext_cache = SortedMultisetExtremumCache.from_rows(
+                            sh, [old_low], max_window_per_group=16
+                        )
+                dec = ext_cache.process(evt)
+            else:
+                dec = certify_event(sh, evt)
+            k_str = dec.kind.value
+            counts[k_str] = counts.get(k_str, 0) + 1
+            certs_out.append(
+                {
+                    "shape": dec.certificate.shape,
+                    "event_id": str(dec.certificate.event_id),
+                    "relation": dec.certificate.relation,
+                    "decision": k_str,
+                    "reason": dec.reason,
+                    "required_evidence": list(dec.certificate.required_evidence),
+                    "repair_program": dec.certificate.repair_program,
+                    "boundary_clock": dec.certificate.boundary_clock,
+                }
+            )
+
+    payload = {
+        "total_certificates": len(certs_out),
+        "decision_counts": counts,
+        "certificates": certs_out,
+    }
+    fmt = getattr(args, "format", "json")
+    if fmt == "json":
+        print(json.dumps(payload, indent=2))
+    elif fmt == "markdown":
+        print("# SmplCache Certification Summary\n")
+        print(f"- **Total Certificates:** {len(certs_out)}")
+        print(
+            f"- **Counts:** preserve={counts['preserve']}, repair={counts['repair']}, "
+            f"invalidate={counts['invalidate']}, unsupported={counts['unsupported']}"
+        )
+    else:
+        print(
+            f"Certified {len(certs_out)} event(s): "
+            f"preserve={counts['preserve']} repair={counts['repair']} "
+            f"invalidate={counts['invalidate']} unsupported={counts['unsupported']}"
+        )
+
+
+def run_stream(args: argparse.Namespace) -> None:
+    from smplcache.join import JoinAuxState, MultiTableJoinShape, rebuild_join_cache
+    from smplcache.normal_forms import SortedMultisetExtremumCache
+    from smplcache.wal_stream import WalStreamProcessor
+
+    if getattr(args, "benchmark", False) or not getattr(args, "stream_file", None):
+        results = run_debezium_ingest_benchmark(
+            zipf_s=getattr(args, "zipf_s", 1.2),
+            num_transactions=getattr(args, "transactions", 10),
+            seed=getattr(args, "seed", 42),
+            verify_oracle=True,
+        )
+        if getattr(args, "format", "json") == "json":
+            from dataclasses import asdict
+
+            print(json.dumps([asdict(r) for r in results], indent=2))
+        else:
+            print(format_benchmark_results(results, output_format=args.format))
+        return
+
+    records, file_tables, file_sql = _load_wal_records_from_path(args.stream_file)
+    effective_sql = getattr(args, "sql", None) or file_sql or SNOWFLAKE_BENCHMARK_SQL
+    comp_rels = frozenset(
+        r.strip()
+        for r in (getattr(args, "complete_relations", "") or "").split(",")
+        if r.strip()
+    )
+    info, shape = _extract_sql_shape_info(
+        effective_sql, name="stream_shape", allow_extremum=True
+    )
+    if shape is None or not info["is_supported"]:
+        raise ValueError(f"Unsupported SQL for stream processor: {info['reason']}")
+
+    tables = file_tables or {}
+    if isinstance(shape, MultiTableJoinShape):
+        num_cols = (
+            frozenset({shape.agg_col[1].lower()}) if shape.agg_col else frozenset()
+        )
+        aux = JoinAuxState.from_tables(shape, tables)
+        cache: Any = rebuild_join_cache(shape, tables, aux_state=aux)
+
+        def _on_inv_join() -> tuple[AggregateCache, JoinAuxState]:
+            new_aux = JoinAuxState.from_tables(shape, tables)
+            new_c = rebuild_join_cache(shape, tables, aux_state=new_aux)
+            return new_c, new_aux
+
+        proc = WalStreamProcessor(
+            shape=shape,
+            aux_state=aux,
+            numeric_cols=num_cols,
+            complete_relations=comp_rels,
+            strict_transactions=bool(getattr(args, "strict_transactions", False)),
+        )
+        on_inv: Any = _on_inv_join
+    elif shape.agg_fn in ("min", "max"):
+        num_cols = frozenset({shape.agg_col.lower()}) if shape.agg_col else frozenset()
+        rel_rows = tables.get(shape.relation, [])
+        cache = SortedMultisetExtremumCache.from_rows(
+            shape, rel_rows, max_window_per_group=16
+        )
+
+        def _on_inv_ext() -> SortedMultisetExtremumCache:
+            return SortedMultisetExtremumCache.from_rows(
+                shape, tables.get(shape.relation, []), max_window_per_group=16
+            )
+
+        proc = WalStreamProcessor(
+            shape=shape,
+            numeric_cols=num_cols,
+            complete_relations=comp_rels,
+            strict_transactions=bool(getattr(args, "strict_transactions", False)),
+        )
+        on_inv = _on_inv_ext
+    else:
+        num_cols = frozenset({shape.agg_col.lower()}) if shape.agg_col else frozenset()
+        rel_rows = tables.get(shape.relation, [])
+        cache = AggregateCache.from_rows(shape, rel_rows)
+
+        def _on_inv_agg() -> AggregateCache:
+            return AggregateCache.from_rows(shape, tables.get(shape.relation, []))
+
+        proc = WalStreamProcessor(
+            shape=shape,
+            numeric_cols=num_cols,
+            complete_relations=comp_rels,
+            strict_transactions=bool(getattr(args, "strict_transactions", False)),
+        )
+        on_inv = _on_inv_agg
+
+    all_decisions = []
+    for rec in records:
+        decs, cache = proc.ingest(rec, cache, on_invalidate=on_inv)
+        all_decisions.extend(decs)
+    fin_decs, cache = proc.finalize(cache, on_invalidate=on_inv)
+    all_decisions.extend(fin_decs)
+
+    counts = {"preserve": 0, "repair": 0, "invalidate": 0, "unsupported": 0}
+    certs: list[dict[str, Any]] = []
+    for d in all_decisions:
+        k_val = d.kind.value
+        counts[k_val] = counts.get(k_val, 0) + 1
+        certs.append(
+            {
+                "shape": d.certificate.shape,
+                "event_id": str(d.certificate.event_id),
+                "relation": d.certificate.relation,
+                "decision": k_val,
+                "reason": d.reason,
+                "boundary_clock": d.certificate.boundary_clock,
+            }
+        )
+
+    out_summary = {
+        "sql": effective_sql,
+        "total_wal_messages": len(records),
+        "total_decisions": len(all_decisions),
+        "decision_counts": counts,
+        "preserve_count": counts["preserve"],
+        "repair_count": counts["repair"],
+        "invalidate_count": counts["invalidate"],
+        "unsupported_count": counts["unsupported"],
+        "last_boundary_clock": proc.last_boundary_clock,
+        "final_cache_values": {
+            str(k): (str(v) if v is not None else None)
+            for k, v in getattr(cache, "values", {}).items()
+        },
+        "certificates": certs,
+    }
+    fmt = getattr(args, "format", "json")
+    if fmt == "json":
+        print(json.dumps(out_summary, indent=2))
+    elif fmt == "markdown":
+        print("# SmplCache WAL Stream Summary\n")
+        print(f"- **Query:** `{effective_sql}`")
+        print(f"- **WAL Messages:** {len(records)}")
+        print(f"- **Decisions:** {len(all_decisions)}")
+        print(
+            f"- **Counts:** preserve={counts['preserve']}, repair={counts['repair']}, "
+            f"invalidate={counts['invalidate']}"
+        )
+    else:
+        print(
+            f"Stream processed {len(records)} WAL messages -> {len(all_decisions)} decisions "
+            f"(preserve={counts['preserve']}, repair={counts['repair']}, invalidate={counts['invalidate']})"
+        )
+
+
+def run_tune(args: argparse.Namespace) -> None:
+    from pathlib import Path
+    from smplcache.tuning.experiments import (
+        generate_day,
+        run_baselines,
+        run_e1,
+        run_e2,
+        run_e3,
+        run_e4,
+        run_e5,
+    )
+
+    seed = int(getattr(args, "seed", 1))
+    writes = int(getattr(args, "writes", 600))
+    win_k = int(getattr(args, "min_max_window_k", 16))
+    only_list = getattr(args, "only", None) or ["baselines", "e4", "e5"]
+    if isinstance(only_list, str):
+        only_list = [x.strip() for x in only_list.split(",") if x.strip()]
+
+    day = generate_day(seed=seed, writes=writes)
+    base = run_baselines(day)
+    plain = base.pop("_plain")
+
+    sections: dict[str, Any] = {}
+    total_mismatches = int(plain.oracle_mismatches)
+    chains_ok = True
+
+    runners = {
+        "baselines": lambda: base,
+        "e1": lambda: run_e1(day, plain),
+        "e2": lambda: run_e2(day),
+        "e3": lambda: run_e3(day),
+        "e4": lambda: run_e4(day, plain, min_max_window_k=win_k),
+        "e5": lambda: run_e5(day, plain),
+    }
+
+    for key in only_list:
+        k_low = key.lower()
+        if k_low not in runners:
+            raise ValueError(f"Unknown tune experiment section: {key!r}")
+        res = runners[k_low]()
+        sections[k_low] = res
+        if isinstance(res, dict):
+            if "oracle_mismatches" in res:
+                total_mismatches += int(res["oracle_mismatches"])
+            if "receipt_chain_intact" in res and not res["receipt_chain_intact"]:
+                chains_ok = False
+            for row in res.get("rows", []):
+                if isinstance(row, dict) and not str(row.get("label", "")).startswith(
+                    "ttl-"
+                ):
+                    total_mismatches += int(row.get("oracle_mismatches", 0))
+                    if not row.get("receipt_chain_intact", True):
+                        chains_ok = False
+
+    report = {
+        "seed": seed,
+        "writes_per_day": writes,
+        "min_max_window_k": win_k,
+        "total_oracle_mismatches": total_mismatches,
+        "all_receipt_chains_intact": chains_ok,
+        "sections": sections,
+    }
+    if getattr(args, "out", None):
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "report.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8"
+        )
+
+    fmt = getattr(args, "format", "json")
+    if fmt == "json":
+        print(json.dumps(report, indent=2))
+    elif fmt == "markdown":
+        print("# SmplCache Self-Tuning Experiment Report\n")
+        print(f"- **Seed:** {seed}")
+        print(f"- **Writes/Day:** {writes}")
+        print(f"- **Min/Max Window k:** {win_k}")
+        print(f"- **Total Oracle Mismatches:** {total_mismatches}")
+        print(f"- **Receipt Chains Intact:** `{chains_ok}`")
+    else:
+        print(
+            f"Tune completed (sections={list(sections.keys())}, "
+            f"oracle_mismatches={total_mismatches}, receipt_chains_intact={chains_ok})"
+        )
+
+
+def _is_wal2json_v1_obj(item: Mapping[str, Any]) -> bool:
+    return "change" in item or (
+        "kind" in item
+        and "op" not in item
+        and any(k in item for k in ("columnnames", "oldkeys", "oldvalues"))
+    )
+
+
+def run_audit_cdc(args: argparse.Namespace) -> None:
+    from pathlib import Path
+    from smplcache.join import MultiTableJoinShape
+    from smplcache.smplcache import _supported_row_value
+    from smplcache.wal_stream import PostgresLogicalStreamDecoder
+
+    raw_path = Path(args.input_file)
+    raw_text = raw_path.read_text(encoding="utf-8")
+    shapes: list[Any] = []
+    events: list[WriteEvent] = []
+
+    if getattr(args, "sql", None):
+        _, sh = _extract_sql_shape_info(
+            args.sql, name="audit_shape", allow_extremum=True
+        )
+        if sh is not None:
+            shapes.append(sh)
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError:
+        parsed = [json.loads(ln) for ln in raw_text.splitlines() if ln.strip()]
+
+    decoder = PostgresLogicalStreamDecoder(target_schema="")
+    if isinstance(parsed, dict):
+        if not shapes and "queries" in parsed:
+            for i, q in enumerate(parsed["queries"]):
+                if "sql" in q:
+                    _, sh = _extract_sql_shape_info(
+                        q["sql"],
+                        name=q.get("name", f"q_{i}"),
+                        allow_extremum=True,
+                    )
+                    if sh is not None:
+                        shapes.append(sh)
+        raw_items = parsed.get(
+            "write_stream", parsed.get("records", parsed.get("events", []))
+        )
+        if isinstance(raw_items, list) and raw_items:
+            for i, item in enumerate(raw_items):
+                if isinstance(item, dict) and _is_wal2json_v1_obj(item):
+                    events.extend(decoder.decode_wal2json_payload(item))
+                elif isinstance(item, dict):
+                    events.append(_dict_to_write_event(item, i))
+        elif _is_wal2json_v1_obj(parsed):
+            events.extend(decoder.decode_wal2json_payload(parsed))
+        elif "relation" in parsed or "op" in parsed or "action" in parsed:
+            events.append(_dict_to_write_event(parsed, 0))
+    elif isinstance(parsed, list):
+        for i, item in enumerate(parsed):
+            if isinstance(item, dict) and _is_wal2json_v1_obj(item):
+                events.extend(decoder.decode_wal2json_payload(item))
+            elif isinstance(item, dict):
+                events.append(_dict_to_write_event(item, i))
+
+    req_by_rel: dict[str, set[str]] = {}
+    for sh in shapes:
+        if isinstance(sh, MultiTableJoinShape):
+            for rel in sh.relations():
+                req_by_rel.setdefault(normalize_relation(rel), set()).update(
+                    sh.table_required_evidence(rel)
+                )
+        elif hasattr(sh, "relation"):
+            req_by_rel.setdefault(normalize_relation(sh.relation), set()).update(
+                sh.required_evidence()
+            )
+
+    complete_cnt = 0
+    incomplete_cnt = 0
+    toast_cnt = 0
+    deep_json_cnt = 0
+    missing_by_rel: dict[str, set[str]] = {}
+    incomplete_rels: set[str] = set()
+    event_audits: list[dict[str, Any]] = []
+
+    tx_control_ops = {
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "ROLLBACK_TO_SAVEPOINT",
+        "RELEASE_SAVEPOINT",
+    }
+
+    for evt in events:
+        if evt.operation in tx_control_ops:
+            continue
+        rel = normalize_relation(evt.relation)
+        req_cols = req_by_rel.get(rel, set())
+        old_keys = {str(k).lower() for k in (evt.old or {}).keys()}
+        new_keys = {str(k).lower() for k in (evt.new or {}).keys()}
+        missing_cols: set[str] = set()
+        if evt.operation in ("UPDATE", "DELETE") and req_cols:
+            missing_cols |= req_cols - old_keys
+        if evt.operation in ("INSERT", "UPDATE") and req_cols:
+            missing_cols |= req_cols - new_keys
+
+        has_toast = bool(evt.unavailable_cols)
+        if has_toast:
+            toast_cnt += 1
+            missing_cols |= {str(c).lower() for c in evt.unavailable_cols}
+
+        has_deep_json = not (
+            all(_supported_row_value(v) for v in (evt.old or {}).values())
+            and all(_supported_row_value(v) for v in (evt.new or {}).values())
+        )
+        if has_deep_json:
+            deep_json_cnt += 1
+
+        if evt.operation == "INSERT":
+            old_ok = (not old_keys) and (evt.old_image_complete is not False)
+            new_ok = (
+                bool(new_keys)
+                and (evt.new_image_complete is not False)
+                and not (req_cols - new_keys)
+            )
+        elif evt.operation == "DELETE":
+            old_ok = (
+                bool(old_keys)
+                and (evt.old_image_complete is not False)
+                and not (req_cols - old_keys)
+            )
+            new_ok = (not new_keys) and (evt.new_image_complete is not False)
+        elif evt.operation == "UPDATE":
+            old_ok = (
+                bool(old_keys)
+                and (evt.old_image_complete is not False)
+                and not (req_cols - old_keys)
+                and (bool(req_cols) or len(old_keys) >= len(new_keys))
+            )
+            new_ok = (
+                bool(new_keys)
+                and (evt.new_image_complete is not False)
+                and not (req_cols - new_keys)
+            )
+        else:
+            old_ok = False
+            new_ok = False
+
+        changed_ok = evt.changed_cols_complete is not False
+
+        is_complete = bool(
+            old_ok
+            and new_ok
+            and changed_ok
+            and not missing_cols
+            and not has_toast
+            and not has_deep_json
+        )
+        if is_complete:
+            complete_cnt += 1
+        else:
+            incomplete_cnt += 1
+            if rel and rel != "*":
+                incomplete_rels.add(rel)
+            if missing_cols and rel:
+                missing_by_rel.setdefault(rel, set()).update(missing_cols)
+
+        event_audits.append(
+            {
+                "event_id": str(evt.event_id),
+                "relation": rel,
+                "operation": evt.operation,
+                "old_image_complete": bool(old_ok),
+                "new_image_complete": bool(new_ok),
+                "changed_cols_complete": bool(changed_ok),
+                "unavailable_cols": sorted(evt.unavailable_cols),
+                "missing_required_cols": sorted(missing_cols),
+                "deep_json_or_unsupported_value": has_deep_json,
+                "is_complete": is_complete,
+            }
+        )
+
+    recommendations = [
+        f"ALTER TABLE {r} REPLICA IDENTITY FULL;" for r in sorted(incomplete_rels)
+    ]
+    report = {
+        "total_events": len(event_audits),
+        "complete_events": complete_cnt,
+        "incomplete_events": incomplete_cnt,
+        "toast_placeholder_events": toast_cnt,
+        "deep_json_events": deep_json_cnt,
+        "missing_columns_by_relation": {
+            r: sorted(cols) for r, cols in sorted(missing_by_rel.items())
+        },
+        "recommendations": recommendations,
+        "events": event_audits,
+    }
+    fmt = getattr(args, "format", "json")
+    if fmt == "json":
+        print(json.dumps(report, indent=2))
+    elif fmt == "markdown":
+        print("# SmplCache CDC Evidence Completeness Audit\n")
+        print(f"- **Total Events:** {len(event_audits)}")
+        print(f"- **Complete Events:** {complete_cnt}")
+        print(f"- **Incomplete Events:** {incomplete_cnt}")
+        for rec_sql in recommendations:
+            print(f"- **Recommendation:** `{rec_sql}`")
+    else:
+        print(
+            f"CDC Audit: total={len(event_audits)} complete={complete_cnt} incomplete={incomplete_cnt}"
+        )
+        for rec_sql in recommendations:
+            print(f"  Recommendation: {rec_sql}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="smplcache Workload Advisor CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -2269,6 +3076,197 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Output format",
     )
 
+    extract_parser = subparsers.add_parser(
+        "extract",
+        help="Extract a single-table or multi-table join QueryShape from a SQL query",
+    )
+    extract_parser.add_argument(
+        "sql",
+        nargs="?",
+        default=None,
+        help="SQL query string to parse and extract",
+    )
+    extract_parser.add_argument(
+        "--sql",
+        dest="sql_opt",
+        default=None,
+        help="SQL query string to parse and extract",
+    )
+    extract_parser.add_argument(
+        "--dialect",
+        choices=["postgres", "tsql", "sqlite"],
+        default="postgres",
+        help="SQL dialect (default: postgres)",
+    )
+    extract_parser.add_argument(
+        "--allow-extremum",
+        action="store_true",
+        help="Enable MIN/MAX extremum shape extraction",
+    )
+    extract_parser.add_argument(
+        "--name",
+        default="extracted_shape",
+        help="Logical name for the extracted shape",
+    )
+    extract_parser.add_argument(
+        "--security-cols",
+        default="",
+        help="Comma-separated security/RLS columns",
+    )
+    extract_parser.add_argument(
+        "--format",
+        choices=["text", "markdown", "json"],
+        default="json",
+        help="Output format (default: json)",
+    )
+
+    certify_parser = subparsers.add_parser(
+        "certify",
+        help="Certify CDC write event(s) against SQL query shape(s)",
+    )
+    certify_parser.add_argument(
+        "workload_file",
+        nargs="?",
+        default=None,
+        help="Optional path to workload JSON or event JSON file",
+    )
+    certify_parser.add_argument(
+        "--sql",
+        default=None,
+        help="Optional SQL query to certify against",
+    )
+    certify_parser.add_argument(
+        "--event",
+        default=None,
+        help="Optional inline JSON write event or path to event JSON file",
+    )
+    certify_parser.add_argument(
+        "--allow-extremum",
+        action="store_true",
+        help="Allow MIN/MAX extremum shapes when parsing SQL",
+    )
+    certify_parser.add_argument(
+        "--format",
+        choices=["text", "markdown", "json"],
+        default="json",
+        help="Output format (default: json)",
+    )
+
+    stream_parser = subparsers.add_parser(
+        "stream",
+        help="Process a WAL/CDC stream (Debezium, wal2json v1/v2, SAVEPOINTs) through WalStreamProcessor",
+    )
+    stream_parser.add_argument(
+        "stream_file",
+        nargs="?",
+        default=None,
+        help="Optional path to WAL/CDC JSON/JSONL file (or '-' for stdin)",
+    )
+    stream_parser.add_argument(
+        "--sql",
+        default=None,
+        help="SQL query to maintain across the WAL stream",
+    )
+    stream_parser.add_argument(
+        "--complete-relations",
+        default="",
+        help="Comma-separated relations treated as replica-identity full for wal2json v1",
+    )
+    stream_parser.add_argument(
+        "--strict-transactions",
+        action="store_true",
+        help="Require explicit transaction boundaries for all WAL events",
+    )
+    stream_parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Run synthetic WAL stream benchmark",
+    )
+    stream_parser.add_argument(
+        "--transactions",
+        type=int,
+        default=10,
+        help="Number of transactions in benchmark mode (default: 10)",
+    )
+    stream_parser.add_argument(
+        "--zipf-s",
+        type=float,
+        default=1.2,
+        help="Zipf skew parameter in benchmark mode (default: 1.2)",
+    )
+    stream_parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for benchmark mode (default: 42)",
+    )
+    stream_parser.add_argument(
+        "--format",
+        choices=["text", "markdown", "json"],
+        default="json",
+        help="Output format (default: json)",
+    )
+
+    tune_parser = subparsers.add_parser(
+        "tune",
+        help="Run self-tuning cache advisor experiments (baselines, e1..e5)",
+    )
+    tune_parser.add_argument(
+        "--seed",
+        type=int,
+        default=1,
+        help="Random seed (default: 1)",
+    )
+    tune_parser.add_argument(
+        "--writes",
+        type=int,
+        default=600,
+        help="Number of writes per simulated day (default: 600)",
+    )
+    tune_parser.add_argument(
+        "--only",
+        nargs="*",
+        default=["baselines", "e4", "e5"],
+        help="Experiment sections to run (baselines, e1, e2, e3, e4, e5)",
+    )
+    tune_parser.add_argument(
+        "--min-max-window-k",
+        type=int,
+        default=16,
+        help="Bounded sorted-multiset window size k for MIN/MAX extremum maintenance (default: 16)",
+    )
+    tune_parser.add_argument(
+        "--out",
+        default=None,
+        help="Optional directory to write report.json",
+    )
+    tune_parser.add_argument(
+        "--format",
+        choices=["text", "markdown", "json"],
+        default="json",
+        help="Output format (default: json)",
+    )
+
+    audit_cdc_parser = subparsers.add_parser(
+        "audit-cdc",
+        help="Audit CDC/WAL events for before/after image completeness and replica identity requirements",
+    )
+    audit_cdc_parser.add_argument(
+        "input_file",
+        help="Path to workload JSON or WAL/CDC JSON/JSONL file",
+    )
+    audit_cdc_parser.add_argument(
+        "--sql",
+        default=None,
+        help="Optional SQL query to audit required evidence columns against",
+    )
+    audit_cdc_parser.add_argument(
+        "--format",
+        choices=["text", "markdown", "json"],
+        default="json",
+        help="Output format (default: json)",
+    )
+
     args = parser.parse_args(argv)
 
     if args.command == "report":
@@ -2293,6 +3291,17 @@ def main(argv: Sequence[str] | None = None) -> None:
             dialect=args.dialect,
             output_format=args.format,
         )
+    elif args.command == "extract":
+        run_extract(args)
+    elif args.command == "certify":
+        run_certify(args)
+    elif args.command == "stream":
+        run_stream(args)
+    elif args.command == "tune":
+        run_tune(args)
+    elif args.command == "audit-cdc":
+        run_audit_cdc(args)
+    return 0
 
 
 if __name__ == "__main__":

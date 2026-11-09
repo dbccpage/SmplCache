@@ -1374,6 +1374,8 @@ def _comparable_extremum_val(raw_val: Any) -> Decimal | str | int:
     if isinstance(raw_val, Decimal):
         if not raw_val.is_finite():
             raise ValueError("Non-finite Decimal extremum value")
+        if raw_val == 0 and raw_val.is_signed():
+            return abs(raw_val)
         return raw_val
     if isinstance(raw_val, int):
         return Decimal(raw_val)
@@ -1381,6 +1383,8 @@ def _comparable_extremum_val(raw_val: Any) -> Decimal | str | int:
         try:
             d = Decimal(raw_val)
             if d.is_finite():
+                if d == 0 and d.is_signed():
+                    return abs(d)
                 return d
         except InvalidOperation:
             pass

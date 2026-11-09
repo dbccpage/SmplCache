@@ -109,6 +109,7 @@ jobs:
         docker exec "$PG_CONTAINER" psql -U postgres -d postgres -c "ALTER SYSTEM SET wal_level = 'logical';"
         docker exec "$PG_CONTAINER" psql -U postgres -d postgres -c "ALTER SYSTEM SET max_replication_slots = 10;"
         docker exec "$PG_CONTAINER" psql -U postgres -d postgres -c "ALTER SYSTEM SET max_wal_senders = 10;"
+        docker exec "$PG_CONTAINER" psql -U postgres -d postgres -c "ALTER SYSTEM SET output_plugin_libraries = 'wal2json';" || true
         docker restart "$PG_CONTAINER"
         for i in $(seq 1 30); do
           if docker exec "$PG_CONTAINER" psql -U postgres -d postgres -tAc "SELECT 1" >/dev/null 2>&1; then

@@ -17,7 +17,7 @@ from decimal import Decimal
 import importlib
 import re
 import sqlite3
-from typing import Any, Callable, Literal, Mapping, Sequence, overload
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, overload
 
 from smplcache.join import JoinCacheManager, MultiTableJoinShape, SharedJoinAuxPool
 from smplcache.normal_forms import SortedMultisetExtremumCache, _comparable_extremum_val
@@ -27,6 +27,8 @@ from smplcache.smplcache import (
     DecisionKind,
     QueryShape,
     WriteEvent,
+    _normalize_group_atom,
+    _to_decimal,
     normalize_relation,
     process_event,
 )
@@ -61,6 +63,8 @@ def _format_sql_literal(val: Any) -> str:
 
 def _db_bind_val(val: Any) -> Any:
     if isinstance(val, Decimal):
+        if val == 0 and val.is_signed():
+            val = abs(val)
         return str(val)
     return val
 
@@ -85,7 +89,12 @@ class _SqliteDecimalSum:
 
     def step(self, value: Any) -> None:
         if value is not None:
-            self.total += Decimal(str(value))
+            d = Decimal(str(value))
+            if d == 0 and d.is_signed():
+                d = abs(d)
+            self.total += d
+            if self.total == 0 and self.total.is_signed():
+                self.total = abs(self.total)
             self.has_value = True
 
     def finalize(self) -> str | None:
@@ -130,6 +139,8 @@ class ColdRebuildSubstrate:
 
         self._table_columns: dict[str, tuple[str, ...]] = {}
         self._table_decimal_cols: dict[str, set[str]] = {}
+        self._table_untyped_null_cols: dict[str, set[str]] = {}
+        self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
         self.cold_rebuild_count: int = 0
 
@@ -164,29 +175,51 @@ class ColdRebuildSubstrate:
             col_order = [pk_col.lower()]
 
         dec_cols: set[str] = set()
+        untyped_null_cols: set[str] = set()
+        col_types: dict[str, str] = {}
         col_defs: list[str] = []
         for c in col_order:
-            sql_t = "TEXT"
+            has_other = False
+            has_decimal = False
+            has_float = False
+            has_int = False
+            has_bool = False
             for r in lower_rows:
                 v = r.get(c)
                 if v is None:
                     continue
                 if isinstance(v, bool):
-                    sql_t = "INTEGER"
+                    has_bool = True
                 elif isinstance(v, int):
-                    sql_t = "BIGINT"
+                    has_int = True
                 elif isinstance(v, Decimal):
-                    sql_t = "DECIMAL(38, 10)" if self.backend == "duckdb" else "NUMERIC"
-                    dec_cols.add(c)
+                    has_decimal = True
                 elif isinstance(v, float):
-                    sql_t = "DOUBLE"
+                    has_float = True
                 else:
-                    sql_t = "TEXT"
-                break
+                    has_other = True
+
+            if has_other:
+                sql_t = "TEXT"
+            elif has_decimal and not has_float:
+                sql_t = "DECIMAL(38, 10)" if self.backend == "duckdb" else "NUMERIC"
+                dec_cols.add(c)
+            elif has_float:
+                sql_t = "DOUBLE" if self.backend == "duckdb" else "REAL"
+            elif has_int:
+                sql_t = "BIGINT" if self.backend == "duckdb" else "INTEGER"
+            elif has_bool:
+                sql_t = "BOOLEAN" if self.backend == "duckdb" else "INTEGER"
+            else:
+                sql_t = "TEXT"
+                untyped_null_cols.add(c)
+            col_types[c] = sql_t
             col_defs.append(f"{_quote_ident(c)} {sql_t}")
 
         self._table_columns[rel] = tuple(col_order)
         self._table_decimal_cols[rel] = dec_cols
+        self._table_untyped_null_cols[rel] = untyped_null_cols
+        self._table_col_types[rel] = col_types
         self._table_pk_cols[rel] = pk_col.lower()
 
         self.conn.execute(f"DROP TABLE IF EXISTS {q_table}")
@@ -203,6 +236,122 @@ class ColdRebuildSubstrate:
 
         if hasattr(self.conn, "commit"):
             self.conn.commit()
+
+    def _ensure_table_columns(self, rel: str, cols: Iterable[str]) -> None:
+        if rel not in self._table_columns:
+            return
+        q_table = _quote_ident(rel)
+        known_cols = list(self._table_columns[rel])
+        untyped_null_cols = self._table_untyped_null_cols.setdefault(rel, set())
+        col_types = self._table_col_types.setdefault(rel, {})
+        changed = False
+        for c_raw in cols:
+            c = str(c_raw).lower()
+            if c and c not in known_cols:
+                self.conn.execute(
+                    f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} TEXT"
+                )
+                known_cols.append(c)
+                untyped_null_cols.add(c)
+                col_types[c] = "TEXT"
+                changed = True
+        if changed:
+            self._table_columns[rel] = tuple(known_cols)
+
+    def _promote_column_types_for_row(self, rel: str, row: Mapping[str, Any]) -> None:
+        q_table = _quote_ident(rel)
+        dec_cols = self._table_decimal_cols.setdefault(rel, set())
+        untyped_null_cols = self._table_untyped_null_cols.setdefault(rel, set())
+        col_types = self._table_col_types.setdefault(rel, {})
+        known_cols = (
+            list(self._table_columns[rel]) if rel in self._table_columns else None
+        )
+
+        for c, v in row.items():
+            if known_cols is not None and c not in known_cols:
+                if v is None:
+                    new_t = "TEXT"
+                    untyped_null_cols.add(c)
+                elif isinstance(v, bool):
+                    new_t = "BOOLEAN" if self.backend == "duckdb" else "INTEGER"
+                elif isinstance(v, Decimal):
+                    new_t = "DECIMAL(38, 10)" if self.backend == "duckdb" else "NUMERIC"
+                    dec_cols.add(c)
+                elif isinstance(v, float):
+                    new_t = "DOUBLE" if self.backend == "duckdb" else "REAL"
+                elif isinstance(v, int):
+                    new_t = "BIGINT" if self.backend == "duckdb" else "INTEGER"
+                else:
+                    new_t = "TEXT"
+                self.conn.execute(
+                    f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} {new_t}"
+                )
+                known_cols.append(c)
+                self._table_columns[rel] = tuple(known_cols)
+                col_types[c] = new_t
+                continue
+
+            if v is None:
+                continue
+            if c in untyped_null_cols:
+                if isinstance(v, bool):
+                    new_t = "BOOLEAN" if self.backend == "duckdb" else "INTEGER"
+                elif isinstance(v, Decimal):
+                    new_t = "DECIMAL(38, 10)" if self.backend == "duckdb" else "NUMERIC"
+                    dec_cols.add(c)
+                elif isinstance(v, float):
+                    new_t = "DOUBLE" if self.backend == "duckdb" else "REAL"
+                elif isinstance(v, int):
+                    new_t = "BIGINT" if self.backend == "duckdb" else "INTEGER"
+                else:
+                    new_t = "TEXT"
+                untyped_null_cols.discard(c)
+                col_types[c] = new_t
+                if new_t != "TEXT":
+                    if self.backend == "duckdb":
+                        self.conn.execute(
+                            f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
+                            f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})"
+                        )
+                    else:
+                        try:
+                            self.conn.execute(
+                                f"ALTER TABLE {q_table} DROP COLUMN {_quote_ident(c)}"
+                            )
+                            self.conn.execute(
+                                f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} {new_t}"
+                            )
+                        except Exception:
+                            pass
+            elif isinstance(v, Decimal) and c not in dec_cols:
+                dec_cols.add(c)
+                cur_t = col_types.get(c)
+                if self.backend == "duckdb" and cur_t in ("BIGINT", "INTEGER", None):
+                    new_t = "DECIMAL(38, 10)"
+                    col_types[c] = new_t
+                    self.conn.execute(
+                        f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
+                        f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})"
+                    )
+            elif isinstance(v, float):
+                cur_t = col_types.get(c)
+                if self.backend == "duckdb" and cur_t in ("BIGINT", "INTEGER"):
+                    new_t = "DOUBLE"
+                    col_types[c] = new_t
+                    self.conn.execute(
+                        f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
+                        f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})"
+                    )
+            elif not isinstance(v, (bool, int, float, Decimal)):
+                cur_t = col_types.get(c)
+                if cur_t is not None and cur_t != "TEXT":
+                    dec_cols.discard(c)
+                    col_types[c] = "TEXT"
+                    if self.backend == "duckdb":
+                        self.conn.execute(
+                            f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
+                            f"TYPE TEXT USING CAST({_quote_ident(c)} AS TEXT)"
+                        )
 
     def apply_write_event(
         self,
@@ -228,10 +377,8 @@ class ColdRebuildSubstrate:
         if op == "TRUNCATE":
             self.conn.execute(f"DELETE FROM {q_table}")
         elif op == "INSERT" and new_row:
+            self._promote_column_types_for_row(rel, new_row)
             cols = sorted(new_row.keys())
-            for c in cols:
-                if isinstance(new_row[c], Decimal):
-                    self._table_decimal_cols.setdefault(rel, set()).add(c)
             q_cols = ", ".join(_quote_ident(c) for c in cols)
             placeholders = ", ".join(["?"] * len(cols))
             vals = tuple(_db_bind_val(new_row[c]) for c in cols)
@@ -247,10 +394,8 @@ class ColdRebuildSubstrate:
         elif op == "UPDATE" and new_row:
             pk_val = old_row.get(eff_pk, new_row.get(eff_pk))
             if pk_val is not None:
+                self._promote_column_types_for_row(rel, new_row)
                 cols = sorted(new_row.keys())
-                for c in cols:
-                    if isinstance(new_row[c], Decimal):
-                        self._table_decimal_cols.setdefault(rel, set()).add(c)
                 set_clause = ", ".join(f"{_quote_ident(c)} = ?" for c in cols)
                 vals = tuple(_db_bind_val(new_row[c]) for c in cols) + (
                     _db_bind_val(pk_val),
@@ -274,13 +419,32 @@ class ColdRebuildSubstrate:
             row_dict: dict[str, Any] = {}
             for c_name, val in zip(col_names, raw_row):
                 if val is not None and c_name in dec_cols:
-                    row_dict[c_name] = Decimal(str(val))
+                    d_val = Decimal(str(val))
+                    row_dict[c_name] = (
+                        abs(d_val) if (d_val == 0 and d_val.is_signed()) else d_val
+                    )
                 elif isinstance(val, float):
-                    row_dict[c_name] = Decimal(str(val))
+                    d_val = Decimal(str(val))
+                    row_dict[c_name] = (
+                        abs(d_val) if (d_val == 0 and d_val.is_signed()) else d_val
+                    )
                 else:
                     row_dict[c_name] = val
             out.append(row_dict)
         return out
+
+    def _sql_col_for_predicate(
+        self, rel: str, col_expr: str, col_name: str, lit: Any
+    ) -> str:
+        if (
+            self.backend == "duckdb"
+            and col_name.lower() in self._table_untyped_null_cols.get(rel, set())
+        ):
+            if isinstance(lit, bool):
+                return f"TRY_CAST({col_expr} AS BOOLEAN)"
+            if isinstance(lit, (int, float, Decimal)):
+                return f"TRY_CAST({col_expr} AS DECIMAL(38, 10))"
+        return col_expr
 
     def build_group_state_sql(
         self, shape: QueryShape | MultiTableJoinShape
@@ -289,16 +453,64 @@ class ColdRebuildSubstrate:
         if isinstance(shape, MultiTableJoinShape):
             base_rel = normalize_relation(shape.base_relation)
             base_qual = shape.effective_base_qualifier
+            qual_to_rel: dict[str, str] = {base_qual.lower(): base_rel}
+            for j in shape.joins:
+                qual_to_rel[j.effective_right_qualifier.lower()] = normalize_relation(
+                    j.right_relation
+                )
+
+            rel_needed_cols: dict[str, list[str]] = {}
+            for j in shape.joins:
+                r_rel = normalize_relation(j.right_relation)
+                l_rel = qual_to_rel.get(j.left_qualifier.lower(), base_rel)
+                rel_needed_cols.setdefault(l_rel, []).append(j.left_key)
+                rel_needed_cols.setdefault(r_rel, []).append(j.right_key)
+            for q, c in shape.group_cols:
+                rel_needed_cols.setdefault(
+                    qual_to_rel.get(q.lower(), base_rel), []
+                ).append(c)
+            if shape.agg_col is not None:
+                aq, ac = shape.agg_col
+                rel_needed_cols.setdefault(
+                    qual_to_rel.get(aq.lower(), base_rel), []
+                ).append(ac)
+            for q, c, _op, _lit in shape.predicate_terms:
+                rel_needed_cols.setdefault(
+                    qual_to_rel.get(q.lower(), base_rel), []
+                ).append(c)
+            for r_name, r_cols in rel_needed_cols.items():
+                self._ensure_table_columns(r_name, r_cols)
+
             from_sql = f"{_quote_ident(base_rel)} AS {_quote_ident(base_qual)}"
             for j in shape.joins:
                 r_rel = normalize_relation(j.right_relation)
                 r_qual = j.effective_right_qualifier
                 l_qual = j.left_qualifier.lower()
+                l_rel = qual_to_rel.get(l_qual, base_rel)
                 j_kw = "LEFT JOIN" if j.join_type == "LEFT" else "INNER JOIN"
+                l_expr = f"{_quote_ident(l_qual)}.{_quote_ident(j.left_key)}"
+                r_expr = f"{_quote_ident(r_qual)}.{_quote_ident(j.right_key)}"
+                if self.backend == "duckdb":
+                    l_untyped = j.left_key.lower() in self._table_untyped_null_cols.get(
+                        l_rel, set()
+                    )
+                    r_untyped = (
+                        j.right_key.lower()
+                        in self._table_untyped_null_cols.get(r_rel, set())
+                    )
+                    if l_untyped and not r_untyped:
+                        r_type = self._table_col_types.get(r_rel, {}).get(
+                            j.right_key.lower(), "BIGINT"
+                        )
+                        l_expr = f"TRY_CAST({l_expr} AS {r_type})"
+                    elif r_untyped and not l_untyped:
+                        l_type = self._table_col_types.get(l_rel, {}).get(
+                            j.left_key.lower(), "BIGINT"
+                        )
+                        r_expr = f"TRY_CAST({r_expr} AS {l_type})"
                 from_sql += (
                     f" {j_kw} {_quote_ident(r_rel)} AS {_quote_ident(r_qual)} "
-                    f"ON {_quote_ident(l_qual)}.{_quote_ident(j.left_key)} = "
-                    f"{_quote_ident(r_qual)}.{_quote_ident(j.right_key)}"
+                    f"ON {l_expr} = {r_expr}"
                 )
 
             select_exprs: list[str] = []
@@ -313,8 +525,18 @@ class ColdRebuildSubstrate:
 
             if shape.agg_fn in ("sum", "avg") and shape.agg_col is not None:
                 aq, ac = shape.agg_col
+                agg_rel = qual_to_rel.get(aq.lower(), base_rel)
                 agg_expr = f"{_quote_ident(aq)}.{_quote_ident(ac)}"
-                select_exprs.append(f"COALESCE({sum_fn}({agg_expr}), 0) AS sum_val")
+                sum_arg = (
+                    f"TRY_CAST({agg_expr} AS DECIMAL(38, 10))"
+                    if (
+                        self.backend == "duckdb"
+                        and ac.lower()
+                        in self._table_untyped_null_cols.get(agg_rel, set())
+                    )
+                    else agg_expr
+                )
+                select_exprs.append(f"COALESCE({sum_fn}({sum_arg}), 0) AS sum_val")
                 select_exprs.append(f"COUNT({agg_expr}) AS non_null_count")
             elif shape.agg_fn == "count" and shape.agg_col is not None:
                 aq, ac = shape.agg_col
@@ -329,9 +551,11 @@ class ColdRebuildSubstrate:
             where_parts: list[str] = []
             for q, c, op, lit in shape.predicate_terms:
                 sql_op = "=" if op == "==" else op
-                where_parts.append(
-                    f"{_quote_ident(q)}.{_quote_ident(c)} {sql_op} {_format_sql_literal(lit)}"
+                pred_rel = qual_to_rel.get(q.lower(), base_rel)
+                col_expr = self._sql_col_for_predicate(
+                    pred_rel, f"{_quote_ident(q)}.{_quote_ident(c)}", c, lit
                 )
+                where_parts.append(f"{col_expr} {sql_op} {_format_sql_literal(lit)}")
 
             sql = f"SELECT {', '.join(select_exprs)} FROM {from_sql}"
             if where_parts:
@@ -341,6 +565,13 @@ class ColdRebuildSubstrate:
             return sql, group_col_keys
 
         rel = normalize_relation(shape.relation)
+        req_cols = list(shape.group_cols)
+        if shape.agg_col is not None:
+            req_cols.append(shape.agg_col)
+        for col, _op, _lit in shape.predicate.terms:
+            req_cols.append(col)
+        self._ensure_table_columns(rel, req_cols)
+
         q_table = _quote_ident(rel)
         select_exprs = []
         group_exprs = []
@@ -353,7 +584,16 @@ class ColdRebuildSubstrate:
 
         if shape.agg_fn in ("sum", "avg") and shape.agg_col is not None:
             q_agg = _quote_ident(shape.agg_col)
-            select_exprs.append(f"COALESCE({sum_fn}({q_agg}), 0) AS sum_val")
+            sum_arg = (
+                f"TRY_CAST({q_agg} AS DECIMAL(38, 10))"
+                if (
+                    self.backend == "duckdb"
+                    and shape.agg_col.lower()
+                    in self._table_untyped_null_cols.get(rel, set())
+                )
+                else q_agg
+            )
+            select_exprs.append(f"COALESCE({sum_fn}({sum_arg}), 0) AS sum_val")
             select_exprs.append(f"COUNT({q_agg}) AS non_null_count")
         elif shape.agg_fn == "count" and shape.agg_col is not None:
             q_agg = _quote_ident(shape.agg_col)
@@ -367,9 +607,8 @@ class ColdRebuildSubstrate:
         where_parts = []
         for col, op, lit in shape.predicate.terms:
             sql_op = "=" if op == "==" else op
-            where_parts.append(
-                f"{_quote_ident(col)} {sql_op} {_format_sql_literal(lit)}"
-            )
+            col_expr = self._sql_col_for_predicate(rel, _quote_ident(col), col, lit)
+            where_parts.append(f"{col_expr} {sql_op} {_format_sql_literal(lit)}")
 
         sql = f"SELECT {', '.join(select_exprs)} FROM {q_table}"
         if where_parts:
@@ -378,10 +617,13 @@ class ColdRebuildSubstrate:
             sql += f" GROUP BY {', '.join(group_exprs)}"
         return sql, group_col_keys
 
-    def _normalize_group_val(self, val: Any) -> Any:
-        if isinstance(val, float):
-            return Decimal(str(val))
-        return val
+    def _normalize_group_val(self, val: Any, *, is_decimal_col: bool = False) -> Any:
+        if val is not None and is_decimal_col and isinstance(val, str):
+            try:
+                val = Decimal(val)
+            except Exception:
+                pass
+        return _normalize_group_atom(val)
 
     def query_group_state(
         self, shape: QueryShape | MultiTableJoinShape
@@ -395,14 +637,39 @@ class ColdRebuildSubstrate:
         if not is_grouped:
             group_stats[()] = (Decimal(0), 0, 0)
 
+        group_is_dec: list[bool] = []
+        if isinstance(shape, MultiTableJoinShape):
+            for q, c in shape.group_cols:
+                g_rel = shape.qualifier_to_relation(q)
+                group_is_dec.append(
+                    c.lower() in self._table_decimal_cols.get(g_rel, set())
+                )
+        else:
+            s_rel = normalize_relation(shape.relation)
+            s_dec_cols = self._table_decimal_cols.get(s_rel, set())
+            for c in shape.group_cols:
+                group_is_dec.append(c.lower() in s_dec_cols)
+
         for raw in rows:
-            g_vals = tuple(self._normalize_group_val(v) for v in raw[:num_g])
+            g_vals = tuple(
+                self._normalize_group_val(
+                    v,
+                    is_decimal_col=(
+                        group_is_dec[idx] if idx < len(group_is_dec) else False
+                    ),
+                )
+                for idx, v in enumerate(raw[:num_g])
+            )
             raw_sum = raw[num_g]
             raw_nn = int(raw[num_g + 1] or 0)
             raw_rc = int(raw[num_g + 2] or 0)
             if not is_grouped and raw_rc == 0:
                 continue
-            sum_dec = Decimal(str(raw_sum)) if raw_sum is not None else Decimal(0)
+            sum_dec = (
+                _to_decimal(Decimal(str(raw_sum)))
+                if raw_sum is not None
+                else Decimal(0)
+            )
             if not is_grouped:
                 g_key: Any = ()
             elif num_g == 1:
@@ -411,6 +678,8 @@ class ColdRebuildSubstrate:
                 g_key = g_vals
             group_stats[g_key] = (sum_dec, raw_nn, raw_rc)
         return group_stats
+
+    fetch_group_state = query_group_state
 
     def rebuild_aggregate_cache(
         self, shape: QueryShape | MultiTableJoinShape
@@ -488,16 +757,93 @@ class ColdRebuildSubstrate:
         pool: SharedJoinAuxPool,
         *,
         only_invalidated: bool = False,
+        shape_names: Iterable[str] | None = None,
+        preserve_telemetry: bool = True,
     ) -> dict[str, AggregateCache]:
         """
-        Rebuild `pool` (either all shapes or only invalidated shapes when
-        `only_invalidated=True`) from the current SQL substrate snapshot.
+        Rebuild `pool` (either all shapes or only invalidated / specified shapes when
+        `only_invalidated=True` or `shape_names` is provided) from the current SQL
+        substrate snapshot.
         """
+        if not only_invalidated and shape_names is None:
+            self.cold_rebuild_count += 1
+            all_rels = sorted(
+                {rel for shape in pool.shapes for rel in shape.relations()}
+            )
+            tables = {rel: self.fetch_table_rows(rel) for rel in all_rels}
+            pool.rebuild(
+                tables,
+                preserve_telemetry=preserve_telemetry,
+                only_invalidated=False,
+            )
+            return pool.caches
+
+        target_names: set[str] = set()
+        if only_invalidated:
+            target_names.update(pool.invalidated_queries)
+        resolved_shape_names: tuple[str, ...] | None = None
+        if shape_names is not None:
+            resolved_shape_names = tuple(
+                n.name if isinstance(n, MultiTableJoinShape) else str(n)
+                for n in shape_names
+            )
+            for name_str in resolved_shape_names:
+                if name_str not in pool.caches:
+                    raise KeyError(f"Unknown shape {name_str!r}")
+                target_names.add(name_str)
+
+        if not target_names:
+            return pool.caches
+
         self.cold_rebuild_count += 1
-        all_rels = sorted({rel for shape in pool.shapes for rel in shape.relations()})
-        tables = {rel: self.fetch_table_rows(rel) for rel in all_rels}
-        pool.rebuild(tables, only_invalidated=only_invalidated)
+        needed_rels = sorted(
+            {
+                rel
+                for shape in pool.shapes
+                if shape.name in target_names
+                for rel in shape.relations()
+            }
+        )
+        tables = {rel: self.fetch_table_rows(rel) for rel in needed_rels}
+        pool.rebuild(
+            tables,
+            preserve_telemetry=preserve_telemetry,
+            only_invalidated=only_invalidated,
+            shape_names=resolved_shape_names,
+        )
         return pool.caches
+
+    def rebuild_pool_shape(
+        self,
+        pool: SharedJoinAuxPool,
+        shape_or_name: str | MultiTableJoinShape,
+        *,
+        preserve_telemetry: bool = True,
+    ) -> AggregateCache:
+        """
+        Rebuild a single registered `shape_or_name` on `pool` by fetching only that
+        shape's participating relations from the SQL substrate.
+        """
+        name = (
+            shape_or_name.name
+            if isinstance(shape_or_name, MultiTableJoinShape)
+            else str(shape_or_name)
+        )
+        target_shape: MultiTableJoinShape | None = None
+        for s in pool.shapes:
+            if s.name == name:
+                target_shape = s
+                break
+        if target_shape is None:
+            raise KeyError(f"Unknown shape {name!r}")
+        self.cold_rebuild_count += 1
+        tables = {
+            rel: self.fetch_table_rows(rel)
+            for rel in sorted(target_shape.all_relations)
+        }
+        return pool.rebuild_shape(
+            target_shape, tables, preserve_telemetry=preserve_telemetry
+        )
 
     def oracle_tables_provider(
         self, relations: Sequence[str] | None = None
@@ -528,6 +874,14 @@ class ColdRebuildSubstrate:
         agg_col = (shape.agg_col or "").lower()
         if not agg_col:
             raise ValueError("SortedMultisetExtremumCache requires shape.agg_col")
+        self._ensure_table_columns(
+            rel,
+            [
+                *shape.group_cols,
+                agg_col,
+                *(col for col, _op, _lit in shape.predicate.terms),
+            ],
+        )
         q_agg = _quote_ident(agg_col)
 
         group_col_keys = [gc.lower() for gc in shape.group_cols]
@@ -544,9 +898,8 @@ class ColdRebuildSubstrate:
         where_parts = [f"{q_agg} IS NOT NULL"]
         for col, op, lit in shape.predicate.terms:
             sql_op = "=" if op == "==" else op
-            where_parts.append(
-                f"{_quote_ident(col)} {sql_op} {_format_sql_literal(lit)}"
-            )
+            col_expr = self._sql_col_for_predicate(rel, _quote_ident(col), col, lit)
+            where_parts.append(f"{col_expr} {sql_op} {_format_sql_literal(lit)}")
 
         inner_select = [
             *group_exprs,

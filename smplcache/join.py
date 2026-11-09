@@ -217,6 +217,18 @@ class MultiTableJoinShape:
             rels.add(normalize_relation(j.right_relation))
         return frozenset(rels)
 
+    @property
+    def all_relations(self) -> frozenset[str]:
+        return self.relations()
+
+    @property
+    def steps(self) -> tuple[JoinClause, ...]:
+        return self.joins
+
+    @property
+    def aggregate_shape(self) -> MultiTableJoinShape:
+        return self
+
     def table_security_cols(self, relation: str) -> frozenset[str]:
         target_rel = normalize_relation(relation)
         return frozenset(
@@ -361,6 +373,7 @@ class JoinAuxState:
     evicted_pks: dict[str, set[Any]] = field(default_factory=dict)
     evicted_fk_buckets: dict[tuple[str, str], set[Any]] = field(default_factory=dict)
     tombstone_overflowed: bool = field(default=False, init=False)
+    _overflowed_relations: set[str] = field(default_factory=set, init=False, repr=False)
     eviction_policy: EvictionPolicy = "fifo"
     lfu_decay_window: int | None = None
     lfu_decay_factor: float = 0.5
@@ -712,6 +725,8 @@ class JoinAuxState:
             for s in self.all_shapes()
         )
 
+    cross_query_multiplicity = _resident_multiplicity
+
     def _select_eviction_candidate(self, relation: str) -> Any:
         rel = normalize_relation(relation)
         rows = self.table_rows.get(rel, {})
@@ -911,6 +926,7 @@ class JoinAuxState:
                 and self.total_tombstones() >= self.max_tombstones
             ):
                 self.tombstone_overflowed = True
+                self._overflowed_relations.add(rel)
             else:
                 ev_set.add(norm_pk)
 
@@ -1296,7 +1312,7 @@ class JoinAuxState:
                 bucket_map = self.fk_index.get((l_rel, l_key), {})
                 l_pks: set[Any] = set()
                 for rv in r_vals:
-                    if rv in ev_buckets:
+                    if rv in ev_buckets or "*" in ev_buckets:
                         raise _EvictedJoinKeyError(
                             f"FK bucket ({l_rel}, {l_key})[{rv}] was evicted"
                         )
@@ -1897,7 +1913,7 @@ def certify_join_event(
     for row in (old_map, new_map):
         if any(isinstance(row.get(col), (bool, float)) for col in group_cols):
             return Decision.invalidate("invalid_evidence_type", cert)
-        if agg_col is not None and isinstance(row.get(agg_col), float):
+        if agg_col is not None and isinstance(row.get(agg_col), (bool, float)):
             return Decision.invalidate("invalid_evidence_type", cert)
         if any(isinstance(row.get(col), float) for col in predicate_cols):
             return Decision.invalidate("invalid_evidence_type", cert)
@@ -2289,6 +2305,7 @@ class JoinCacheManager:
         shape: MultiTableJoinShape,
         initial_tables: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
         *,
+        tables: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
         primary_keys: Mapping[str, str] | None = None,
         eviction_policy: EvictionPolicy = "fifo",
         lfu_decay_window: int | None = None,
@@ -2315,13 +2332,17 @@ class JoinCacheManager:
         self.max_fk_fanout = max_fk_fanout
         self.max_tombstones = max_tombstones
 
-        tables = initial_tables or {rel: [] for rel in shape.relations()}
+        eff_tables = (
+            initial_tables
+            if initial_tables is not None
+            else (tables or {rel: [] for rel in shape.relations()})
+        )
         self.aux_state = (
             aux
             or aux_state
             or JoinAuxState.from_tables(
                 shape,
-                tables,
+                eff_tables,
                 primary_keys=self.primary_keys,
                 eviction_policy=self.eviction_policy,
                 lfu_decay_window=self.lfu_decay_window,
@@ -2336,7 +2357,7 @@ class JoinCacheManager:
         )
         self.cache = cache or rebuild_join_cache(
             shape,
-            tables,
+            eff_tables,
             primary_keys=self.primary_keys,
             aux_state=self.aux_state,
         )
@@ -2400,6 +2421,7 @@ class SharedJoinAuxPool:
         shapes: Sequence[MultiTableJoinShape],
         initial_tables: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
         *,
+        tables: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
         primary_keys: Mapping[str, str] | None = None,
         eviction_policy: EvictionPolicy = "wtinylfu",
         lfu_decay_window: int | None = None,
@@ -2451,11 +2473,15 @@ class SharedJoinAuxPool:
         self.max_tombstones = max_tombstones
 
         all_rels = {rel for s in self.shapes for rel in s.relations()}
-        tables = initial_tables or {rel: [] for rel in all_rels}
+        seed_tables = (
+            initial_tables
+            if initial_tables is not None
+            else (tables or {rel: [] for rel in all_rels})
+        )
         self.invalidated_queries: set[str] = set()
         self.aux_state = JoinAuxState.from_tables(
             self.shapes[0],
-            tables,
+            seed_tables,
             primary_keys=self.primary_keys,
             eviction_policy=self.eviction_policy,
             lfu_decay_window=self.lfu_decay_window,
@@ -2477,21 +2503,26 @@ class SharedJoinAuxPool:
             )
             else JoinAuxState.from_tables(
                 self.shapes[0],
-                tables,
+                seed_tables,
                 primary_keys=self.primary_keys,
                 extra_shapes=self.shapes[1:],
             )
         )
         self.caches: dict[str, AggregateCache] = {
             s.name: rebuild_join_cache(
-                s, tables, primary_keys=self.primary_keys, aux_state=seed_aux
+                s, seed_tables, primary_keys=self.primary_keys, aux_state=seed_aux
             )
             for s in self.shapes
         }
         self._active_tx_id: str | None = None
         self._tx_buffer: list[Any] = []
+        self._savepoints: list[tuple[str, int]] = []
         self.last_boundary_clock: str | None = None
         self._sequence_clock: int = 0
+        self.events_processed: int = 0
+        self.repair_count: int = 0
+        self.invalidate_count: int = 0
+        self.noop_count: int = 0
 
     @property
     def aux(self) -> JoinAuxState:
@@ -2503,6 +2534,279 @@ class SharedJoinAuxPool:
         summed across all registered queries in this shared pool.
         """
         return self.aux_state._resident_multiplicity(relation, pk_val)
+
+    def register_shape(
+        self,
+        shape: MultiTableJoinShape,
+        tables: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        *,
+        cache: AggregateCache | None = None,
+        replace: bool = False,
+    ) -> AggregateCache:
+        """
+        Dynamically register (or replace when `replace=True`) a `MultiTableJoinShape`
+        into this `SharedJoinAuxPool`, synchronizing `self.aux_state` indices and
+        seeding `self.caches[shape.name]` from `cache`, `tables`, or resident
+        `self.aux_state.table_rows` when complete and un-evicted.
+        """
+        if shape.name in self.caches and not replace:
+            raise ValueError(f"Shape {shape.name!r} is already registered")
+
+        for j in shape.joins:
+            r_rel = normalize_relation(j.right_relation)
+            r_pk = self.primary_keys.get(
+                r_rel, self.aux_state.pk_col_for(r_rel)
+            ).lower()
+            if j.right_key.lower() != r_pk:
+                raise ValueError("Right join key must be the primary key")
+
+        prev_relations = set(self.aux_state.all_relations())
+        shape_list = list(self.shapes)
+        replaced = False
+        if replace:
+            for idx, existing in enumerate(shape_list):
+                if existing.name == shape.name:
+                    shape_list[idx] = shape
+                    replaced = True
+                    break
+        if not replaced:
+            shape_list.append(shape)
+        self.shapes = tuple(shape_list)
+        self.aux_state.shape = self.shapes[0]
+        self.aux_state.extra_shapes = self.shapes[1:]
+
+        for rel in shape.relations():
+            self.aux_state.primary_keys.setdefault(
+                rel, self.primary_keys.get(rel, "id").lower()
+            )
+            self.aux_state.table_rows.setdefault(rel, {})
+            self.aux_state.evicted_pks.setdefault(rel, set())
+            self.aux_state._row_last_access.setdefault(rel, {})
+            self.aux_state._row_access_freq.setdefault(rel, {})
+            self.aux_state._row_inserted_at.setdefault(rel, {})
+
+        for j in shape.joins:
+            l_rel = shape.qualifier_to_relation(j.left_qualifier)
+            l_key = j.left_key.lower()
+            fk_pair = (l_rel, l_key)
+            self.aux_state.evicted_fk_buckets.setdefault(fk_pair, set())
+            if fk_pair not in self.aux_state.fk_index:
+                bucket_map: dict[Any, set[Any]] = {}
+                self.aux_state.fk_index[fk_pair] = bucket_map
+                for pk_val, lower_row in self.aux_state.table_rows.get(
+                    l_rel, {}
+                ).items():
+                    raw_fk = lower_row.get(l_key)
+                    if raw_fk is not None:
+                        norm_fk = _normalize_group_atom(raw_fk)
+                        try:
+                            hash(norm_fk)
+                        except TypeError:
+                            continue
+                        if norm_fk in self.aux_state.evicted_fk_buckets[fk_pair]:
+                            continue
+                        pks = bucket_map.setdefault(norm_fk, set())
+                        if (
+                            self.aux_state.max_fk_fanout is not None
+                            and len(pks) >= self.aux_state.max_fk_fanout
+                            and pk_val not in pks
+                        ):
+                            self.aux_state.evict_fk_bucket(l_rel, l_key, norm_fk)
+                        else:
+                            pks.add(pk_val)
+                if self.aux_state.evicted_pks.get(l_rel):
+                    self.aux_state.evicted_fk_buckets[fk_pair].add("*")
+
+        if replaced:
+            active_fk_pairs = {
+                (s.qualifier_to_relation(j.left_qualifier), j.left_key.lower())
+                for s in self.shapes
+                for j in s.joins
+            }
+            for fk_pair in list(self.aux_state.fk_index.keys()):
+                if fk_pair not in active_fk_pairs:
+                    self.aux_state.fk_index.pop(fk_pair, None)
+            for fk_pair in list(self.aux_state.evicted_fk_buckets.keys()):
+                if fk_pair not in active_fk_pairs:
+                    self.aux_state.evicted_fk_buckets.pop(fk_pair, None)
+
+        norm_tables: dict[str, Sequence[Mapping[str, Any]]] = (
+            {normalize_relation(r): rows for r, rows in tables.items()}
+            if tables is not None
+            else {}
+        )
+        if tables is not None:
+            for rel, rows in norm_tables.items():
+                if rel not in self.aux_state.all_relations():
+                    continue
+                if rel not in prev_relations or (
+                    not self.aux_state.table_rows.get(rel)
+                    and not self.aux_state.evicted_pks.get(rel)
+                ):
+                    self._refresh_aux_relations(
+                        {rel: rows},
+                        preserve_telemetry=True,
+                        target_shapes=(shape,),
+                    )
+                else:
+                    pk_col = self.aux_state.pk_col_for(rel)
+                    res_map = self.aux_state.table_rows.get(rel, {})
+                    ev_pks = self.aux_state.evicted_pks.get(rel, set())
+                    seen_ev_pks: set[Any] = set()
+                    for r in rows:
+                        lower_r = {str(k).lower(): v for k, v in r.items()}
+                        if pk_col in lower_r and lower_r[pk_col] is not None:
+                            pk_val = _normalize_group_atom(lower_r[pk_col])
+                            if pk_val in res_map:
+                                merged = dict(lower_r)
+                                merged.update(res_map[pk_val])
+                                res_map[pk_val] = merged
+                                self.aux_state._index_row_fks(rel, pk_val, merged)
+                            elif pk_val in ev_pks:
+                                seen_ev_pks.add(pk_val)
+                                for child_rel, fk_col in self.aux_state.fk_index:
+                                    if child_rel == rel:
+                                        raw_fk = lower_r.get(fk_col)
+                                        if raw_fk is not None:
+                                            self.aux_state.evicted_fk_buckets.setdefault(
+                                                (child_rel, fk_col), set()
+                                            ).add(
+                                                _normalize_group_atom(raw_fk)
+                                            )
+                    if ev_pks and seen_ev_pks >= ev_pks:
+                        for child_rel, fk_col in self.aux_state.evicted_fk_buckets:
+                            if child_rel == rel:
+                                self.aux_state.evicted_fk_buckets[
+                                    (child_rel, fk_col)
+                                ].discard("*")
+
+        if cache is not None:
+            self.caches[shape.name] = cache
+            self.invalidated_queries.discard(shape.name)
+            return self.caches[shape.name]
+
+        if tables is not None and all(rel in norm_tables for rel in shape.relations()):
+            self.caches[shape.name] = rebuild_join_cache(
+                shape, norm_tables, primary_keys=self.primary_keys
+            )
+            self.invalidated_queries.discard(shape.name)
+            return self.caches[shape.name]
+
+        can_materialize_from_resident = not self.aux_state.tombstone_overflowed
+        if can_materialize_from_resident:
+            for rel in shape.relations():
+                if rel in norm_tables:
+                    continue
+                if rel not in prev_relations:
+                    can_materialize_from_resident = False
+                    break
+                if self.aux_state.evicted_pks.get(rel):
+                    can_materialize_from_resident = False
+                    break
+                if any(
+                    self.aux_state.evicted_fk_buckets.get((r, k))
+                    for (r, k) in self.aux_state.evicted_fk_buckets
+                    if r == rel
+                ):
+                    can_materialize_from_resident = False
+                    break
+                req_cols = shape.table_required_evidence(
+                    rel, pk_col=self.aux_state.pk_col_for(rel)
+                )
+                for row_dict in self.aux_state.table_rows.get(rel, {}).values():
+                    if not (req_cols <= row_dict.keys()):
+                        can_materialize_from_resident = False
+                        break
+                if not can_materialize_from_resident:
+                    break
+
+        if can_materialize_from_resident:
+            rel_tables: dict[str, Sequence[Mapping[str, Any]]] = {
+                r: (
+                    norm_tables[r]
+                    if r in norm_tables
+                    else list(self.aux_state.table_rows.get(r, {}).values())
+                )
+                for r in shape.relations()
+            }
+            self.caches[shape.name] = rebuild_join_cache(
+                shape,
+                rel_tables,
+                primary_keys=self.primary_keys,
+                aux_state=self.aux_state,
+            )
+            self.invalidated_queries.discard(shape.name)
+        else:
+            unseeded = AggregateCache()
+            unseeded._from_rows = False
+            self.caches[shape.name] = unseeded
+            self.invalidated_queries.add(shape.name)
+
+        return self.caches[shape.name]
+
+    def unregister_shape(
+        self,
+        shape_or_name: str | MultiTableJoinShape,
+        *,
+        prune_unused_relations: bool = True,
+    ) -> bool:
+        """
+        Unregister a shape from this `SharedJoinAuxPool`, pruning unused foreign-key
+        indices and optionally pruning resident rows of relations no longer referenced
+        by any remaining shape.
+        """
+        name = (
+            shape_or_name.name
+            if isinstance(shape_or_name, MultiTableJoinShape)
+            else str(shape_or_name)
+        )
+        if name not in self.caches:
+            return False
+        if len(self.shapes) <= 1:
+            raise ValueError(
+                "Cannot unregister the last remaining shape from SharedJoinAuxPool"
+            )
+
+        self.shapes = tuple(s for s in self.shapes if s.name != name)
+        self.caches.pop(name, None)
+        self.invalidated_queries.discard(name)
+        self.aux_state.shape = self.shapes[0]
+        self.aux_state.extra_shapes = self.shapes[1:]
+
+        active_fk_pairs = {
+            (s.qualifier_to_relation(j.left_qualifier), j.left_key.lower())
+            for s in self.shapes
+            for j in s.joins
+        }
+        for fk_pair in list(self.aux_state.fk_index.keys()):
+            if fk_pair not in active_fk_pairs:
+                self.aux_state.fk_index.pop(fk_pair, None)
+        for fk_pair in list(self.aux_state.evicted_fk_buckets.keys()):
+            if fk_pair not in active_fk_pairs:
+                self.aux_state.evicted_fk_buckets.pop(fk_pair, None)
+
+        if prune_unused_relations:
+            active_rels = self.aux_state.all_relations()
+            all_tracked_rels = (
+                set(self.aux_state.table_rows.keys())
+                | set(self.aux_state.evicted_pks.keys())
+                | set(self.aux_state._row_last_access.keys())
+                | set(self.aux_state._row_access_freq.keys())
+                | set(self.aux_state._row_inserted_at.keys())
+            )
+            for rel in all_tracked_rels:
+                if rel not in active_rels:
+                    self.aux_state.table_rows.pop(rel, None)
+                    self.aux_state.evicted_pks.pop(rel, None)
+                    self.aux_state._overflowed_relations.discard(rel)
+                    self.aux_state._row_last_access.pop(rel, None)
+                    self.aux_state._row_access_freq.pop(rel, None)
+                    self.aux_state._row_inserted_at.pop(rel, None)
+            self.aux_state.tombstone_overflowed = bool(
+                self.aux_state._overflowed_relations
+            )
+
+        return True
 
     def certify_all(self, event: WriteEvent) -> dict[str, Decision]:
         """Certify `event` against all registered queries without mutating state."""
@@ -2548,6 +2852,7 @@ class SharedJoinAuxPool:
         query's `AggregateCache` using pre-mutation shared auxiliary state, and
         then mutate the shared `JoinAuxState` once.
         """
+        self.events_processed += 1
         decisions = self.certify_all(event)
         event_rel = normalize_relation(event.relation)
         old_map = {str(k).lower(): v for k, v in (event.old or {}).items()}
@@ -2564,7 +2869,9 @@ class SharedJoinAuxPool:
             if dec.kind == DecisionKind.INVALIDATE:
                 self.invalidated_queries.add(s.name)
                 any_invalidated = True
+                self.invalidate_count += 1
             elif dec.kind == DecisionKind.PRESERVE:
+                self.noop_count += 1
                 if event_rel in s.relations():
                     if dec.reason == "disjoint_columns":
                         any_disjoint_preserve = True
@@ -2578,6 +2885,7 @@ class SharedJoinAuxPool:
                     decisions[s.name] = inv_dec
                     self.invalidated_queries.add(s.name)
                     any_invalidated = True
+                    self.invalidate_count += 1
                     continue
                 try:
                     precomputed = getattr(dec.certificate, "_precomputed_deltas", None)
@@ -2599,6 +2907,7 @@ class SharedJoinAuxPool:
                         s, self.caches[s.name], old_contribs, new_contribs
                     )
                     any_full_mutation = True
+                    self.repair_count += 1
                 except _EvictedJoinKeyError:
                     inv_dec = Decision.invalidate(
                         "evicted_join_auxiliary_key", dec.certificate
@@ -2606,11 +2915,13 @@ class SharedJoinAuxPool:
                     decisions[s.name] = inv_dec
                     self.invalidated_queries.add(s.name)
                     any_invalidated = True
+                    self.invalidate_count += 1
                 except (TypeError, ValueError, InvalidOperation, ZeroDivisionError):
                     inv_dec = Decision.invalidate("repair_type_error", dec.certificate)
                     decisions[s.name] = inv_dec
                     self.invalidated_queries.add(s.name)
                     any_invalidated = True
+                    self.invalidate_count += 1
 
         if event_rel in self.aux_state.all_relations():
             pk_col = self.aux_state.pk_col_for(event_rel)
@@ -2631,51 +2942,244 @@ class SharedJoinAuxPool:
 
         return decisions
 
+    def _refresh_aux_relations(
+        self,
+        norm_tables: Mapping[str, Sequence[Mapping[str, Any]]],
+        *,
+        preserve_telemetry: bool = True,
+        target_shapes: Sequence[MultiTableJoinShape] | None = None,
+    ) -> None:
+        if not preserve_telemetry:
+            self.aux_state._access_clock = 0
+            self.aux_state._insertion_clock = 0
+            self.aux_state._decay_epochs = 0
+            self.aux_state._window_ratio = float(self.aux_state.window_ratio)
+            self.aux_state._window_ratio_history = [self.aux_state._window_ratio]
+            self.aux_state._hill_climb_dir = 1
+            self.aux_state._prev_epoch_score = 0.5
+            self.aux_state._epoch_recency_hits = 0
+            self.aux_state._epoch_main_hits = 0
+            self.aux_state._epoch_eviction_misses = 0
+            self.aux_state._adapt_epochs = 0
+            self.aux_state._cms = CountMinSketch(
+                width=self.aux_state.cms_width,
+                depth=self.aux_state.cms_depth,
+                reset_window=self.aux_state.lfu_decay_window or 64,
+                decay_factor=self.aux_state.lfu_decay_factor,
+            )
+            for r_k in norm_tables:
+                if r_k in self.aux_state._row_last_access:
+                    self.aux_state._row_last_access[r_k].clear()
+                if r_k in self.aux_state._row_access_freq:
+                    self.aux_state._row_access_freq[r_k].clear()
+                if r_k in self.aux_state._row_inserted_at:
+                    self.aux_state._row_inserted_at[r_k].clear()
+
+        managed_rels = self.aux_state.all_relations()
+        shapes_for_validation = tuple(target_shapes) if target_shapes else self.shapes
+        for rel, rows in norm_tables.items():
+            if rel not in managed_rels:
+                continue
+            pk_col = self.aux_state.pk_col_for(rel)
+            required = {pk_col}
+            join_key_cols = {pk_col}
+            for s_val in shapes_for_validation:
+                if rel in s_val.relations():
+                    required.update(s_val.table_required_evidence(rel, pk_col))
+                    for j in s_val.joins:
+                        if s_val.qualifier_to_relation(j.left_qualifier) == rel:
+                            join_key_cols.add(j.left_key.lower())
+                        if normalize_relation(j.right_relation) == rel:
+                            join_key_cols.add(j.right_key.lower())
+            seen_pks: set[Any] = set()
+            for row in rows:
+                lower = {str(k).lower(): v for k, v in row.items()}
+                if not required <= lower.keys() or lower.get(pk_col) is None:
+                    raise ValueError(f"Incomplete seed evidence for {rel}")
+                if any(
+                    isinstance(lower.get(col), (bool, float)) for col in join_key_cols
+                ):
+                    raise ValueError("Boolean and float join keys are unsupported")
+                pk = _normalize_group_atom(lower[pk_col])
+                try:
+                    if pk in seen_pks:
+                        raise ValueError(f"Duplicate primary key in seed for {rel}")
+                    seen_pks.add(pk)
+                except TypeError as exc:
+                    raise ValueError(f"Invalid primary key for {rel}") from exc
+
+        for rel, rows in norm_tables.items():
+            if rel not in managed_rels:
+                continue
+            pk_col = self.aux_state.pk_col_for(rel)
+            prior_rows = dict(self.aux_state.table_rows.get(rel, {}))
+            prior_evicted = set(self.aux_state.evicted_pks.get(rel, set()))
+            self.aux_state.table_rows[rel] = {}
+            self.aux_state.evicted_pks[rel] = set()
+            self.aux_state._overflowed_relations.discard(rel)
+            for child_rel, fk_col in list(self.aux_state.fk_index.keys()):
+                if child_rel == rel:
+                    self.aux_state.fk_index[(child_rel, fk_col)] = {}
+                    self.aux_state.evicted_fk_buckets[(child_rel, fk_col)] = set()
+            for dim_rel, join_col in list(self.aux_state.secondary_join_index.keys()):
+                if dim_rel == rel:
+                    self.aux_state.secondary_join_index[(dim_rel, join_col)] = {}
+
+            active_pks: set[Any] = set()
+            for r in rows:
+                lower_r = {str(k).lower(): v for k, v in r.items()}
+                pk_val = _normalize_group_atom(lower_r.get(pk_col))
+                active_pks.add(pk_val)
+                if pk_val in prior_rows:
+                    merged_r = dict(prior_rows[pk_val])
+                    merged_r.update(lower_r)
+                    lower_r = merged_r
+                self.aux_state.table_rows[rel][pk_val] = lower_r
+                self.aux_state._record_insertion(rel, pk_val)
+                self.aux_state._index_row_fks(rel, pk_val, lower_r)
+                if preserve_telemetry:
+                    if pk_val not in self.aux_state._row_access_freq.setdefault(
+                        rel, {}
+                    ):
+                        self.aux_state._row_access_freq[rel][pk_val] = (
+                            0 if pk_val in prior_evicted else 1
+                        )
+                    if pk_val not in self.aux_state._row_last_access.setdefault(
+                        rel, {}
+                    ):
+                        self.aux_state._row_last_access[rel][pk_val] = (
+                            0
+                            if pk_val in prior_evicted
+                            else self.aux_state._access_clock
+                        )
+                else:
+                    self.aux_state.record_access(rel, pk_val)
+
+            for telemetry_map in (
+                self.aux_state._row_last_access.get(rel, {}),
+                self.aux_state._row_access_freq.get(rel, {}),
+                self.aux_state._row_inserted_at.get(rel, {}),
+            ):
+                for stale_pk in list(telemetry_map.keys()):
+                    if stale_pk not in active_pks:
+                        telemetry_map.pop(stale_pk, None)
+
+        self.aux_state.tombstone_overflowed = bool(self.aux_state._overflowed_relations)
+        self.aux_state.is_invalidated = False
+        self.aux_state._enforce_capacity_bounds()
+
+    def rebuild_shape(
+        self,
+        shape_or_name: str | MultiTableJoinShape,
+        tables: Mapping[str, Sequence[Mapping[str, Any]]],
+        *,
+        preserve_telemetry: bool = True,
+    ) -> AggregateCache:
+        """
+        Rebuild a single target shape in this `SharedJoinAuxPool` from `tables`
+        (which may supply all pool relations or only `shape.relations()`),
+        refreshing `self.aux_state` for the supplied relations without clobbering
+        other relations' resident rows or other shapes' valid `AggregateCache` objects.
+        """
+        name = (
+            shape_or_name.name
+            if isinstance(shape_or_name, MultiTableJoinShape)
+            else str(shape_or_name)
+        )
+        if name not in self.caches:
+            raise KeyError(f"Unknown shape {name!r}")
+        self.rebuild(
+            tables,
+            preserve_telemetry=preserve_telemetry,
+            only_invalidated=False,
+            shape_names=(name,),
+        )
+        return self.caches[name]
+
     def rebuild(
         self,
         tables: Mapping[str, Sequence[Mapping[str, Any]]],
         *,
         preserve_telemetry: bool = True,
         only_invalidated: bool = False,
+        shape_names: Iterable[str] | None = None,
     ) -> None:
-        prior = self.aux_state if preserve_telemetry else None
-        invalidated_snapshot = set(self.invalidated_queries)
-        self.invalidated_queries.clear()
-        self.aux_state = JoinAuxState.from_tables(
-            self.shapes[0],
-            tables,
-            primary_keys=self.primary_keys,
-            eviction_policy=self.eviction_policy,
-            lfu_decay_window=self.lfu_decay_window,
-            lfu_decay_factor=self.lfu_decay_factor,
-            window_ratio=self.window_ratio,
-            adapt_epoch_size=self.adapt_epoch_size,
-            extra_shapes=self.shapes[1:],
-            max_total_rows=self.max_total_rows,
-            max_rows_per_table=self.max_rows_per_table,
-            max_fk_fanout=self.max_fk_fanout,
-            max_tombstones=self.max_tombstones,
-            prior_state=prior,
-        )
-        seed_aux = (
-            self.aux_state
-            if (
-                not self.aux_state.tombstone_overflowed
-                and all(not s for s in self.aux_state.evicted_pks.values())
-                and all(not s for s in self.aux_state.evicted_fk_buckets.values())
-            )
-            else JoinAuxState.from_tables(
+        if not preserve_telemetry:
+            self.events_processed = 0
+            self.repair_count = 0
+            self.invalidate_count = 0
+            self.noop_count = 0
+
+        if not only_invalidated and shape_names is None:
+            prior = self.aux_state if preserve_telemetry else None
+            self.invalidated_queries.clear()
+            self.aux_state = JoinAuxState.from_tables(
                 self.shapes[0],
                 tables,
                 primary_keys=self.primary_keys,
+                eviction_policy=self.eviction_policy,
+                lfu_decay_window=self.lfu_decay_window,
+                lfu_decay_factor=self.lfu_decay_factor,
+                window_ratio=self.window_ratio,
+                adapt_epoch_size=self.adapt_epoch_size,
                 extra_shapes=self.shapes[1:],
+                max_total_rows=self.max_total_rows,
+                max_rows_per_table=self.max_rows_per_table,
+                max_fk_fanout=self.max_fk_fanout,
+                max_tombstones=self.max_tombstones,
+                prior_state=prior,
             )
-        )
-        for s in self.shapes:
-            if not only_invalidated or s.name in invalidated_snapshot:
+            seed_aux = (
+                self.aux_state
+                if (
+                    not self.aux_state.tombstone_overflowed
+                    and all(not s for s in self.aux_state.evicted_pks.values())
+                    and all(not s for s in self.aux_state.evicted_fk_buckets.values())
+                )
+                else JoinAuxState.from_tables(
+                    self.shapes[0],
+                    tables,
+                    primary_keys=self.primary_keys,
+                    extra_shapes=self.shapes[1:],
+                )
+            )
+            for s in self.shapes:
                 self.caches[s.name] = rebuild_join_cache(
                     s, tables, primary_keys=self.primary_keys, aux_state=seed_aux
                 )
+            return
+
+        target_names: set[str] = set()
+        if only_invalidated:
+            target_names.update(self.invalidated_queries)
+        if shape_names is not None:
+            for sn in shape_names:
+                if sn not in self.caches:
+                    raise KeyError(f"Unknown shape {sn!r}")
+                target_names.add(sn)
+        if not target_names:
+            return
+
+        target_shapes = [s for s in self.shapes if s.name in target_names]
+        norm_tables = {normalize_relation(r): rows for r, rows in tables.items()}
+        self._refresh_aux_relations(
+            norm_tables,
+            preserve_telemetry=preserve_telemetry,
+            target_shapes=target_shapes,
+        )
+        for s in target_shapes:
+            merged_tables: dict[str, Sequence[Mapping[str, Any]]] = {
+                r: (
+                    norm_tables[r]
+                    if r in norm_tables
+                    else list(self.aux_state.table_rows.get(r, {}).values())
+                )
+                for r in s.relations()
+            }
+            self.caches[s.name] = rebuild_join_cache(
+                s, merged_tables, primary_keys=self.primary_keys
+            )
+            self.invalidated_queries.discard(s.name)
 
     def _advance_boundary_clock(self, candidate: str | None = None) -> str:
         self._sequence_clock += 1
@@ -2721,31 +3225,165 @@ class SharedJoinAuxPool:
         ) = None,
         toast_placeholder: str = "__debezium_unavailable_value",
         numeric_cols: Iterable[str] = (),
+        complete_relations: Iterable[str] = (),
         strict_transactions: bool = False,
     ) -> dict[str, list[Decision]]:
         """
-        Ingest a single WAL/CDC record (`BEGIN`, `COMMIT`, `ROLLBACK`, `DATA`,
-        or `SCHEMA_CHANGE`) across all concurrent `MultiTableJoinShape` queries
-        sharing this `SharedJoinAuxPool`.
+        Ingest a single WAL/CDC record (`BEGIN`, `COMMIT`, `ROLLBACK`,
+        `SAVEPOINT`, `ROLLBACK_TO_SAVEPOINT`, `RELEASE_SAVEPOINT`, `DATA`,
+        or `SCHEMA_CHANGE`) or `wal2json` v1 transaction batch across all
+        concurrent `MultiTableJoinShape` queries sharing this `SharedJoinAuxPool`.
 
-        While inside an open `BEGIN ...` transaction, DML records are buffered
-        until `COMMIT` (or discarded on `ROLLBACK`). On `COMMIT`, buffered
-        events are certified and applied in order across all queries in the pool,
-        and if any query was invalidated during the transaction, `on_invalidate`
-        is invoked once at the transaction boundary with `only_invalidated=True`
-        so queries that repaired in place retain their cached aggregates.
+        While inside an open `BEGIN ...` transaction, DML records and savepoints
+        are buffered until `COMMIT` (or discarded on `ROLLBACK` / sliced on
+        `ROLLBACK_TO_SAVEPOINT`). On `COMMIT`, buffered events are certified and
+        applied in order across all queries in the pool, and if any query was
+        invalidated during the transaction, `on_invalidate` is invoked once at
+        the transaction boundary with `only_invalidated=True` so queries that
+        repaired in place retain their cached aggregates.
         """
-        from smplcache.debezium import parse_wal_record
+        from smplcache.debezium import (
+            PostgresLogicalStreamDecoder,
+            WalParsedRecord,
+            parse_wal_record,
+        )
+
+        if isinstance(payload, Mapping):
+            body: Mapping[str, Any] = (
+                payload["payload"]
+                if isinstance(payload.get("payload"), Mapping)
+                else payload
+            )
+            if "change" in body and isinstance(body.get("change"), list):
+                batch_tx_id = (
+                    str(body.get("xid"))
+                    if body.get("xid") is not None
+                    else (
+                        str(body.get("txId"))
+                        if body.get("txId") is not None
+                        else (
+                            str(body.get("id")) if body.get("id") is not None else None
+                        )
+                    )
+                )
+                raw_batch_lsn = body.get("nextlsn", body.get("lsn", batch_tx_id))
+                batch_lsn = (
+                    str(raw_batch_lsn)
+                    if raw_batch_lsn is not None and str(raw_batch_lsn) != ""
+                    else None
+                )
+                decoder = PostgresLogicalStreamDecoder(
+                    target_schema="",
+                    complete_relations=complete_relations,
+                    numeric_cols=numeric_cols,
+                )
+                events = decoder.decode_wal2json_payload(
+                    dict(body),
+                    complete_relations=complete_relations,
+                    numeric_cols=numeric_cols,
+                    toast_placeholder=toast_placeholder,
+                )
+                parsed_records = [
+                    WalParsedRecord(
+                        record_kind="DATA",
+                        tx_id=batch_tx_id,
+                        event=evt,
+                        relation=normalize_relation(evt.relation),
+                        lsn=evt.boundary_clock or batch_lsn,
+                    )
+                    for evt in events
+                ]
+                if self._active_tx_id is not None:
+                    if (
+                        batch_tx_id is not None
+                        and self._active_tx_id != "__anonymous_tx__"
+                        and batch_tx_id != self._active_tx_id
+                    ):
+                        self._tx_buffer.clear()
+                        self._savepoints.clear()
+                        self._active_tx_id = None
+                        out = self._make_pool_tx_decisions(
+                            DecisionKind.INVALIDATE,
+                            "transaction_boundary_violation",
+                            batch_tx_id,
+                            batch_lsn,
+                        )
+                        if on_invalidate is not None:
+                            self.rebuild(
+                                on_invalidate(),
+                                preserve_telemetry=True,
+                                only_invalidated=True,
+                            )
+                        return out
+                    self._tx_buffer.extend(parsed_records)
+                    return {s.name: [] for s in self.shapes}
+
+                if strict_transactions and batch_tx_id is None and batch_lsn is None:
+                    out = self._make_pool_tx_decisions(
+                        DecisionKind.INVALIDATE,
+                        "transaction_boundary_violation",
+                        batch_tx_id,
+                        batch_lsn,
+                    )
+                    if on_invalidate is not None:
+                        self.rebuild(
+                            on_invalidate(),
+                            preserve_telemetry=True,
+                            only_invalidated=True,
+                        )
+                    return out
+
+                if not parsed_records:
+                    return self._make_pool_tx_decisions(
+                        DecisionKind.PRESERVE,
+                        "empty_transaction",
+                        batch_tx_id,
+                        batch_lsn,
+                    )
+
+                batch_decs: dict[str, list[Decision]] = {
+                    s.name: [] for s in self.shapes
+                }
+                for item in parsed_records:
+                    assert item.event is not None
+                    item_clock = self._advance_boundary_clock(
+                        item.lsn
+                        or item.event.boundary_clock
+                        or (
+                            str(item.event.event_id)
+                            if item.event.event_id is not None
+                            else None
+                        )
+                        or item.tx_id
+                    )
+                    step_decs = self.process_event(item.event, on_invalidate=None)
+                    for s_name, d in step_decs.items():
+                        d.certificate.boundary_clock = item_clock
+                        batch_decs[s_name].append(d)
+
+                if batch_lsn is not None:
+                    b_clock = self._advance_boundary_clock(batch_lsn)
+                    for s_name, d_list in batch_decs.items():
+                        if d_list:
+                            d_list[-1].certificate.boundary_clock = b_clock
+
+                if self.invalidated_queries and on_invalidate is not None:
+                    self.rebuild(
+                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
+                    )
+                return batch_decs
 
         rec = parse_wal_record(
             payload,
             toast_placeholder=toast_placeholder,
             numeric_cols=numeric_cols,
+            complete_relations=complete_relations,
         )
 
         if rec.record_kind == "BEGIN":
             if self._active_tx_id is not None:
                 self._tx_buffer.clear()
+                self._savepoints.clear()
                 self._active_tx_id = None
                 out = self._make_pool_tx_decisions(
                     DecisionKind.INVALIDATE,
@@ -2761,6 +3399,78 @@ class SharedJoinAuxPool:
             self._advance_boundary_clock(rec.lsn or rec.tx_id)
             self._active_tx_id = rec.tx_id or "__anonymous_tx__"
             self._tx_buffer = []
+            self._savepoints = []
+            return {s.name: [] for s in self.shapes}
+
+        if rec.record_kind in (
+            "SAVEPOINT",
+            "ROLLBACK_TO_SAVEPOINT",
+            "RELEASE_SAVEPOINT",
+        ):
+            if self._active_tx_id is None or (
+                rec.tx_id is not None
+                and self._active_tx_id != "__anonymous_tx__"
+                and rec.tx_id != self._active_tx_id
+            ):
+                self._tx_buffer.clear()
+                self._savepoints.clear()
+                self._active_tx_id = None
+                out = self._make_pool_tx_decisions(
+                    DecisionKind.INVALIDATE,
+                    "transaction_boundary_violation",
+                    rec.tx_id,
+                    rec.lsn,
+                )
+                if on_invalidate is not None:
+                    self.rebuild(
+                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
+                    )
+                return out
+
+            sp_target = rec.savepoint_name or "__default_sp__"
+            if rec.record_kind == "SAVEPOINT":
+                self._savepoints.append((sp_target, len(self._tx_buffer)))
+                if rec.lsn is not None:
+                    self._advance_boundary_clock(rec.lsn)
+                return {s.name: [] for s in self.shapes}
+
+            found_idx: int | None = None
+            for idx in range(len(self._savepoints) - 1, -1, -1):
+                if self._savepoints[idx][0] == sp_target:
+                    found_idx = idx
+                    break
+
+            if found_idx is None:
+                self._tx_buffer.clear()
+                self._savepoints.clear()
+                self._active_tx_id = None
+                out = self._make_pool_tx_decisions(
+                    DecisionKind.INVALIDATE,
+                    "transaction_boundary_violation",
+                    rec.tx_id,
+                    rec.lsn,
+                )
+                if on_invalidate is not None:
+                    self.rebuild(
+                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
+                    )
+                return out
+
+            if rec.record_kind == "ROLLBACK_TO_SAVEPOINT":
+                _, saved_len = self._savepoints[found_idx]
+                self._tx_buffer = self._tx_buffer[:saved_len]
+                self._savepoints = self._savepoints[: found_idx + 1]
+                return self._make_pool_tx_decisions(
+                    DecisionKind.PRESERVE,
+                    "savepoint_rollback",
+                    rec.tx_id,
+                    rec.lsn,
+                )
+
+            # RELEASE_SAVEPOINT
+            self._savepoints = self._savepoints[:found_idx]
+            if rec.lsn is not None:
+                self._advance_boundary_clock(rec.lsn)
             return {s.name: [] for s in self.shapes}
 
         if rec.record_kind == "ROLLBACK":
@@ -2791,6 +3501,7 @@ class SharedJoinAuxPool:
                 and rec.tx_id != self._active_tx_id
             ):
                 self._tx_buffer.clear()
+                self._savepoints.clear()
                 self._active_tx_id = None
                 out = self._make_pool_tx_decisions(
                     DecisionKind.INVALIDATE,
@@ -2804,6 +3515,7 @@ class SharedJoinAuxPool:
                     )
                 return out
             self._tx_buffer.clear()
+            self._savepoints.clear()
             self._active_tx_id = None
             return self._make_pool_tx_decisions(
                 DecisionKind.PRESERVE,
@@ -2826,6 +3538,7 @@ class SharedJoinAuxPool:
                 )
             ):
                 self._tx_buffer.clear()
+                self._savepoints.clear()
                 self._active_tx_id = None
                 out = self._make_pool_tx_decisions(
                     DecisionKind.INVALIDATE,
@@ -2841,6 +3554,7 @@ class SharedJoinAuxPool:
 
             buffered = list(self._tx_buffer)
             self._tx_buffer.clear()
+            self._savepoints.clear()
             self._active_tx_id = None
 
             if not buffered:
@@ -2893,6 +3607,7 @@ class SharedJoinAuxPool:
                 and rec.tx_id != self._active_tx_id
             ):
                 self._tx_buffer.clear()
+                self._savepoints.clear()
                 self._active_tx_id = None
                 out = self._make_pool_tx_decisions(
                     DecisionKind.INVALIDATE,
@@ -2950,6 +3665,7 @@ class SharedJoinAuxPool:
             return {s.name: [] for s in self.shapes}
         dangling_tx = self._active_tx_id
         self._tx_buffer.clear()
+        self._savepoints.clear()
         self._active_tx_id = None
         if strict_transactions:
             out = self._make_pool_tx_decisions(

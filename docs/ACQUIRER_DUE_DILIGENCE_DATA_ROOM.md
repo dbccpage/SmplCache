@@ -16,7 +16,7 @@
    - `REPAIR` (`FIX IN PLACE` — `0` DB queries, exact additive or bounded-window group update), or
    - `INVALIDATE` (`REREAD` — fail-closed cache invalidation when required evidence is missing or evicted).
 2. **Relational Normalization & Schema Lift Engine (`smplcache.normal_forms`, `smplcache.tuning`, `smplcache.cli`)**:
-   Computes exact functional dependency closures ($X^+$), canonical minimal covers, candidate keys, normal-form classifications (`1NF`/`2NF`/`3NF`/`EKNF`/`BCNF`), Bernstein 3NF synthesis, Tsou-Fischer BCNF decomposition, Tableau Chase losslessness verification (with concrete spurious-row counterexample generation), and topologically sorted PostgreSQL 16 / SQL Server 2022 migration DDL.
+   Computes exact functional dependency closures ($X^+$), canonical minimal covers, candidate keys, normal-form classifications (`1NF`/`2NF`/`3NF`/`EKNF`/`BCNF`), Bernstein 3NF synthesis, Tsou-Fischer BCNF decomposition, Tableau Chase losslessness verification (with concrete spurious-row counterexample generation), and topologically sorted PostgreSQL 16 / MySQL 8.4 / SQL Server 2022 migration DDL.
 
 ---
 
@@ -53,7 +53,7 @@ python -m mypy smplcache demo
 # 2. Full unit, regression, property-based (Hypothesis), CLI, substrate, and demo acceptance suite
 python -m pytest -q
 
-# 3. Live containerized database verification (PostgreSQL 16, SQL Server 2022, MongoDB 7)
+# 3. Live containerized database verification (PostgreSQL 16 + wal2json, MySQL 8.4, SQL Server 2022, Redis 7, MongoDB 7)
 REQUIRE_LIVE_DB_TESTS=1 python -m pytest tests/test_live_containers.py -v
 ```
 
@@ -65,7 +65,7 @@ REQUIRE_LIVE_DB_TESTS=1 python -m pytest tests/test_live_containers.py -v
 - **`tests/test_normal_forms_integration.py`**: Functional dependency closure, minimal cover, candidate keys, 1NF/2NF/3NF/EKNF/BCNF classification, Bernstein 3NF synthesis, Tsou-Fischer BCNF decomposition, Tableau Chase losslessness and lossy counterexample generation, `SortedMultisetExtremumCache`, and `detect_fd_redundant_group_cols`.
 - **`tests/test_cli_doctor_and_normalize.py`**: CLI `report`, `report --topomap`, `doctor`, `compare`, `normalize`, `extract`, `certify`, `stream`, `tune`, and `audit-cdc` across text, Markdown, and JSON outputs, plus Data Room parity and Claim Hygiene checks.
 - **`tests/test_substrate_cold_rebuild.py`**: End-to-end `KEEP` -> `FIX IN PLACE` -> `REREAD` cold rebuild via `ColdRebuildSubstrate` (`sqlite3` and `duckdb`) -> `FIX IN PLACE`.
-- **`tests/test_live_containers.py`**: Live execution of generated 3NF/BCNF DDL and incremental CDC maintenance against containerized PostgreSQL 16, SQL Server 2022, and MongoDB 7 in GitHub Actions.
+- **`tests/test_live_containers.py`**: Live execution of generated 3NF/BCNF DDL, logical replication slot reconnects (`wal_level=logical` + `wal2json`), OS `SIGKILL` crash recovery, and incremental CDC maintenance against containerized PostgreSQL 16, MySQL 8.4, SQL Server 2022, Redis 7, and MongoDB 7 in GitHub Actions.
 
 ---
 
@@ -74,7 +74,7 @@ REQUIRE_LIVE_DB_TESTS=1 python -m pytest tests/test_live_containers.py -v
 1. **What this artifact supports:**
    - Deterministic `PRESERVE` / `REPAIR` / `INVALIDATE` classification and exact integer/Decimal/tuple group maintenance (`SUM`, `COUNT`, `AVG`) plus bounded-window `MIN`/`MAX` maintenance (`SortedMultisetExtremumCache`) for the admitted single-block SQL fragment (`SELECT ... FROM ... [INNER | LEFT JOIN] ... WHERE ... GROUP BY`).
    - Exact functional dependency closure, minimal cover, candidate key enumeration, 3NF synthesis, BCNF decomposition, and Tableau Chase losslessness checking on finite declared schemas.
-   - End-to-end verification against SQLite, DuckDB, PostgreSQL 16, SQL Server 2022, and MongoDB 7 in automated CI.
+   - End-to-end verification against SQLite, DuckDB, PostgreSQL 16 (`wal_level=logical` + `wal2json`), MySQL 8.4, SQL Server 2022, Redis 7, and MongoDB 7 in automated CI.
 2. **What this artifact does not support:**
    - Arbitrary SQL queries outside the admitted allowlist (`RIGHT/FULL OUTER JOIN`, `HAVING`, window functions, subqueries, recursive CTEs, or cyclic join hypergraphs).
    - Automatic discovery of functional dependencies from unvalidated raw data without declared schema rules.

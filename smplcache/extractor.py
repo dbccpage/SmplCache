@@ -22,6 +22,11 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 from smplcache.join import JoinClause, JoinType, MultiTableJoinShape
+from smplcache.normal_forms import (
+    ForeignKeySpec,
+    extract_schema_foreign_keys,
+    extract_schema_primary_keys,
+)
 from smplcache.smplcache import AggFn, Predicate, QueryShape, normalize_relation
 
 ALLOWED_AST_NODE_TYPES = {
@@ -459,6 +464,8 @@ def parse_join_sql(
     name: str = "extracted_join_shape",
     security_cols: Iterable[tuple[str, str]] = (),
     primary_keys: Mapping[str, str] | None = None,
+    ddl_sql: str | None = None,
+    foreign_keys: Iterable[ForeignKeySpec] | None = None,
 ) -> JoinExtractorResult:
     """
     AST allowlist extractor for Upgrade 3 foreign-key `INNER JOIN` and `LEFT JOIN`
@@ -466,9 +473,10 @@ def parse_join_sql(
     and `ON left.col = right.col` equijoin predicates.
 
     Each right join key must be the declared primary key. The default is `id`;
-    pass `primary_keys` for other names and use the same mapping when seeding.
-    This function does not inspect the database schema: callers must supply
-    accurate primary-key metadata.
+    pass `primary_keys` or `ddl_sql` for other names and use the same mapping
+    when seeding. When `ddl_sql` or `foreign_keys` is supplied with foreign-key
+    constraints, each join predicate is also checked against the declared
+    `ForeignKeySpec` metadata.
     """
     if not sql or not isinstance(sql, str) or not sql.strip():
         return JoinExtractorResult(False, reason="EmptyStatement")
@@ -476,9 +484,10 @@ def parse_join_sql(
     if _has_sql_comment_outside_strings(sql):
         return JoinExtractorResult(False, reason="Comment")
 
+    read_dialect = "tsql" if dialect.lower() == "mssql" else dialect
     try:
         statements = sqlglot.parse(
-            sql, read=dialect, error_level=sqlglot.ErrorLevel.RAISE
+            sql, read=read_dialect, error_level=sqlglot.ErrorLevel.RAISE
         )
     except SqlglotError as exc:
         return JoinExtractorResult(False, reason=f"ParseError: {exc}")
@@ -548,13 +557,41 @@ def parse_join_sql(
         else:
             return JoinExtractorResult(False, reason=type(base_alias_node).__name__)
 
+    base_full_rel = f"{base_node.db.lower()}.{base_rel}" if base_node.db else base_rel
     base_canonical_qual = base_alias or base_rel
     qualifier_to_canonical: dict[str, str] = {
         base_rel: base_canonical_qual,
         base_canonical_qual: base_canonical_qual,
     }
+    canonical_to_relation: dict[str, str] = {
+        base_canonical_qual: base_full_rel,
+        base_rel: base_full_rel,
+    }
     used_canonical_quals: set[str] = {base_canonical_qual}
     used_relations: set[str] = {base_rel}
+
+    def _rel_matches(a: str, b: str) -> bool:
+        na = normalize_relation(a)
+        nb = normalize_relation(b)
+        if na == nb:
+            return True
+        if ("." not in na or "." not in nb) and na.split(".")[-1] == nb.split(".")[-1]:
+            return True
+        return False
+
+    ddl_pks = extract_schema_primary_keys(ddl_sql, dialect=dialect) if ddl_sql else {}
+    ddl_fks = (
+        list(extract_schema_foreign_keys(ddl_sql, dialect=dialect)) if ddl_sql else []
+    )
+    eff_fks: list[ForeignKeySpec] = ddl_fks + list(foreign_keys or ())
+    pk_map: dict[str, str] = dict(ddl_pks)
+    for fk in eff_fks:
+        if len(fk.parent_columns) == 1:
+            pk_map.setdefault(
+                normalize_relation(fk.parent_table), fk.parent_columns[0].lower()
+            )
+    for k, v in (primary_keys or {}).items():
+        pk_map[normalize_relation(k)] = v.lower()
 
     raw_joins = stmt.args.get("joins")
     if not raw_joins or not isinstance(raw_joins, list):
@@ -666,11 +703,39 @@ def parse_join_sql(
             return JoinExtractorResult(False, reason="UnresolvedJoinQualifiers")
 
         right_relation = f"{r_node.db.lower()}.{r_rel}" if r_node.db else r_rel
-        pk_map = {
-            normalize_relation(k): v.lower() for k, v in (primary_keys or {}).items()
-        }
-        if resolved_right_key != pk_map.get(normalize_relation(right_relation), "id"):
+        norm_right_rel = normalize_relation(right_relation)
+        expected_pk = pk_map.get(norm_right_rel)
+        if expected_pk is None:
+            for pk_tbl, pk_col in pk_map.items():
+                if _rel_matches(pk_tbl, norm_right_rel):
+                    expected_pk = pk_col
+                    break
+        if resolved_right_key != (expected_pk or "id"):
             return JoinExtractorResult(False, reason="RightJoinKeyNotPrimaryKey")
+
+        if eff_fks or foreign_keys is not None:
+            left_rel = normalize_relation(
+                canonical_to_relation.get(resolved_left_qual, resolved_left_qual)
+            )
+            fk_matched = any(
+                (
+                    _rel_matches(fk.child_table, left_rel)
+                    and _rel_matches(fk.parent_table, norm_right_rel)
+                    and tuple(c.lower() for c in fk.columns) == (resolved_left_key,)
+                    and tuple(c.lower() for c in fk.parent_columns)
+                    == (resolved_right_key,)
+                )
+                or (
+                    _rel_matches(fk.parent_table, left_rel)
+                    and _rel_matches(fk.child_table, norm_right_rel)
+                    and tuple(c.lower() for c in fk.parent_columns)
+                    == (resolved_left_key,)
+                    and tuple(c.lower() for c in fk.columns) == (resolved_right_key,)
+                )
+                for fk in eff_fks
+            )
+            if not fk_matched:
+                return JoinExtractorResult(False, reason="UndeclaredForeignKeyJoin")
 
         join_clauses.append(
             JoinClause(
@@ -685,6 +750,8 @@ def parse_join_sql(
         used_canonical_quals.add(r_canonical_qual)
         used_relations.add(r_rel)
         qualifier_to_canonical[r_canonical_qual] = r_canonical_qual
+        canonical_to_relation[r_canonical_qual] = right_relation
+        canonical_to_relation[r_rel] = right_relation
         if r_rel not in qualifier_to_canonical:
             qualifier_to_canonical[r_rel] = r_canonical_qual
 

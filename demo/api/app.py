@@ -8,6 +8,7 @@ and serving the compiled frontend bundle.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 import ipaddress
 import os
 from pathlib import Path
@@ -16,7 +17,12 @@ import time
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -36,12 +42,25 @@ from smplcache.normal_forms import (
     classify_normal_form,
     decompose_bcnf,
     detect_fd_redundant_group_cols,
+    extract_schema_foreign_keys,
+    extract_schema_primary_keys,
     generate_sql_ddl,
     minimal_cover,
     synthesize_3nf,
     tableau_chase,
 )
 from smplcache.smplcache import normalize_relation
+from smplcache.tuning import vendored_engine_sha256
+from smplcache.tuning.experiments import (
+    HAS_NUMPY,
+    generate_day,
+    run_baselines,
+    run_e1,
+    run_e2,
+    run_e3,
+    run_e4,
+    run_e5,
+)
 
 MAX_REQUEST_BODY_BYTES = 16 * 1024
 MAX_CONCURRENT_RUNS = 8
@@ -109,7 +128,7 @@ class NormalizeRequestPayload(BaseModel):
     preset_id: Literal["orders_2nf_lift", "supplier_bcnf_split", "custom"] = (
         "orders_2nf_lift"
     )
-    dialect: Literal["postgres", "mssql"] = "postgres"
+    dialect: Literal["postgres", "mssql", "mysql"] = "postgres"
     relation_name: str = Field(default="orders_denorm", min_length=1, max_length=64)
     attributes: list[str] = Field(default_factory=list, max_length=24)
     functional_dependencies: list[str] = Field(default_factory=list, max_length=32)
@@ -133,6 +152,20 @@ def _execute_normalize(payload: NormalizeRequestPayload) -> dict[str, Any]:
         raw_fds = list(payload.functional_dependencies)
         query_sql = payload.query_sql
         lossy_split = payload.lossy_split
+
+    for raw_fd in raw_fds:
+        if isinstance(raw_fd, str) and raw_fd.strip():
+            if "->" not in raw_fd:
+                raise ValueError(
+                    f"Invalid functional dependency {raw_fd!r}: must contain '->'."
+                )
+            lhs_part, rhs_part = raw_fd.split("->", 1)
+            lhs_cols = [c.strip() for c in lhs_part.split(",") if c.strip()]
+            rhs_cols = [c.strip() for c in rhs_part.split(",") if c.strip()]
+            if not lhs_cols or not rhs_cols:
+                raise ValueError(
+                    f"Invalid functional dependency {raw_fd!r}: determinant and dependent must be non-empty."
+                )
 
     fds = _parse_fds_from_raw(raw_fds)
     attr_set = {a.strip().lower() for a in raw_attrs if a.strip()}
@@ -223,6 +256,13 @@ def _execute_normalize(payload: NormalizeRequestPayload) -> dict[str, Any]:
             "chase_steps": len(chase_3nf.steps),
             "counterexample": chase_3nf.counterexample,
             "ddl": ddl_3nf,
+            "primary_keys": extract_schema_primary_keys(
+                ddl_3nf, dialect=payload.dialect
+            ),
+            "foreign_keys": [
+                asdict(fk)
+                for fk in extract_schema_foreign_keys(ddl_3nf, dialect=payload.dialect)
+            ],
         },
         "decomposition_bcnf": {
             "tables": [
@@ -239,10 +279,113 @@ def _execute_normalize(payload: NormalizeRequestPayload) -> dict[str, Any]:
             "chase_steps": len(chase_bcnf.steps),
             "counterexample": chase_bcnf.counterexample,
             "ddl": ddl_bcnf,
+            "primary_keys": extract_schema_primary_keys(
+                ddl_bcnf, dialect=payload.dialect
+            ),
+            "foreign_keys": [
+                asdict(fk)
+                for fk in extract_schema_foreign_keys(ddl_bcnf, dialect=payload.dialect)
+            ],
         },
         "lossy_comparison": lossy_chase_info,
         "doctor": doctor_info,
     }
+
+
+class TuningRequestPayload(BaseModel):
+    """
+    Bounded request payload for `POST /api/tuning` and `POST /api/tune`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int = Field(default=1, ge=1, le=999999)
+    writes: int = Field(default=200, ge=20, le=2000)
+    sections: list[Literal["baselines", "e1", "e2", "e3", "e4", "e5"]] = Field(
+        default=["baselines", "e4", "e5"], max_length=6
+    )
+    min_max_window_k: int = Field(default=16, ge=1, le=256)
+    ddl_sql: str | None = Field(default=None, max_length=8192)
+
+
+def _execute_tuning(payload: TuningRequestPayload) -> dict[str, Any]:
+    wanted = set(payload.sections or ["baselines", "e4", "e5"])
+    rows_per_tbl = min(100, max(20, payload.writes // 2))
+    day = generate_day(
+        seed=payload.seed,
+        writes=payload.writes,
+        rows_per_table=rows_per_tbl,
+    )
+    base = run_baselines(day)
+    plain = base.pop("_plain")
+
+    sections_out: dict[str, Any] = {}
+    total_oracle_mismatches = int(plain.oracle_mismatches)
+    all_receipt_chains_intact = True
+
+    if "baselines" in wanted:
+        sections_out["baselines"] = base
+    if "e1" in wanted and HAS_NUMPY:
+        e1_res = run_e1(day, plain, window_ops=max(50, payload.writes // 2))
+        sections_out["e1"] = e1_res
+        all_receipt_chains_intact = all_receipt_chains_intact and bool(
+            e1_res.get("receipt_chain_intact", True)
+        )
+        total_oracle_mismatches += sum(
+            int(r.get("oracle_mismatches", 0)) for r in e1_res.get("static_rows", [])
+        )
+    if "e2" in wanted:
+        e2_res = run_e2(day, budget=6)
+        sections_out["e2"] = e2_res
+        all_receipt_chains_intact = all_receipt_chains_intact and bool(
+            e2_res.get("receipt_chain_intact", True)
+        )
+        total_oracle_mismatches += sum(
+            int(r.get("oracle_mismatches", 0)) for r in e2_res.get("rows", [])
+        )
+    if "e3" in wanted:
+        e3_res = run_e3(day, cap=5)
+        sections_out["e3"] = e3_res
+        all_receipt_chains_intact = all_receipt_chains_intact and bool(
+            e3_res.get("receipt_chain_intact", True)
+        )
+        total_oracle_mismatches += sum(
+            int(r.get("oracle_mismatches", 0)) for r in e3_res.get("rows", [])
+        )
+    if "e4" in wanted:
+        e4_res = run_e4(day, plain, min_max_window_k=payload.min_max_window_k)
+        sections_out["e4"] = e4_res
+        all_receipt_chains_intact = all_receipt_chains_intact and bool(
+            e4_res.get("receipt_chain_intact", True)
+        )
+        for sug in e4_res.get("suggestions", []):
+            ev = sug.get("verdict", {}).get("evidence", {})
+            total_oracle_mismatches += int(ev.get("oracle_mismatches", 0))
+    if "e5" in wanted:
+        sections_out["e5"] = run_e5(day, plain, cap=5)
+
+    ddl_meta: dict[str, Any] | None = None
+    if isinstance(payload.ddl_sql, str) and payload.ddl_sql.strip():
+        ddl_meta = {
+            "primary_keys": extract_schema_primary_keys(payload.ddl_sql),
+            "foreign_keys": [
+                asdict(fk) for fk in extract_schema_foreign_keys(payload.ddl_sql)
+            ],
+        }
+
+    result: dict[str, Any] = {
+        "seed": payload.seed,
+        "writes": day.writes,
+        "reads": day.reads,
+        "min_max_window_k": payload.min_max_window_k,
+        "engine_sha256": vendored_engine_sha256(),
+        "total_oracle_mismatches": total_oracle_mismatches,
+        "all_receipt_chains_intact": all_receipt_chains_intact,
+        "sections": sections_out,
+        "ddl_metadata": ddl_meta,
+    }
+    result.update(sections_out)
+    return result
 
 
 class RunRequestPayload(BaseModel):
@@ -416,6 +559,43 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @application.get("/api/tuning")
+    @application.get("/api/tuning/presets")
+    async def api_tuning_metadata() -> dict[str, Any]:
+        return {
+            "available_sections": ["baselines", "e1", "e2", "e3", "e4", "e5"],
+            "defaults": {
+                "seed": 1,
+                "writes": 200,
+                "sections": ["baselines", "e4", "e5"],
+                "min_max_window_k": 16,
+            },
+            "engine_sha256": vendored_engine_sha256(),
+        }
+
+    @application.post("/api/tuning")
+    @application.post("/api/tune")
+    async def api_tuning_run(
+        payload: TuningRequestPayload, request: Request
+    ) -> dict[str, Any]:
+        client_host = request.client.host if request.client else "local"
+        if trust_render_edge:
+            candidate = request.headers.get("cf-connecting-ip", "")
+            try:
+                client_host = str(ipaddress.ip_address(candidate))
+            except ValueError:
+                client_host = "render-unknown-client"
+        if not rate_limiter.allow(client_host):
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded for /api/tuning; please wait briefly.",
+            )
+        try:
+            async with run_semaphore:
+                return await asyncio.to_thread(_execute_tuning, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @application.post("/api/runs")
     async def api_runs(payload: RunRequestPayload, request: Request) -> dict[str, Any]:
         client_host = request.client.host if request.client else "local"
@@ -458,6 +638,27 @@ def create_app(
         return JSONResponse(
             status_code=404,
             content={"detail": f"API endpoint '/api/{unmatched_path}' not found."},
+        )
+
+    @application.get("/robots.txt", include_in_schema=False)
+    async def robots_txt() -> PlainTextResponse:
+        return PlainTextResponse(
+            content="User-agent: *\nAllow: /\nAllow: /lab/\nDisallow: /api/\n",
+            status_code=200,
+        )
+
+    @application.get("/llms.txt", include_in_schema=False)
+    async def llms_txt() -> PlainTextResponse:
+        return PlainTextResponse(
+            content=(
+                "# SmplCache Live\n\n"
+                "> Deterministic, fail-closed incremental SQL cache maintenance and "
+                "relational schema normalizer (1NF/2NF/3NF/BCNF + Tableau Chase).\n\n"
+                "- [Overview](https://smplcache.anomalon.com/): Interactive 3-move SQL cache maintenance overview.\n"
+                "- [Full Lab](https://smplcache.anomalon.com/lab/): Multi-scenario walkthrough, AST allowlist inspector, and 3NF/BCNF Schema Normalizer.\n"
+                "- [Source Repository](https://github.com/dbccpage/smplcache): Source-available Python implementation and test suite.\n"
+            ),
+            status_code=200,
         )
 
     assets_dir = resolved_dist / "assets"

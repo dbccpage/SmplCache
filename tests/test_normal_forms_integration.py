@@ -584,3 +584,254 @@ def test_extremum_sql_extractor_top_k_substrate_and_tuning_e4() -> None:
         admit_verdict["evidence"]["db_reads_after"]
         < admit_verdict["evidence"]["db_reads_before"]
     )
+
+
+def test_normal_forms_ddl_foreign_keys_and_live_lab_tuning_endpoints() -> None:
+    """
+    Test 10: Foreign-key and primary-key extraction from SQL DDL across dialects,
+    parse_join_sql DDL-backed PK discovery and undeclared FK rejection, and
+    Live Lab /api/tuning, /api/tune, and /api/normalize foreign-key endpoints.
+    """
+    from fastapi.testclient import TestClient
+
+    from demo.api.app import create_app
+    import demo.live_lab_server as live_lab_server
+    from smplcache import (
+        ForeignKeySpec,
+        extract_schema_foreign_keys,
+        extract_schema_primary_keys,
+        parse_join_sql,
+    )
+
+    # 1. Round-trip generate_sql_ddl -> extract_schema_primary_keys & extract_schema_foreign_keys
+    schema = RelationalSchema(
+        "orders",
+        [
+            "order_id",
+            "customer_id",
+            "customer_tier",
+            "warehouse_id",
+            "warehouse_region",
+            "amount",
+        ],
+        [
+            "order_id -> customer_id, warehouse_id, amount",
+            "customer_id -> customer_tier",
+            "warehouse_id -> warehouse_region",
+        ],
+    )
+    bcnf_res = decompose_bcnf(schema)
+    for dialect in ("postgres", "mssql"):
+        ddl_res = generate_sql_ddl(bcnf_res.relations, dialect=dialect)
+        extracted_pks = extract_schema_primary_keys(ddl_res.ddl_script, dialect=dialect)
+        extracted_fks = extract_schema_foreign_keys(ddl_res.ddl_script, dialect=dialect)
+        assert len(extracted_pks) == len(bcnf_res.relations)
+        assert set(extracted_fks) == set(ddl_res.foreign_keys)
+        for fk in extracted_fks:
+            assert fk.parent_columns == fk.columns
+
+    # 2. Custom DDL with differing child/parent column names + ALTER TABLE ADD CONSTRAINT
+    custom_ddl = """
+    CREATE TABLE customers (
+        cust_id INTEGER PRIMARY KEY,
+        region_code VARCHAR(32) NOT NULL,
+        tier VARCHAR(32) NOT NULL
+    );
+    CREATE TABLE warehouses (
+        wh_id INTEGER,
+        wh_region VARCHAR(32),
+        CONSTRAINT pk_warehouses PRIMARY KEY (wh_id)
+    );
+    CREATE TABLE orders (
+        ord_id INTEGER PRIMARY KEY,
+        customer_id INTEGER NOT NULL REFERENCES customers (cust_id),
+        warehouse_id INTEGER NOT NULL,
+        status VARCHAR(16) NOT NULL,
+        amount NUMERIC(12, 2) NOT NULL
+    );
+    ALTER TABLE orders
+        ADD CONSTRAINT fk_orders_wh
+        FOREIGN KEY (warehouse_id) REFERENCES warehouses (wh_id);
+    """
+    pks = extract_schema_primary_keys(custom_ddl, dialect="postgres")
+    assert pks == {
+        "customers": "cust_id",
+        "warehouses": "wh_id",
+        "orders": "ord_id",
+    }
+    fks = extract_schema_foreign_keys(custom_ddl, dialect="postgres")
+    assert (
+        ForeignKeySpec(
+            child_table="orders",
+            parent_table="customers",
+            columns=("customer_id",),
+            parent_columns=("cust_id",),
+        )
+        in fks
+    )
+    assert (
+        ForeignKeySpec(
+            child_table="orders",
+            parent_table="warehouses",
+            columns=("warehouse_id",),
+            parent_columns=("wh_id",),
+        )
+        in fks
+    )
+
+    # 3. parse_join_sql automatic PK discovery & FK enforcement from ddl_sql
+    valid_join = parse_join_sql(
+        "SELECT c.tier, w.wh_region, SUM(o.amount) "
+        "FROM orders o "
+        "JOIN customers c ON o.customer_id = c.cust_id "
+        "JOIN warehouses w ON o.warehouse_id = w.wh_id "
+        "WHERE o.status = 'PAID' "
+        "GROUP BY c.tier, w.wh_region",
+        ddl_sql=custom_ddl,
+    )
+    assert valid_join.is_supported is True
+    assert valid_join.shape is not None
+    assert valid_join.shape.base_relation == "orders"
+    assert valid_join.shape.joins[0].right_key == "cust_id"
+    assert valid_join.shape.joins[1].right_key == "wh_id"
+
+    # Reject join on undeclared foreign key columns when ddl_sql / foreign_keys is supplied
+    bad_fk_join = parse_join_sql(
+        "SELECT w.wh_region, SUM(o.amount) "
+        "FROM orders o "
+        "JOIN warehouses w ON o.customer_id = w.wh_id "
+        "WHERE o.status = 'PAID' "
+        "GROUP BY w.wh_region",
+        ddl_sql=custom_ddl,
+    )
+    assert bad_fk_join.is_supported is False
+    assert bad_fk_join.reason == "UndeclaredForeignKeyJoin"
+
+    # Reject join when foreign_keys=[] is explicitly provided
+    empty_fk_join = parse_join_sql(
+        "SELECT c.tier, SUM(o.amount) "
+        "FROM orders o "
+        "JOIN customers c ON o.customer_id = c.id "
+        "WHERE o.status = 'PAID' "
+        "GROUP BY c.tier",
+        foreign_keys=[],
+    )
+    assert empty_fk_join.is_supported is False
+    assert empty_fk_join.reason == "UndeclaredForeignKeyJoin"
+
+    # Verify T-SQL bracketed schema-qualified DDL + CLUSTERED ([col] ASC) and schema-qualified parse_join_sql
+    tsql_ddl = """
+    CREATE TABLE [dbo].[customers] (
+        [cust_id] INT NOT NULL,
+        [tier] NVARCHAR(32) NOT NULL,
+        CONSTRAINT [pk_customers] PRIMARY KEY CLUSTERED ([cust_id] ASC)
+    );
+    CREATE TABLE [dbo].[orders] (
+        [ord_id] INT NOT NULL,
+        [customer_id] INT NOT NULL,
+        [amount] DECIMAL(12, 2) NOT NULL,
+        CONSTRAINT [pk_orders] PRIMARY KEY CLUSTERED ([ord_id] DESC),
+        CONSTRAINT [fk_orders_cust] FOREIGN KEY ([customer_id]) REFERENCES [dbo].[customers] ([cust_id])
+    );
+    """
+    tsql_pks = extract_schema_primary_keys(tsql_ddl, dialect="mssql")
+    assert tsql_pks == {"dbo.customers": "cust_id", "dbo.orders": "ord_id"}
+    tsql_fks = extract_schema_foreign_keys(tsql_ddl, dialect="mssql")
+    assert tsql_fks == (
+        ForeignKeySpec(
+            child_table="dbo.orders",
+            parent_table="dbo.customers",
+            columns=("customer_id",),
+            parent_columns=("cust_id",),
+        ),
+    )
+
+    pg_qualified_ddl = """
+    CREATE TABLE public.customers (
+        cust_id INTEGER PRIMARY KEY,
+        tier VARCHAR(32) NOT NULL
+    );
+    CREATE TABLE public.orders (
+        ord_id INTEGER PRIMARY KEY,
+        customer_id INTEGER NOT NULL REFERENCES public.customers (cust_id),
+        status VARCHAR(16) NOT NULL,
+        amount NUMERIC(12, 2) NOT NULL
+    );
+    """
+    pg_qual_fks = extract_schema_foreign_keys(pg_qualified_ddl, dialect="postgres")
+    assert len(pg_qual_fks) == 1
+    qual_join = parse_join_sql(
+        "SELECT c.tier, SUM(o.amount) "
+        "FROM public.orders o "
+        "JOIN public.customers c ON o.customer_id = c.cust_id "
+        "WHERE o.status = 'PAID' "
+        "GROUP BY c.tier",
+        ddl_sql=pg_qualified_ddl,
+    )
+    assert qual_join.is_supported is True
+    assert qual_join.shape is not None
+    assert qual_join.shape.base_relation == "public.orders"
+
+    # 4. Live Lab /api/normalize foreign_keys + /api/tuning & /api/tune endpoints
+    assert live_lab_server.create_app is create_app
+    test_client = TestClient(live_lab_server.app)
+
+    norm_resp = test_client.post(
+        "/api/normalize",
+        json={"preset_id": "orders_2nf_lift", "dialect": "postgres"},
+    )
+    assert norm_resp.status_code == 200
+    norm_body = norm_resp.json()
+    assert len(norm_body["synthesis_3nf"]["foreign_keys"]) >= 2
+    assert len(norm_body["decomposition_bcnf"]["foreign_keys"]) >= 2
+    assert len(norm_body["synthesis_3nf"]["primary_keys"]) >= 3
+
+    meta_resp = test_client.get("/api/tuning")
+    assert meta_resp.status_code == 200
+    meta_body = meta_resp.json()
+    assert "e4" in meta_body["available_sections"]
+    assert meta_body["defaults"]["min_max_window_k"] == 16
+    assert len(meta_body["engine_sha256"]) == 64
+
+    presets_resp = test_client.get("/api/tuning/presets")
+    assert presets_resp.status_code == 200
+    assert presets_resp.json()["engine_sha256"] == meta_body["engine_sha256"]
+
+    tune_resp = test_client.post(
+        "/api/tuning",
+        json={
+            "seed": 3,
+            "writes": 120,
+            "sections": ["baselines", "e4", "e5"],
+            "min_max_window_k": 12,
+            "ddl_sql": custom_ddl,
+        },
+    )
+    assert tune_resp.status_code == 200
+    tune_body = tune_resp.json()
+    assert tune_body["total_oracle_mismatches"] == 0
+    assert tune_body["all_receipt_chains_intact"] is True
+    assert tune_body["min_max_window_k"] == 12
+    assert "baselines" in tune_body["sections"]
+    assert "e4" in tune_body["sections"]
+    assert "e5" in tune_body["sections"]
+    assert tune_body["e4"]["receipt_chain_intact"] is True
+    assert tune_body["ddl_metadata"] is not None
+    assert tune_body["ddl_metadata"]["primary_keys"]["orders"] == "ord_id"
+    assert len(tune_body["ddl_metadata"]["foreign_keys"]) == 2
+
+    alias_resp = test_client.post(
+        "/api/tune",
+        json={"seed": 3, "writes": 60, "sections": ["e4"], "min_max_window_k": 8},
+    )
+    assert alias_resp.status_code == 200
+    assert alias_resp.json()["total_oracle_mismatches"] == 0
+
+    for bad_tune in (
+        {"writes": 5},
+        {"writes": 999999},
+        {"sections": ["invalid_section"]},
+        {"unknown_field": 123},
+    ):
+        r_bad = test_client.post("/api/tuning", json=bad_tune)
+        assert r_bad.status_code == 422

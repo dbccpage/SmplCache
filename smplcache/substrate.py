@@ -19,6 +19,11 @@ import re
 import sqlite3
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, overload
 
+from smplcache.debezium import (
+    _NON_UNIQUE_DEFAULT_EVENT_IDS,
+    is_lsn_at_or_below_watermark,
+    parse_postgres_lsn,
+)
 from smplcache.join import JoinCacheManager, MultiTableJoinShape, SharedJoinAuxPool
 from smplcache.normal_forms import SortedMultisetExtremumCache, _comparable_extremum_val
 from smplcache.smplcache import (
@@ -142,7 +147,49 @@ class ColdRebuildSubstrate:
         self._table_untyped_null_cols: dict[str, set[str]] = {}
         self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
+        self._watermarks_initialized: bool = False
+        self._applied_event_ids: set[str] = set()
+        self._current_batch_lsn: str | None = None
         self.cold_rebuild_count: int = 0
+
+    def _ensure_watermark_table(self) -> None:
+        if not self._watermarks_initialized:
+            self.conn.execute(
+                'CREATE TABLE IF NOT EXISTS "_smpl_watermarks" ('
+                '"stream_id" TEXT PRIMARY KEY, "watermark_lsn" TEXT)'
+            )
+            self._watermarks_initialized = True
+
+    def get_watermark(self, stream_id: str = "default") -> str | None:
+        self._ensure_watermark_table()
+        cur = self.conn.execute(
+            'SELECT "watermark_lsn" FROM "_smpl_watermarks" WHERE "stream_id" = ?',
+            (str(stream_id),),
+        )
+        row = cur.fetchone()
+        if row is None or row[0] is None:
+            return None
+        return str(row[0])
+
+    def set_watermark(self, lsn: str, stream_id: str = "default") -> None:
+        lsn_str = str(lsn).strip()
+        if not lsn_str:
+            return
+        self._ensure_watermark_table()
+        current = self.get_watermark(stream_id)
+        if current is not None and is_lsn_at_or_below_watermark(lsn_str, current):
+            return
+        self._current_batch_lsn = None
+        self.conn.execute(
+            'DELETE FROM "_smpl_watermarks" WHERE "stream_id" = ?',
+            (str(stream_id),),
+        )
+        self.conn.execute(
+            'INSERT INTO "_smpl_watermarks" ("stream_id", "watermark_lsn") VALUES (?, ?)',
+            (str(stream_id), lsn_str),
+        )
+        if hasattr(self.conn, "commit"):
+            self.conn.commit()
 
     def close(self) -> None:
         if self._owns_conn and self.conn is not None:
@@ -358,7 +405,37 @@ class ColdRebuildSubstrate:
         event: WriteEvent,
         *,
         pk_col: str | None = None,
+        stream_id: str | None = None,
     ) -> None:
+        eff_stream = stream_id or "default"
+        evt_lsn = (
+            str(event.boundary_clock).strip()
+            if event.boundary_clock is not None and str(event.boundary_clock).strip()
+            else None
+        )
+        evt_id = str(event.event_id) if event.event_id else "unknown"
+        is_known_evt_id = evt_id not in _NON_UNIQUE_DEFAULT_EVENT_IDS
+
+        if evt_lsn is not None and (
+            stream_id is not None or self._watermarks_initialized
+        ):
+            cur_wm = self.get_watermark(eff_stream)
+            is_fresh_batch_sibling = (
+                cur_wm is not None
+                and evt_lsn == cur_wm
+                and self._current_batch_lsn == evt_lsn
+                and is_known_evt_id
+                and evt_id.startswith(f"wal_{evt_lsn}_")
+                and evt_id not in self._applied_event_ids
+            )
+            if (
+                cur_wm is not None
+                and is_lsn_at_or_below_watermark(evt_lsn, cur_wm)
+                and not is_fresh_batch_sibling
+            ):
+                self._current_batch_lsn = None
+                return
+
         rel = normalize_relation(event.relation)
         q_table = _quote_ident(rel)
         eff_pk = (pk_col or self._table_pk_cols.get(rel, "id")).lower()
@@ -407,6 +484,17 @@ class ColdRebuildSubstrate:
 
         if hasattr(self.conn, "commit"):
             self.conn.commit()
+
+        if is_known_evt_id:
+            self._applied_event_ids.add(evt_id)
+        if (
+            evt_lsn is not None
+            and not evt_lsn.lower().startswith("seq:")
+            and parse_postgres_lsn(evt_lsn) is not None
+            and (stream_id is not None or self._watermarks_initialized)
+        ):
+            self.set_watermark(evt_lsn, eff_stream)
+            self._current_batch_lsn = evt_lsn
 
     def fetch_table_rows(self, table_name: str) -> list[dict[str, Any]]:
         rel = normalize_relation(table_name)

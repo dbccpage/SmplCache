@@ -701,7 +701,105 @@ def test_normalize_api_and_normalizer_tab_contracts() -> None:
                 assert len(data["doctor"]["fd_redundant_group_cols"]) >= 1
 
     web_src = Path(__file__).resolve().parent.parent / "web" / "src" / "main.ts"
-    assert (
-        "Schema Normalizer &amp; Doctor (3NF/BCNF + Tableau Chase)"
-        in web_src.read_text(encoding="utf-8")
+    main_src_text = web_src.read_text(encoding="utf-8")
+    assert "Schema Normalizer &amp; Doctor (3NF/BCNF + Tableau Chase)" in main_src_text
+    assert 'role="tablist" aria-label="Engineering inspector tabs"' in main_src_text
+
+    bad_fd_resp = client.post(
+        "/api/normalize",
+        json={
+            "preset_id": "custom",
+            "relation_name": "bad_schema",
+            "attributes": ["id", "name"],
+            "fds": ["invalid_fd_without_arrow"],
+        },
     )
+    assert bad_fd_resp.status_code == 422
+
+    robots_resp = client.get("/robots.txt")
+    assert robots_resp.status_code == 200
+    assert "User-agent: *" in robots_resp.text
+    assert "Allow: /lab/" in robots_resp.text
+
+    llms_resp = client.get("/llms.txt")
+    assert llms_resp.status_code == 200
+    assert "# SmplCache Live" in llms_resp.text
+
+
+def test_normal_forms_ddl_foreign_keys_and_live_lab_tuning_endpoints() -> None:
+    import demo.live_lab_server as live_lab_server
+    from smplcache import (
+        ForeignKeySpec,
+        extract_schema_foreign_keys,
+        extract_schema_primary_keys,
+        parse_join_sql,
+    )
+
+    assert live_lab_server.create_app is create_app
+    lab_client = TestClient(live_lab_server.app)
+
+    norm_resp = lab_client.post(
+        "/api/normalize",
+        json={"preset_id": "orders_2nf_lift", "dialect": "postgres"},
+    )
+    assert norm_resp.status_code == 200
+    norm_data = norm_resp.json()
+    assert len(norm_data["synthesis_3nf"]["foreign_keys"]) >= 2
+    assert len(norm_data["decomposition_bcnf"]["foreign_keys"]) >= 2
+
+    ddl_3nf = norm_data["synthesis_3nf"]["ddl"]
+    pks = extract_schema_primary_keys(ddl_3nf, dialect="postgres")
+    fks = extract_schema_foreign_keys(ddl_3nf, dialect="postgres")
+    assert len(pks) >= 3
+    assert len(fks) >= 2
+    assert all(isinstance(fk, ForeignKeySpec) for fk in fks)
+
+    custom_ddl = (
+        "CREATE TABLE customers (cust_id INTEGER PRIMARY KEY, tier VARCHAR(32)); "
+        "CREATE TABLE orders ("
+        "ord_id INTEGER PRIMARY KEY, "
+        "customer_id INTEGER REFERENCES customers (cust_id), "
+        "status VARCHAR(16), "
+        "amount NUMERIC(12, 2)"
+        ");"
+    )
+    join_ok = parse_join_sql(
+        "SELECT c.tier, SUM(o.amount) FROM orders o "
+        "JOIN customers c ON o.customer_id = c.cust_id "
+        "WHERE o.status = 'paid' GROUP BY c.tier",
+        ddl_sql=custom_ddl,
+    )
+    assert join_ok.is_supported is True
+    assert join_ok.shape is not None
+    assert join_ok.shape.base_relation == "orders"
+    assert join_ok.shape.joins[0].right_key == "cust_id"
+
+    join_bad = parse_join_sql(
+        "SELECT c.tier, SUM(o.amount) FROM orders o "
+        "JOIN customers c ON o.ord_id = c.cust_id "
+        "WHERE o.status = 'paid' GROUP BY c.tier",
+        ddl_sql=custom_ddl,
+    )
+    assert join_bad.is_supported is False
+    assert join_bad.reason == "UndeclaredForeignKeyJoin"
+
+    meta_resp = lab_client.get("/api/tuning")
+    assert meta_resp.status_code == 200
+    assert "e4" in meta_resp.json()["available_sections"]
+
+    tune_resp = lab_client.post(
+        "/api/tuning",
+        json={
+            "seed": 2,
+            "writes": 80,
+            "sections": ["baselines", "e4", "e5"],
+            "min_max_window_k": 12,
+            "ddl_sql": custom_ddl,
+        },
+    )
+    assert tune_resp.status_code == 200
+    tune_data = tune_resp.json()
+    assert tune_data["total_oracle_mismatches"] == 0
+    assert tune_data["all_receipt_chains_intact"] is True
+    assert tune_data["ddl_metadata"]["primary_keys"]["orders"] == "ord_id"
+    assert len(tune_data["ddl_metadata"]["foreign_keys"]) == 1

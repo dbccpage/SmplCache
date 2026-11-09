@@ -17,6 +17,8 @@ from smplcache.debezium import (
     WalParsedRecord,
     WalStreamProcessor,
     adapt_wal_payload,
+    is_lsn_at_or_below_watermark,
+    parse_postgres_lsn,
     parse_wal_record,
 )
 
@@ -30,5 +32,7 @@ __all__ = [
     "WalParsedRecord",
     "WalStreamProcessor",
     "adapt_wal_payload",
+    "is_lsn_at_or_below_watermark",
+    "parse_postgres_lsn",
     "parse_wal_record",
 ]

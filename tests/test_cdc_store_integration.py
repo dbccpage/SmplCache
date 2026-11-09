@@ -3885,3 +3885,561 @@ def test_hypothesis_multi_savepoint_nested_rollback_release_and_mid_tx_schema_dr
         _assert_oracle_parity()
 
     sub.close()
+
+
+def test_wal_watermark_persistence_and_crash_recovery_idempotence() -> None:
+    """
+    Test 3: Durable LSN watermark persistence and crash-recovery idempotence across
+    InMemoryStoreAdapter, RedisStoreAdapter, RegisteredShapesRegistry, ColdRebuildSubstrate,
+    and WalStreamProcessor (with AggregateCache, SortedMultisetExtremumCache, and JoinCacheManager).
+    """
+    from smplcache import (
+        HAS_DUCKDB,
+        is_lsn_at_or_below_watermark,
+        parse_postgres_lsn,
+    )
+    from smplcache.wal_stream import (
+        is_lsn_at_or_below_watermark as ws_is_lsn_le,
+        parse_postgres_lsn as ws_parse_lsn,
+    )
+
+    # 1. LSN parsing and comparison helpers
+    assert parse_postgres_lsn is ws_parse_lsn
+    assert is_lsn_at_or_below_watermark is ws_is_lsn_le
+    assert parse_postgres_lsn(None) is None
+    assert parse_postgres_lsn(True) is None
+    assert parse_postgres_lsn("") is None
+    assert parse_postgres_lsn(-5) is None
+    assert parse_postgres_lsn(42) == 42
+    assert parse_postgres_lsn("1050") == 1050
+    assert parse_postgres_lsn("seq:12") == 12
+    assert parse_postgres_lsn("0/16B3740") == 0x16B3740
+    assert parse_postgres_lsn("1/00000001") == ((1 << 32) | 1)
+    assert parse_postgres_lsn("bad/lsn") is None
+
+    assert is_lsn_at_or_below_watermark("0/16B3740", "0/16B3748") is True
+    assert is_lsn_at_or_below_watermark("0/16B3748", "0/16B3748") is True
+    assert is_lsn_at_or_below_watermark("0/16B3750", "0/16B3748") is False
+    assert is_lsn_at_or_below_watermark("0/FFFFFFFF", "1/00000001") is True
+    assert is_lsn_at_or_below_watermark(100, 200) is True
+    assert is_lsn_at_or_below_watermark("seq:5", "seq:9") is True
+    # Mismatched LSN families return False rather than guessing
+    assert is_lsn_at_or_below_watermark("0/100", "500") is False
+    assert is_lsn_at_or_below_watermark(None, "0/100") is False
+    assert is_lsn_at_or_below_watermark("0/100", None) is False
+
+    # 2. Store Adapter & Substrate watermark persistence
+    mem_store = InMemoryStoreAdapter()
+    assert mem_store.get_watermark("wal_main") is None
+    mem_store.set_watermark("0/16B3748", "wal_main")
+    assert mem_store.get_watermark("wal_main") == "0/16B3748"
+
+    fake_redis = _FakeRedisClient()
+    redis_store = RedisStoreAdapter(fake_redis)
+    assert redis_store.get_watermark("wal_main") is None
+    redis_store.set_watermark("0/16B3748", "wal_main")
+    assert redis_store.get_watermark("wal_main") == "0/16B3748"
+
+    backends: list[str] = ["sqlite"] + (["duckdb"] if HAS_DUCKDB else [])
+    for backend in backends:
+        sub_wm = ColdRebuildSubstrate(backend=backend, database=":memory:")  # type: ignore[arg-type]
+        assert sub_wm.get_watermark("wal_main") is None
+        sub_wm.set_watermark("0/1000", "wal_main")
+        assert sub_wm.get_watermark("wal_main") == "0/1000"
+        sub_wm.create_and_seed_table(
+            "orders",
+            [
+                {
+                    "id": 1,
+                    "customer_id": 10,
+                    "status": "PAID",
+                    "amount": Decimal("50.00"),
+                }
+            ],
+        )
+        # Apply write at 0/2000 -> advances watermark and mutates table
+        evt_2000 = WriteEvent(
+            relation="orders",
+            old={
+                "id": 1,
+                "customer_id": 10,
+                "status": "PAID",
+                "amount": Decimal("50.00"),
+            },
+            new={
+                "id": 1,
+                "customer_id": 10,
+                "status": "PAID",
+                "amount": Decimal("75.00"),
+            },
+            event_id="0/2000",
+            boundary_clock="0/2000",
+        )
+        sub_wm.apply_write_event(evt_2000, stream_id="wal_main")
+        assert sub_wm.get_watermark("wal_main") == "0/2000"
+        # Replaying a write at or below 0/2000 is skipped idempotently
+        dup_insert = WriteEvent(
+            relation="orders",
+            new={
+                "id": 99,
+                "customer_id": 10,
+                "status": "PAID",
+                "amount": Decimal("999.00"),
+            },
+            event_id="0/1500",
+            boundary_clock="0/1500",
+        )
+        sub_wm.apply_write_event(dup_insert, stream_id="wal_main")
+        assert len(sub_wm.fetch_table_rows("orders")) == 1
+        sub_wm.close()
+
+    # 3. Multi-transaction WAL stream with crash & recovery idempotence
+    orders_seed = [
+        {"id": 1, "customer_id": 10, "status": "PAID", "amount": Decimal("100.00")},
+        {"id": 2, "customer_id": 10, "status": "PAID", "amount": Decimal("200.00")},
+        {"id": 3, "customer_id": 20, "status": "PAID", "amount": Decimal("150.00")},
+    ]
+    customers_seed = [
+        {"id": 10, "region": "NA", "tier": "GOLD"},
+        {"id": 20, "region": "EU", "tier": "SILVER"},
+    ]
+
+    sum_shape = QueryShape(
+        relation="orders",
+        agg_fn="sum",
+        agg_col="amount",
+        group_cols=("customer_id",),
+        predicate=Predicate.from_eq("status", "PAID"),
+        name="paid_sum_by_cust",
+    )
+    min_shape = QueryShape(
+        relation="orders",
+        agg_fn="min",
+        agg_col="amount",
+        group_cols=("customer_id",),
+        predicate=Predicate.from_eq("status", "PAID"),
+        name="paid_min_by_cust",
+    )
+    join_res = parse_join_sql(
+        "SELECT c.region, SUM(o.amount) FROM orders o "
+        "JOIN customers c ON o.customer_id = c.id "
+        "WHERE o.status = 'PAID' GROUP BY c.region",
+        name="paid_sum_by_region",
+        primary_keys={"orders": "id", "customers": "id"},
+    )
+    assert join_res.is_supported and join_res.shape is not None
+    join_shape = join_res.shape
+
+    oracle = ColdRebuildSubstrate(backend="sqlite", database=":memory:")
+    oracle.create_and_seed_table("orders", orders_seed)
+    oracle.create_and_seed_table("customers", customers_seed)
+
+    sum_cache = oracle.rebuild_aggregate_cache(sum_shape)
+    min_cache = SortedMultisetExtremumCache(shape=min_shape, window_size=8)
+    oracle.rebuild_extremum_cache(min_cache)
+    join_mgr = JoinCacheManager(shape=join_shape)
+    oracle.rebuild_join_manager(join_mgr)
+
+    reg_store = InMemoryStoreAdapter()
+    registry = RegisteredShapesRegistry(store=reg_store, stream_id="orders_wal")
+    registry.register_shape(
+        sum_shape,
+        runtime_state=oracle.rebuild_aggregate_cache(sum_shape),
+    )
+
+    wm_store_sum = InMemoryStoreAdapter()
+    wm_store_min = InMemoryStoreAdapter()
+    wm_store_join = InMemoryStoreAdapter()
+
+    proc_sum = WalStreamProcessor(
+        shape=sum_shape,
+        numeric_cols=("amount",),
+        complete_relations=("orders", "customers"),
+        watermark_store=wm_store_sum,
+        stream_id="sum_stream",
+    )
+    proc_min = WalStreamProcessor(
+        shape=min_shape,
+        numeric_cols=("amount",),
+        complete_relations=("orders", "customers"),
+        watermark_store=wm_store_min,
+        stream_id="min_stream",
+    )
+    proc_join = WalStreamProcessor(
+        shape=join_shape,
+        numeric_cols=("amount",),
+        complete_relations=("orders", "customers"),
+        watermark_store=wm_store_join,
+        stream_id="join_stream",
+    )
+
+    def _ingest_wal(
+        payload: dict[str, Any],
+    ) -> tuple[list[Decision], list[Decision], list[Decision]]:
+        nonlocal sum_cache, min_cache, join_mgr
+        d_s, sum_cache = proc_sum.ingest(payload, sum_cache)
+        d_m, min_cache = proc_min.ingest(payload, min_cache)
+        d_j, join_mgr = proc_join.ingest(payload, join_mgr)
+        return d_s, d_m, d_j
+
+    # --- Transaction T1 (with SAVEPOINT rollback + committed insert, COMMIT @ 0/1000) ---
+    t1_messages = [
+        {"status": "BEGIN", "id": "501", "lsn": "0/0900"},
+        {"status": "SAVEPOINT", "id": "501", "savepoint": "sp1", "lsn": "0/0910"},
+        {
+            "op": "c",
+            "after": {
+                "id": 99,
+                "customer_id": 10,
+                "status": "PAID",
+                "amount": "999.00",
+            },
+            "source": {"table": "orders", "txId": 501, "lsn": "0/0920"},
+        },
+        {
+            "status": "ROLLBACK_TO_SAVEPOINT",
+            "id": "501",
+            "savepoint": "sp1",
+            "lsn": "0/0930",
+        },
+        {
+            "op": "c",
+            "after": {
+                "id": 4,
+                "customer_id": 10,
+                "status": "PAID",
+                "amount": "50.00",
+            },
+            "source": {"table": "orders", "txId": 501, "lsn": "0/0950"},
+        },
+        {"status": "COMMIT", "id": "501", "lsn": "0/1000"},
+    ]
+    for msg in t1_messages:
+        _ingest_wal(msg)
+
+    evt_t1 = WriteEvent(
+        relation="orders",
+        new={"id": 4, "customer_id": 10, "status": "PAID", "amount": Decimal("50.00")},
+        event_id="0/1000",
+        boundary_clock="0/1000",
+    )
+    oracle.apply_write_event(evt_t1, stream_id="oracle_stream")
+    registry.process_write_event(evt_t1)
+
+    assert wm_store_sum.get_watermark("sum_stream") == "0/1000"
+    assert reg_store.get_watermark("orders_wal") == "0/1000"
+
+    # --- Transaction T2 (wal2json v1 multi-change batch @ nextlsn 0/2000) ---
+    t2_batch = {
+        "xid": 502,
+        "nextlsn": "0/2000",
+        "change": [
+            {
+                "kind": "update",
+                "schema": "public",
+                "table": "orders",
+                "columnnames": ["id", "customer_id", "status", "amount"],
+                "columntypes": ["int4", "int4", "text", "numeric"],
+                "columnvalues": [2, 10, "PAID", "250.00"],
+                "oldkeys": {
+                    "keynames": ["id", "customer_id", "status", "amount"],
+                    "keytypes": ["int4", "int4", "text", "numeric"],
+                    "keyvalues": [2, 10, "PAID", "200.00"],
+                },
+            },
+            {
+                "kind": "insert",
+                "schema": "public",
+                "table": "orders",
+                "columnnames": ["id", "customer_id", "status", "amount"],
+                "columntypes": ["int4", "int4", "text", "numeric"],
+                "columnvalues": [5, 20, "PAID", "75.00"],
+            },
+        ],
+    }
+    _ingest_wal(t2_batch)
+    for chg_evt in PostgresLogicalStreamDecoder(
+        numeric_cols=("amount",), complete_relations=("orders", "customers")
+    ).decode_wal2json_payload(t2_batch):
+        oracle.apply_write_event(chg_evt)
+        registry.process_write_event(chg_evt)
+
+    assert wm_store_sum.get_watermark("sum_stream") == "0/2000"
+    assert reg_store.get_watermark("orders_wal") == "0/2000"
+
+    # --- Autocommit event @ 0/2500 ---
+    autocommit_msg = {
+        "op": "u",
+        "before": {"id": 3, "customer_id": 20, "status": "PAID", "amount": "150.00"},
+        "after": {"id": 3, "customer_id": 20, "status": "PAID", "amount": "180.00"},
+        "source": {"table": "orders", "lsn": "0/2500"},
+    }
+    _ingest_wal(autocommit_msg)
+    evt_2500 = WriteEvent(
+        relation="orders",
+        old={"id": 3, "customer_id": 20, "status": "PAID", "amount": Decimal("150.00")},
+        new={"id": 3, "customer_id": 20, "status": "PAID", "amount": Decimal("180.00")},
+        event_id="0/2500",
+        boundary_clock="0/2500",
+    )
+    oracle.apply_write_event(evt_2500, stream_id="oracle_stream")
+    registry.process_write_event(evt_2500)
+
+    assert wm_store_sum.get_watermark("sum_stream") == "0/2500"
+    assert wm_store_min.get_watermark("min_stream") == "0/2500"
+    assert wm_store_join.get_watermark("join_stream") == "0/2500"
+    assert reg_store.get_watermark("orders_wal") == "0/2500"
+
+    # Save checkpoint before starting uncommitted T3
+    ckpt_sum = proc_sum.checkpoint_state()
+    assert ckpt_sum["watermark_lsn"] == "0/2500"
+    assert "501" in ckpt_sum["committed_tx_ids"]
+    assert "502" in ckpt_sum["committed_tx_ids"]
+
+    # --- Start Transaction T3 (tx_id="503", uncommitted before simulated crash!) ---
+    t3_uncommitted = [
+        {"status": "BEGIN", "id": "503", "lsn": "0/3000"},
+        {
+            "op": "c",
+            "after": {
+                "id": 6,
+                "customer_id": 10,
+                "status": "PAID",
+                "amount": "30.00",
+            },
+            "source": {"table": "orders", "txId": 503, "lsn": "0/3010"},
+        },
+        {
+            "op": "u",
+            "before": {
+                "id": 1,
+                "customer_id": 10,
+                "status": "PAID",
+                "amount": "100.00",
+            },
+            "after": {"id": 1, "customer_id": 10, "status": "PAID", "amount": "120.00"},
+            "source": {"table": "orders", "txId": 503, "lsn": "0/3020"},
+        },
+    ]
+    for msg in t3_uncommitted:
+        _ingest_wal(msg)
+
+    # Watermark must NOT have advanced past 0/2500 because T3 has not committed!
+    assert wm_store_sum.get_watermark("sum_stream") == "0/2500"
+    assert proc_sum._active_tx_id == "503"
+    assert len(proc_sum._tx_buffer) == 2
+
+    # Verify restore_checkpoint discards uncommitted in-flight transaction buffer
+    proc_sum.restore_checkpoint(ckpt_sum)
+    assert proc_sum._active_tx_id is None
+    assert proc_sum._tx_buffer == []
+    assert proc_sum.watermark_lsn == "0/2500"
+
+    # Simulate process crash & recovery with fresh WalStreamProcessor instances attached to watermark_store
+    proc_sum = WalStreamProcessor(
+        shape=sum_shape,
+        numeric_cols=("amount",),
+        complete_relations=("orders", "customers"),
+        watermark_store=wm_store_sum,
+        stream_id="sum_stream",
+    )
+    proc_min = WalStreamProcessor(
+        shape=min_shape,
+        numeric_cols=("amount",),
+        complete_relations=("orders", "customers"),
+        watermark_store=wm_store_min,
+        stream_id="min_stream",
+    )
+    proc_join = WalStreamProcessor(
+        shape=join_shape,
+        numeric_cols=("amount",),
+        complete_relations=("orders", "customers"),
+        watermark_store=wm_store_join,
+        stream_id="join_stream",
+    )
+    assert proc_sum.watermark_lsn == "0/2500"
+    assert proc_min.watermark_lsn == "0/2500"
+    assert proc_join.watermark_lsn == "0/2500"
+
+    sum_before_replay = dict(sum_cache.values)
+    min_before_replay = dict(min_cache.values)
+    join_before_replay = dict(join_mgr.cache.values)
+    reg_before_replay = dict(reg_store.get("paid_sum_by_cust"))
+
+    # --- Crash-recovery replay of already-committed T1, T2, and 0/2500 ---
+    for msg in t1_messages:
+        d_s, d_m, d_j = _ingest_wal(msg)
+        if msg.get("status") == "COMMIT":
+            assert d_s[0].kind == DecisionKind.PRESERVE
+            assert d_s[0].reason == "duplicate_lsn_skipped"
+            assert d_m[0].reason == "duplicate_lsn_skipped"
+            assert d_j[0].reason == "duplicate_lsn_skipped"
+
+    d_s_t2, d_m_t2, d_j_t2 = _ingest_wal(t2_batch)
+    assert d_s_t2[0].kind == DecisionKind.PRESERVE
+    assert d_s_t2[0].reason == "duplicate_lsn_skipped"
+    assert d_m_t2[0].reason == "duplicate_lsn_skipped"
+    assert d_j_t2[0].reason == "duplicate_lsn_skipped"
+
+    d_s_ac, d_m_ac, d_j_ac = _ingest_wal(autocommit_msg)
+    assert d_s_ac[0].kind == DecisionKind.PRESERVE
+    assert d_s_ac[0].reason == "duplicate_lsn_skipped"
+    assert d_m_ac[0].reason == "duplicate_lsn_skipped"
+    assert d_j_ac[0].reason == "duplicate_lsn_skipped"
+
+    # Also replay already-applied events against RegisteredShapesRegistry -> idempotent!
+    reg_replay_certs = registry.process_write_event(evt_t1)
+    assert reg_replay_certs[0]["decision"] == DecisionKind.PRESERVE.value
+    assert reg_replay_certs[0]["reason"] == "duplicate_lsn_skipped"
+    reg_replay_2500 = registry.process_write_event(evt_2500)
+    assert reg_replay_2500[0]["decision"] == DecisionKind.PRESERVE.value
+    assert reg_replay_2500[0]["reason"] == "duplicate_lsn_skipped"
+
+    # Zero double-counting across all caches after full replay of pre-crash stream!
+    assert sum_cache.values == sum_before_replay
+    assert min_cache.values == min_before_replay
+    assert join_mgr.cache.values == join_before_replay
+    assert reg_store.get("paid_sum_by_cust") == reg_before_replay
+
+    # --- Now replay T3 from BEGIN through COMMIT @ 0/3050 ---
+    for msg in t3_uncommitted + [{"status": "COMMIT", "id": "503", "lsn": "0/3050"}]:
+        _ingest_wal(msg)
+
+    evt_t3_1 = WriteEvent(
+        relation="orders",
+        new={"id": 6, "customer_id": 10, "status": "PAID", "amount": Decimal("30.00")},
+        event_id="0/3010",
+        boundary_clock="0/3010",
+    )
+    evt_t3_2 = WriteEvent(
+        relation="orders",
+        old={"id": 1, "customer_id": 10, "status": "PAID", "amount": Decimal("100.00")},
+        new={"id": 1, "customer_id": 10, "status": "PAID", "amount": Decimal("120.00")},
+        event_id="0/3050",
+        boundary_clock="0/3050",
+    )
+    oracle.apply_write_event(evt_t3_1, stream_id="oracle_stream")
+    oracle.apply_write_event(evt_t3_2, stream_id="oracle_stream")
+    registry.process_write_event(evt_t3_1)
+    registry.process_write_event(evt_t3_2)
+
+    assert wm_store_sum.get_watermark("sum_stream") == "0/3050"
+    assert wm_store_min.get_watermark("min_stream") == "0/3050"
+    assert wm_store_join.get_watermark("join_stream") == "0/3050"
+    assert reg_store.get_watermark("orders_wal") == "0/3050"
+
+    # Verify exact parity against fresh cold rebuild on ColdRebuildSubstrate oracle
+    expected_sum = oracle.rebuild_aggregate_cache(sum_shape)
+    expected_min = SortedMultisetExtremumCache(shape=min_shape, window_size=8)
+    oracle.rebuild_extremum_cache(expected_min)
+    expected_join = JoinCacheManager(shape=join_shape)
+    oracle.rebuild_join_manager(expected_join)
+
+    assert sum_cache.values == expected_sum.values
+    assert min_cache.values == expected_min.values
+    assert join_mgr.cache.values == expected_join.cache.values
+    assert reg_store.get("paid_sum_by_cust") == expected_sum.values
+
+    # Verify non-batch event at watermark LSN with different event_id is skipped on both oracle and registry
+    dup_at_wm = WriteEvent(
+        relation="orders",
+        new={
+            "id": 99,
+            "customer_id": 10,
+            "status": "PAID",
+            "amount": Decimal("999.00"),
+        },
+        event_id="distinct_evt_at_3050",
+        boundary_clock="0/3050",
+    )
+    oracle.apply_write_event(dup_at_wm, stream_id="oracle_stream")
+    reg_dup_wm = registry.process_write_event(dup_at_wm)
+    assert reg_dup_wm[0]["decision"] == DecisionKind.PRESERVE.value
+    assert reg_dup_wm[0]["reason"] == "duplicate_lsn_skipped"
+    assert oracle.rebuild_aggregate_cache(sum_shape).values == expected_sum.values
+    assert reg_store.get("paid_sum_by_cust") == expected_sum.values
+    oracle.close()
+
+    # Verify bool rejection and exact-string equality in is_lsn_at_or_below_watermark
+    assert is_lsn_at_or_below_watermark(True, 1) is False
+    assert is_lsn_at_or_below_watermark(1, True) is False
+    assert is_lsn_at_or_below_watermark("custom_lsn_tag", "custom_lsn_tag") is True
+
+    # Verify integer LSN watermark persistence without watermark_store and END without explicit lsn
+    int_proc = WalStreamProcessor(
+        shape=sum_shape,
+        numeric_cols=("amount",),
+        complete_relations=("orders",),
+    )
+    int_cache = AggregateCache.from_rows(
+        sum_shape,
+        [{"id": 1, "customer_id": 10, "status": "PAID", "amount": Decimal("100.00")}],
+    )
+    d_int1, int_cache = int_proc.ingest(
+        {
+            "op": "c",
+            "after": {"id": 10, "customer_id": 10, "status": "PAID", "amount": "25.00"},
+            "source": {"table": "orders", "lsn": 1000},
+        },
+        int_cache,
+    )
+    assert d_int1[0].kind == DecisionKind.REPAIR
+    assert int_proc.watermark_lsn == "1000"
+    d_int_stale, int_cache = int_proc.ingest(
+        {
+            "op": "c",
+            "after": {"id": 11, "customer_id": 10, "status": "PAID", "amount": "99.00"},
+            "source": {"table": "orders", "lsn": 900},
+        },
+        int_cache,
+    )
+    assert d_int_stale[0].kind == DecisionKind.PRESERVE
+    assert d_int_stale[0].reason == "duplicate_lsn_skipped"
+    assert int_cache.values[10] == Decimal("125.00")
+
+    # Transaction with numeric tx_id < watermark_lsn (501 < 1000) and END without explicit lsn must commit!
+    int_proc.ingest({"status": "BEGIN", "id": "501"}, int_cache)
+    int_proc.ingest(
+        {
+            "op": "c",
+            "after": {"id": 12, "customer_id": 10, "status": "PAID", "amount": "50.00"},
+            "source": {"table": "orders", "txId": 501, "lsn": 2000},
+        },
+        int_cache,
+    )
+    d_end, int_cache = int_proc.ingest(
+        {"status": "END", "id": "501", "event_count": 1}, int_cache
+    )
+    assert d_end[0].kind == DecisionKind.REPAIR
+    assert int_cache.values[10] == Decimal("175.00")
+    assert int_proc.watermark_lsn == "2000"
+
+    # Verify InMemoryStoreAdapter idempotent replay returns matching shape certificate when two keys share event_id
+    multi_store = InMemoryStoreAdapter()
+    dec_s1 = Decision.repair(
+        "ok",
+        Certificate(
+            shape="shape_1",
+            event_id="evt_shared_1",
+            relation="orders",
+            decision_kind=DecisionKind.REPAIR,
+            reason_code="ok",
+        ),
+    )
+    dec_s2 = Decision.repair(
+        "ok",
+        Certificate(
+            shape="shape_2",
+            event_id="evt_shared_1",
+            relation="orders",
+            decision_kind=DecisionKind.REPAIR,
+            reason_code="ok",
+        ),
+    )
+    multi_store.apply_certified_decision("shape_1", dec_s1, repaired_value={"a": 1})
+    multi_store.apply_certified_decision("shape_2", dec_s2, repaired_value={"b": 2})
+    replayed_s1 = multi_store.apply_certified_decision(
+        "shape_1", dec_s1, repaired_value={"a": 1}
+    )
+    assert replayed_s1.shape == "shape_1"
+    assert len(multi_store.get_certificates()) == 2

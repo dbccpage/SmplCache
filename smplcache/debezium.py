@@ -42,6 +42,91 @@ _DDL_TABLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NON_UNIQUE_DEFAULT_EVENT_IDS: frozenset[str] = frozenset(
+    {
+        "unknown",
+        "debezium_evt",
+        "wal2json",
+        "ddl",
+        "malformed_payload",
+        "malformed_wal2json_v1",
+        "wal_0_0",
+        "tx_boundary",
+    }
+)
+
+
+def parse_postgres_lsn(lsn: str | int | None) -> int | None:
+    """
+    Parse a PostgreSQL WAL Log Sequence Number (`"X/Y"` hex format), an integer
+    LSN offset, or a `"seq:N"` sequence clock into a comparable non-negative
+    64-bit integer. Returns `None` if `lsn` cannot be parsed as a valid LSN.
+    """
+    if lsn is None or isinstance(lsn, bool):
+        return None
+    if isinstance(lsn, int):
+        return lsn if lsn >= 0 else None
+    s = str(lsn).strip()
+    if not s:
+        return None
+    if "/" in s:
+        parts = s.split("/")
+        if len(parts) != 2:
+            return None
+        high_s, low_s = parts[0].strip(), parts[1].strip()
+        if not high_s or not low_s:
+            return None
+        try:
+            high = int(high_s, 16)
+            low = int(low_s, 16)
+        except ValueError:
+            return None
+        if high < 0 or low < 0 or high > 0xFFFFFFFF or low > 0xFFFFFFFF:
+            return None
+        return (high << 32) | low
+    if s.lower().startswith("seq:"):
+        seq_part = s[4:].strip()
+        if seq_part.isdigit():
+            return int(seq_part)
+        return None
+    if s.isdigit():
+        return int(s)
+    return None
+
+
+def is_lsn_at_or_below_watermark(
+    candidate_lsn: str | int | None,
+    watermark_lsn: str | int | None,
+) -> bool:
+    """
+    Return `True` if both `candidate_lsn` and `watermark_lsn` represent valid
+    comparable LSNs in the same format family and `candidate_lsn <= watermark_lsn`.
+    """
+    if (
+        candidate_lsn is None
+        or watermark_lsn is None
+        or isinstance(candidate_lsn, bool)
+        or isinstance(watermark_lsn, bool)
+    ):
+        return False
+    c_str = str(candidate_lsn).strip()
+    w_str = str(watermark_lsn).strip()
+    if not c_str or not w_str:
+        return False
+    if c_str == w_str:
+        return True
+    c_has_slash = "/" in c_str
+    w_has_slash = "/" in w_str
+    c_is_seq = c_str.lower().startswith("seq:")
+    w_is_seq = w_str.lower().startswith("seq:")
+    if c_has_slash != w_has_slash or c_is_seq != w_is_seq:
+        return False
+    c_int = parse_postgres_lsn(candidate_lsn)
+    w_int = parse_postgres_lsn(watermark_lsn)
+    if c_int is None or w_int is None:
+        return False
+    return c_int <= w_int
+
 
 def _clean_ident(raw: str) -> str:
     return raw.replace('"', "").strip()
@@ -326,15 +411,13 @@ def parse_wal_record(
             )
         )
         xid_v1 = str(raw_xid) if raw_xid is not None else None
-        def_lsn = (
-            str(body.get("nextlsn", body.get("lsn", xid_v1)))
-            if (
-                body.get("nextlsn") is not None
-                or body.get("lsn") is not None
-                or xid_v1 is not None
-            )
+        raw_explicit_lsn = body.get("nextlsn", body.get("lsn"))
+        explicit_lsn_v1 = (
+            str(raw_explicit_lsn)
+            if raw_explicit_lsn is not None and str(raw_explicit_lsn) != ""
             else None
         )
+        def_lsn = explicit_lsn_v1 or xid_v1
         try:
             evt_v1 = _decode_wal2json_v1_change(
                 dict(body),
@@ -359,7 +442,7 @@ def parse_wal_record(
                 tx_id=xid_v1,
                 event=bad_evt,
                 relation=normalize_relation(raw_tbl) or "*",
-                lsn=bad_lsn,
+                lsn=explicit_lsn_v1,
             )
         v1_col_types: dict[str, str] = {}
         if isinstance(body.get("columnnames"), list) and isinstance(
@@ -374,7 +457,7 @@ def parse_wal_record(
             event=evt_v1,
             relation=normalize_relation(evt_v1.relation),
             column_types=v1_col_types,
-            lsn=evt_v1.boundary_clock,
+            lsn=explicit_lsn_v1,
         )
 
     # 1. Debezium Transaction Metadata Topic (`status`: "BEGIN" | "END" | "ROLLBACK" | "ABORT")
@@ -384,13 +467,10 @@ def parse_wal_record(
         and "op" not in body
     ):
         tx_id = str(body.get("id")) if body.get("id") is not None else None
+        raw_tx_lsn = body.get("lsn", body.get("ts_ms"))
         tx_lsn = (
-            str(body.get("lsn", body.get("ts_ms", tx_id)))
-            if (
-                body.get("lsn") is not None
-                or body.get("ts_ms") is not None
-                or tx_id is not None
-            )
+            str(raw_tx_lsn)
+            if raw_tx_lsn is not None and str(raw_tx_lsn) != ""
             else None
         )
         evt_cnt_raw = body.get("event_count")
@@ -414,7 +494,13 @@ def parse_wal_record(
             if body.get("xid") is not None
             else (str(body.get("txId")) if body.get("txId") is not None else None)
         )
-        lsn = str(body.get("lsn", body.get("nextlsn", "wal2json")))
+        raw_v2_lsn = body.get("lsn", body.get("nextlsn"))
+        explicit_v2_lsn = (
+            str(raw_v2_lsn)
+            if raw_v2_lsn is not None and str(raw_v2_lsn) != ""
+            else None
+        )
+        lsn = explicit_v2_lsn or "wal2json"
         tbl_schema = str(body.get("schema", "")).strip()
         tbl_name = str(body.get("table", "")).strip()
         full_rel = (
@@ -422,7 +508,7 @@ def parse_wal_record(
         )
 
         if action in ("B", "BEGIN"):
-            return WalParsedRecord(record_kind="BEGIN", tx_id=xid, lsn=lsn)
+            return WalParsedRecord(record_kind="BEGIN", tx_id=xid, lsn=explicit_v2_lsn)
         if action in ("C", "COMMIT"):
             evt_cnt_raw = body.get("event_count")
             evt_cnt = int(evt_cnt_raw) if isinstance(evt_cnt_raw, int) else None
@@ -430,10 +516,12 @@ def parse_wal_record(
                 record_kind="COMMIT",
                 tx_id=xid,
                 expected_event_count=evt_cnt,
-                lsn=lsn,
+                lsn=explicit_v2_lsn,
             )
         if action in ("R", "ROLLBACK", "ABORT"):
-            return WalParsedRecord(record_kind="ROLLBACK", tx_id=xid, lsn=lsn)
+            return WalParsedRecord(
+                record_kind="ROLLBACK", tx_id=xid, lsn=explicit_v2_lsn
+            )
 
         if action == "M":
             prefix = str(body.get("prefix", "")).lower()
@@ -455,7 +543,7 @@ def parse_wal_record(
                 tx_id=xid,
                 event=evt,
                 relation=normalize_relation(m_rel) or "*",
-                lsn=lsn,
+                lsn=explicit_v2_lsn,
             )
 
         if action == "T":
@@ -470,7 +558,7 @@ def parse_wal_record(
                 tx_id=xid,
                 event=evt,
                 relation=normalize_relation(full_rel),
-                lsn=lsn,
+                lsn=explicit_v2_lsn,
             )
 
         w_old: dict[str, Any] = {}
@@ -557,7 +645,7 @@ def parse_wal_record(
             event=evt,
             relation=normalize_relation(full_rel),
             column_types=w_col_types,
-            lsn=lsn,
+            lsn=explicit_v2_lsn,
         )
 
     # 3. Explicit Debezium DDL / Schema Change event (`ddl` or `tableChanges`)
@@ -579,7 +667,13 @@ def parse_wal_record(
             if match:
                 tbl = _clean_ident(match.group(1))
         full_rel = f"{sch}.{tbl}" if sch and tbl and "." not in tbl else (tbl or "*")
-        lsn = str(source.get("lsn", body.get("ts_ms", "ddl")))
+        raw_ddl_lsn = source.get("lsn", body.get("lsn", body.get("ts_ms")))
+        ddl_lsn = (
+            str(raw_ddl_lsn)
+            if raw_ddl_lsn is not None and str(raw_ddl_lsn) != ""
+            else None
+        )
+        lsn = ddl_lsn or "ddl"
         tx_id = str(source.get("txId")) if source.get("txId") is not None else None
         evt = WriteEvent(
             relation=full_rel,
@@ -593,7 +687,7 @@ def parse_wal_record(
             tx_id=tx_id,
             event=evt,
             relation=normalize_relation(full_rel) or "*",
-            lsn=lsn,
+            lsn=ddl_lsn,
         )
 
     # 4. Standard Debezium Change Event (`op`: "c"|"r"|"u"|"d"|"t"|"m")
@@ -621,13 +715,16 @@ def parse_wal_record(
         or body.get("event_id")
         or "debezium_evt"
     )
-    lsn_val = str(
+    raw_src_lsn = (
         source.get("lsn")
         or source.get("commit_lsn")
         or source.get("change_lsn")
-        or tx_block.get("id")
-        or event_id
+        or body.get("lsn")
     )
+    rec_lsn = (
+        str(raw_src_lsn) if raw_src_lsn is not None and str(raw_src_lsn) != "" else None
+    )
+    lsn_val = str(raw_src_lsn or tx_block.get("id") or event_id)
 
     if op_code == "t":
         evt = WriteEvent(
@@ -642,7 +739,7 @@ def parse_wal_record(
             event=evt,
             relation=normalize_relation(full_rel),
             column_types=col_types,
-            lsn=lsn_val,
+            lsn=rec_lsn,
         )
 
     if op_code == "m":
@@ -666,7 +763,7 @@ def parse_wal_record(
             tx_id=tx_id,
             event=evt,
             relation=normalize_relation(m_rel) or "*",
-            lsn=lsn_val,
+            lsn=rec_lsn,
         )
 
     before_raw = body.get("before")
@@ -710,7 +807,7 @@ def parse_wal_record(
         event=evt,
         relation=normalize_relation(full_rel),
         column_types=col_types,
-        lsn=lsn_val,
+        lsn=rec_lsn,
     )
 
 
@@ -767,6 +864,9 @@ class WalStreamProcessor:
     numeric_cols: frozenset[str] = field(default_factory=frozenset)
     complete_relations: frozenset[str] = field(default_factory=frozenset)
     strict_transactions: bool = False
+    watermark_lsn: str | None = None
+    watermark_store: Any | None = None
+    stream_id: str = "default"
     is_invalidated: bool = field(default=False, init=False)
     last_boundary_clock: str | None = field(default=None, init=False)
     _sequence_clock: int = field(default=0, init=False)
@@ -779,6 +879,8 @@ class WalStreamProcessor:
     _known_table_cols: dict[str, frozenset[str]] = field(
         default_factory=dict, init=False
     )
+    _committed_tx_ids: set[str] = field(default_factory=set, init=False)
+    _committed_event_ids: set[str] = field(default_factory=set, init=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -795,10 +897,119 @@ class WalStreamProcessor:
                 if str(r).strip()
             ),
         )
+        if (
+            self.watermark_lsn is None
+            and self.watermark_store is not None
+            and hasattr(self.watermark_store, "get_watermark")
+        ):
+            stored_wm = self.watermark_store.get_watermark(self.stream_id)
+            if stored_wm is not None and str(stored_wm).strip():
+                self.watermark_lsn = str(stored_wm).strip()
+                self.last_boundary_clock = self.watermark_lsn
+        elif self.watermark_lsn is not None and str(self.watermark_lsn).strip():
+            self.watermark_lsn = str(self.watermark_lsn).strip()
+            self.last_boundary_clock = self.watermark_lsn
+            if self.watermark_store is not None and hasattr(
+                self.watermark_store, "set_watermark"
+            ):
+                self.watermark_store.set_watermark(self.watermark_lsn, self.stream_id)
 
     @property
     def boundary_clock(self) -> str | None:
         return self.last_boundary_clock
+
+    def _persist_watermark(self, candidate_lsn: str | None) -> None:
+        if candidate_lsn is None:
+            return
+        c_str = str(candidate_lsn).strip()
+        if not c_str or c_str.lower().startswith("seq:"):
+            return
+        if parse_postgres_lsn(c_str) is None:
+            return
+        if self.watermark_lsn is not None and is_lsn_at_or_below_watermark(
+            c_str, self.watermark_lsn
+        ):
+            return
+        self.watermark_lsn = c_str
+        if self.watermark_store is not None and hasattr(
+            self.watermark_store, "set_watermark"
+        ):
+            self.watermark_store.set_watermark(self.watermark_lsn, self.stream_id)
+
+    def checkpoint_state(self) -> dict[str, Any]:
+        """
+        Export durable processor checkpoint state (committed watermark LSN,
+        committed transaction/event IDs, and observed schema metadata).
+        Uncommitted in-flight transactions are excluded so that crash recovery
+        discards partial uncommitted transactions.
+        """
+        return {
+            "stream_id": self.stream_id,
+            "watermark_lsn": self.watermark_lsn,
+            "last_boundary_clock": self.last_boundary_clock,
+            "is_invalidated": self.is_invalidated,
+            "committed_tx_ids": sorted(self._committed_tx_ids),
+            "committed_event_ids": sorted(self._committed_event_ids),
+            "known_table_types": {
+                k: dict(v) for k, v in self._known_table_types.items()
+            },
+            "known_table_cols": {
+                k: sorted(v) for k, v in self._known_table_cols.items()
+            },
+        }
+
+    def restore_checkpoint(self, state: Mapping[str, Any]) -> None:
+        """
+        Restore processor state from a `checkpoint_state()` dictionary and
+        discard any uncommitted in-flight transaction buffers or savepoints.
+        """
+        if "stream_id" in state and state["stream_id"] is not None:
+            self.stream_id = str(state["stream_id"])
+        wm = state.get("watermark_lsn")
+        self.watermark_lsn = (
+            str(wm).strip() if wm is not None and str(wm).strip() else None
+        )
+        lbc = state.get("last_boundary_clock")
+        self.last_boundary_clock = (
+            str(lbc).strip()
+            if lbc is not None and str(lbc).strip()
+            else self.watermark_lsn
+        )
+        if "is_invalidated" in state:
+            self.is_invalidated = bool(state["is_invalidated"])
+        raw_tx_ids = state.get("committed_tx_ids")
+        if isinstance(raw_tx_ids, Iterable) and not isinstance(
+            raw_tx_ids, (str, bytes)
+        ):
+            self._committed_tx_ids = {str(x) for x in raw_tx_ids if x is not None}
+        raw_evt_ids = state.get("committed_event_ids")
+        if isinstance(raw_evt_ids, Iterable) and not isinstance(
+            raw_evt_ids, (str, bytes)
+        ):
+            self._committed_event_ids = {str(x) for x in raw_evt_ids if x is not None}
+        raw_types = state.get("known_table_types")
+        if isinstance(raw_types, Mapping):
+            self._known_table_types = {
+                str(k): {str(ck): str(cv) for ck, cv in v.items()}
+                for k, v in raw_types.items()
+                if isinstance(v, Mapping)
+            }
+        raw_cols = state.get("known_table_cols")
+        if isinstance(raw_cols, Mapping):
+            self._known_table_cols = {
+                str(k): frozenset(str(c) for c in v)
+                for k, v in raw_cols.items()
+                if isinstance(v, Iterable) and not isinstance(v, (str, bytes))
+            }
+        self._active_tx_id = None
+        self._tx_buffer.clear()
+        self._savepoints.clear()
+        if (
+            self.watermark_lsn is not None
+            and self.watermark_store is not None
+            and hasattr(self.watermark_store, "set_watermark")
+        ):
+            self.watermark_store.set_watermark(self.watermark_lsn, self.stream_id)
 
     def _advance_boundary_clock(self, candidate: str | None = None) -> str:
         self._sequence_clock += 1
@@ -1078,12 +1289,28 @@ class WalStreamProcessor:
                         )
                     )
                 )
-                raw_batch_lsn = body.get("nextlsn", body.get("lsn", batch_tx_id))
+                raw_batch_lsn = body.get("nextlsn", body.get("lsn"))
                 batch_lsn = (
                     str(raw_batch_lsn)
                     if raw_batch_lsn is not None and str(raw_batch_lsn) != ""
                     else None
                 )
+                if self._active_tx_id is None and (
+                    (
+                        batch_lsn is not None
+                        and is_lsn_at_or_below_watermark(batch_lsn, self.watermark_lsn)
+                    )
+                    or (
+                        batch_tx_id is not None
+                        and batch_tx_id in self._committed_tx_ids
+                    )
+                ):
+                    return [
+                        self._make_preserve_tx_decision(
+                            "duplicate_lsn_skipped", batch_tx_id, batch_lsn
+                        )
+                    ], cache
+
                 decoder = PostgresLogicalStreamDecoder(
                     target_schema="",
                     complete_relations=self.complete_relations,
@@ -1109,8 +1336,12 @@ class WalStreamProcessor:
                 parsed_records: list[WalParsedRecord] = []
                 for idx, evt in enumerate(events):
                     c_types: dict[str, str] = {}
+                    ch_lsn: str | None = None
                     if idx < len(raw_changes) and isinstance(raw_changes[idx], Mapping):
                         ch = raw_changes[idx]
+                        raw_ch_lsn = ch.get("nextlsn", ch.get("lsn"))
+                        if raw_ch_lsn is not None and str(raw_ch_lsn) != "":
+                            ch_lsn = str(raw_ch_lsn)
                         c_names = ch.get("columnnames", [])
                         c_tlist = ch.get("columntypes", [])
                         if (
@@ -1129,7 +1360,7 @@ class WalStreamProcessor:
                             event=evt,
                             relation=normalize_relation(evt.relation),
                             column_types=c_types,
-                            lsn=evt.boundary_clock or batch_lsn,
+                            lsn=ch_lsn or batch_lsn,
                         )
                     )
 
@@ -1161,6 +1392,25 @@ class WalStreamProcessor:
                     cache = self._invoke_on_invalidate(cache, on_invalidate)
                     return [dec], cache
 
+                if parsed_records and self.watermark_lsn is not None:
+                    filtered_records = [
+                        item
+                        for item in parsed_records
+                        if not (
+                            item.lsn is not None
+                            and is_lsn_at_or_below_watermark(
+                                item.lsn, self.watermark_lsn
+                            )
+                        )
+                    ]
+                    if not filtered_records:
+                        return [
+                            self._make_preserve_tx_decision(
+                                "duplicate_lsn_skipped", batch_tx_id, batch_lsn
+                            )
+                        ], cache
+                    parsed_records = filtered_records
+
                 decisions_batch: list[Decision] = []
                 tx_invalidated = False
                 for item in parsed_records:
@@ -1190,6 +1440,31 @@ class WalStreamProcessor:
                     )
                 elif batch_lsn is not None:
                     self._advance_boundary_clock(batch_lsn)
+                elif (
+                    all(item.lsn is None for item in parsed_records)
+                    and batch_tx_id is not None
+                ):
+                    self._advance_boundary_clock(batch_tx_id)
+
+                if batch_tx_id is not None:
+                    self._committed_tx_ids.add(batch_tx_id)
+                for item in parsed_records:
+                    if (
+                        item.event is not None
+                        and item.event.event_id
+                        and str(item.event.event_id)
+                        not in _NON_UNIQUE_DEFAULT_EVENT_IDS
+                    ):
+                        self._committed_event_ids.add(str(item.event.event_id))
+                eff_batch_lsn = (
+                    batch_lsn
+                    if (
+                        batch_lsn is not None
+                        and parse_postgres_lsn(batch_lsn) is not None
+                    )
+                    else (parsed_records[-1].lsn if parsed_records else None)
+                )
+                self._persist_watermark(eff_batch_lsn)
                 return decisions_batch, cache
 
         rec = parse_wal_record(
@@ -1311,6 +1586,23 @@ class WalStreamProcessor:
             ], cache
 
         if rec.record_kind == "COMMIT":
+            if (
+                rec.lsn is not None
+                and is_lsn_at_or_below_watermark(rec.lsn, self.watermark_lsn)
+            ) or (
+                rec.tx_id is not None
+                and rec.tx_id != "__anonymous_tx__"
+                and rec.tx_id in self._committed_tx_ids
+            ):
+                self._tx_buffer.clear()
+                self._savepoints.clear()
+                self._active_tx_id = None
+                return [
+                    self._make_preserve_tx_decision(
+                        "duplicate_lsn_skipped", rec.tx_id, rec.lsn
+                    )
+                ], cache
+
             if self._active_tx_id is None:
                 dec = self._make_tx_violation_decision(
                     "transaction_boundary_violation", rec.tx_id, rec.lsn
@@ -1345,10 +1637,28 @@ class WalStreamProcessor:
                 cache = self._invoke_on_invalidate(cache, on_invalidate)
                 return [dec], cache
 
+            eff_tx_id = rec.tx_id or self._active_tx_id
             buffered = list(self._tx_buffer)
             self._tx_buffer.clear()
             self._savepoints.clear()
             self._active_tx_id = None
+
+            if buffered and self.watermark_lsn is not None:
+                filtered_buffered = [
+                    item
+                    for item in buffered
+                    if not (
+                        item.lsn is not None
+                        and is_lsn_at_or_below_watermark(item.lsn, self.watermark_lsn)
+                    )
+                ]
+                if not filtered_buffered:
+                    return [
+                        self._make_preserve_tx_decision(
+                            "duplicate_lsn_skipped", rec.tx_id, rec.lsn
+                        )
+                    ], cache
+                buffered = filtered_buffered
 
             decisions: list[Decision] = []
             tx_invalidated = False
@@ -1376,6 +1686,24 @@ class WalStreamProcessor:
                 )
             elif rec.lsn is not None:
                 self._advance_boundary_clock(rec.lsn)
+            elif all(item.lsn is None for item in buffered) and rec.tx_id is not None:
+                self._advance_boundary_clock(rec.tx_id)
+
+            if eff_tx_id and eff_tx_id != "__anonymous_tx__":
+                self._committed_tx_ids.add(eff_tx_id)
+            for item in buffered:
+                if (
+                    item.event is not None
+                    and item.event.event_id
+                    and str(item.event.event_id) not in _NON_UNIQUE_DEFAULT_EVENT_IDS
+                ):
+                    self._committed_event_ids.add(str(item.event.event_id))
+            eff_commit_lsn = (
+                rec.lsn
+                if (rec.lsn is not None and parse_postgres_lsn(rec.lsn) is not None)
+                else (buffered[-1].lsn if buffered else None)
+            )
+            self._persist_watermark(eff_commit_lsn)
             return decisions, cache
 
         # DATA or SCHEMA_CHANGE record
@@ -1403,7 +1731,30 @@ class WalStreamProcessor:
             cache = self._invoke_on_invalidate(cache, on_invalidate)
             return [dec], cache
 
+        rec_lsn = rec.lsn
+        evt_id = (
+            str(rec.event.event_id)
+            if (
+                rec.event is not None
+                and rec.event.event_id
+                and str(rec.event.event_id) not in _NON_UNIQUE_DEFAULT_EVENT_IDS
+            )
+            else None
+        )
+        if (
+            rec_lsn is not None
+            and is_lsn_at_or_below_watermark(rec_lsn, self.watermark_lsn)
+        ) or (evt_id is not None and evt_id in self._committed_event_ids):
+            return [
+                self._make_preserve_tx_decision(
+                    "duplicate_lsn_skipped", rec.tx_id, rec_lsn
+                )
+            ], cache
+
         d, cache = self._apply_single_record(rec, cache, on_invalidate)
+        if evt_id is not None:
+            self._committed_event_ids.add(evt_id)
+        self._persist_watermark(rec_lsn)
         return [d], cache
 
     def finalize(

@@ -20,6 +20,11 @@ from decimal import Decimal
 import json
 from typing import TYPE_CHECKING, Any
 
+from smplcache.debezium import (
+    _NON_UNIQUE_DEFAULT_EVENT_IDS,
+    is_lsn_at_or_below_watermark,
+    parse_postgres_lsn,
+)
 from smplcache.join import (
     JoinAuxState,
     JoinCacheManager,
@@ -119,6 +124,36 @@ class SmplCacheStore(ABC):
     ) -> Certificate:
         pass
 
+    def get_watermark(self, stream_id: str = "default") -> str | None:
+        return None
+
+    def set_watermark(self, lsn: str, stream_id: str = "default") -> None:
+        pass
+
+    def advance_watermark(self, lsn: str, stream_id: str = "default") -> bool:
+        if (
+            stream_id != "default"
+            and parse_postgres_lsn(lsn) is None
+            and parse_postgres_lsn(stream_id) is not None
+        ):
+            eff_lsn, eff_stream = str(stream_id).strip(), str(lsn).strip()
+        else:
+            eff_lsn, eff_stream = str(lsn).strip(), str(stream_id).strip()
+        if not eff_lsn:
+            return False
+        current = self.get_watermark(eff_stream)
+        if current is not None and is_lsn_at_or_below_watermark(eff_lsn, current):
+            return False
+        self.set_watermark(eff_lsn, eff_stream)
+        return True
+
+    def apply_decision(
+        self, key: str, decision: Decision, *, repaired_value: Any = _UNSET
+    ) -> Certificate:
+        return self.apply_certified_decision(
+            key, decision, repaired_value=repaired_value
+        )
+
 
 class InMemoryStoreAdapter(SmplCacheStore):
     """
@@ -138,6 +173,8 @@ class InMemoryStoreAdapter(SmplCacheStore):
         self._store: dict[str, Any] = {}
         self._certificates: list[Certificate] = []
         self._receipt_index: dict[tuple[str, str], tuple[str, str]] = {}
+        self._receipt_certs: dict[tuple[str, str], Certificate] = {}
+        self._watermarks: dict[str, str] = {}
         self._max_certificates = max_certificates
 
     @property
@@ -156,25 +193,78 @@ class InMemoryStoreAdapter(SmplCacheStore):
             return True
         return False
 
+    def get_watermark(self, stream_id: str = "default") -> str | None:
+        return self._watermarks.get(stream_id)
+
+    def set_watermark(self, lsn: str, stream_id: str = "default") -> None:
+        lsn_str = str(lsn).strip()
+        if not lsn_str:
+            return
+        current = self._watermarks.get(stream_id)
+        if current is not None and is_lsn_at_or_below_watermark(lsn_str, current):
+            return
+        self._watermarks[stream_id] = lsn_str
+
     def apply_certified_decision(
         self, key: str, decision: Decision, *, repaired_value: Any = _UNSET
     ) -> Certificate:
         has_repaired = repaired_value is not _UNSET
         cert = _effective_certificate(decision, has_repaired_value=has_repaired)
-        if len(self._certificates) >= self._max_certificates:
-            raise StoreApplicationError(
-                f"receipt cap of {self._max_certificates} reached; application refused"
-            )
         receipt_id = (key, str(cert.event_id))
         sig = (cert.decision_kind.value, cert.reason_code)
         if (
             cert.event_id
             and str(cert.event_id) != "unknown"
             and receipt_id in self._receipt_index
-            and self._receipt_index[receipt_id] != sig
         ):
+            if self._receipt_index[receipt_id] != sig:
+                raise StoreApplicationError(
+                    f"conflicting receipt for key={key!r}, event_id={cert.event_id!r}"
+                )
+            try:
+                if cert.decision_kind == DecisionKind.REPAIR:
+                    if repaired_value is None:
+                        raise StoreApplicationError(
+                            "repaired cache value readback failed"
+                        )
+                    self.set(key, repaired_value)
+                    readback = self.get(key)
+                    if (
+                        readback is None
+                        or key not in self._store
+                        or readback != repaired_value
+                    ):
+                        raise StoreApplicationError(
+                            "repaired cache value readback failed"
+                        )
+                elif cert.decision_kind in (
+                    DecisionKind.INVALIDATE,
+                    DecisionKind.UNSUPPORTED,
+                ):
+                    self.delete(key)
+                    remaining = self.get(key)
+                    if remaining is not None or key in self._store:
+                        raise StoreApplicationError("cache key remains after eviction")
+            except StoreApplicationError:
+                raise
+            except Exception as exc:
+                raise StoreApplicationError("cache application failed") from exc
+            stored_cert = self._receipt_certs.get(receipt_id)
+            if stored_cert is not None:
+                return _clone_certificate(stored_cert)
+            for existing in reversed(self._certificates):
+                if (
+                    existing.shape == cert.shape
+                    and str(existing.event_id) == str(cert.event_id)
+                    and existing.decision_kind == cert.decision_kind
+                    and existing.reason_code == cert.reason_code
+                ):
+                    return _clone_certificate(existing)
+            return _clone_certificate(cert)
+
+        if len(self._certificates) >= self._max_certificates:
             raise StoreApplicationError(
-                f"conflicting receipt for key={key!r}, event_id={cert.event_id!r}"
+                f"receipt cap of {self._max_certificates} reached; application refused"
             )
         try:
             if cert.decision_kind == DecisionKind.REPAIR:
@@ -196,9 +286,11 @@ class InMemoryStoreAdapter(SmplCacheStore):
                 remaining = self.get(key)
                 if remaining is not None or key in self._store:
                     raise StoreApplicationError("cache key remains after eviction")
-            self._certificates.append(_clone_certificate(cert))
+            cloned_cert = _clone_certificate(cert)
+            self._certificates.append(cloned_cert)
             if cert.event_id and str(cert.event_id) != "unknown":
                 self._receipt_index[receipt_id] = sig
+                self._receipt_certs[receipt_id] = _clone_certificate(cert)
         except StoreApplicationError:
             raise
         except Exception as exc:
@@ -242,6 +334,36 @@ class RedisStoreAdapter(SmplCacheStore):
             del self._mock_memory[key]
             return True
         return False
+
+    def get_watermark(self, stream_id: str = "default") -> str | None:
+        wm_key = f"smpl:watermark:{stream_id}"
+        raw = self._raw_get(wm_key)
+        if raw is None:
+            return None
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        raw_str = str(raw).strip()
+        if not raw_str:
+            return None
+        try:
+            parsed = json.loads(raw_str)
+            return str(parsed) if parsed is not None else None
+        except Exception:
+            return raw_str
+
+    def set_watermark(self, lsn: str, stream_id: str = "default") -> None:
+        lsn_str = str(lsn).strip()
+        if not lsn_str:
+            return
+        current = self.get_watermark(stream_id)
+        if current is not None and is_lsn_at_or_below_watermark(lsn_str, current):
+            return
+        wm_key = f"smpl:watermark:{stream_id}"
+        raw = json.dumps(lsn_str)
+        if self.redis is not None:
+            self.redis.set(wm_key, raw)
+        else:
+            self._mock_memory[wm_key] = raw
 
     def apply_certified_decision(
         self, key: str, decision: Decision, *, repaired_value: Any = _UNSET
@@ -311,20 +433,42 @@ class RegisteredShapesRegistry:
     `InMemoryStoreAdapter` and tracking effective applied decision telemetry.
     """
 
-    def __init__(self, max_certificates: int = DEFAULT_MAX_CERTIFICATES) -> None:
+    def __init__(
+        self,
+        max_certificates: int | SmplCacheStore = DEFAULT_MAX_CERTIFICATES,
+        *,
+        store: SmplCacheStore | None = None,
+        stream_id: str = "default",
+    ) -> None:
         self.shapes: dict[str, QueryShape | MultiTableJoinShape] = {}
         self.runtime_states: dict[
             str, AggregateCache | JoinCacheManager | SortedMultisetExtremumCache
         ] = {}
         self.aux_states: dict[str, JoinAuxState] = {}
         self.substrates: dict[str, ColdRebuildSubstrate] = {}
-        self.store = InMemoryStoreAdapter(max_certificates=max_certificates)
+        if isinstance(max_certificates, SmplCacheStore):
+            self.store: SmplCacheStore = max_certificates
+        elif store is not None:
+            self.store = store
+        else:
+            self.store = InMemoryStoreAdapter(max_certificates=max_certificates)
+        self.stream_id = stream_id
+        self._applied_events: dict[tuple[str, str], dict[str, Any]] = {}
+        self._applied_event_ids: set[str] = set()
+        self._current_batch_lsn: str | None = None
         self.decision_counts: dict[str, int] = {
             "preserve": 0,
             "repair": 0,
             "invalidate": 0,
             "unsupported": 0,
         }
+
+    def get_watermark(self, stream_id: str | None = None) -> str | None:
+        return self.store.get_watermark(stream_id or self.stream_id)
+
+    def set_watermark(self, lsn: str, stream_id: str | None = None) -> None:
+        self._current_batch_lsn = None
+        self.store.set_watermark(lsn, stream_id or self.stream_id)
 
     def register_shape(
         self,
@@ -335,6 +479,7 @@ class RegisteredShapesRegistry:
         ) = None,
         aux_state: JoinAuxState | None = None,
         substrate: ColdRebuildSubstrate | None = None,
+        initial_value: Any = _UNSET,
     ) -> None:
         self.shapes[shape.name] = shape
         if runtime_state is not None:
@@ -342,6 +487,8 @@ class RegisteredShapesRegistry:
             self.store.set(shape.name, _extract_runtime_values(runtime_state))
         else:
             self.runtime_states.pop(shape.name, None)
+            if initial_value is not _UNSET:
+                self.store.set(shape.name, initial_value)
         if aux_state is not None:
             self.aux_states[shape.name] = aux_state
         else:
@@ -350,6 +497,25 @@ class RegisteredShapesRegistry:
             self.substrates[shape.name] = substrate
         else:
             self.substrates.pop(shape.name, None)
+
+    def register(
+        self,
+        shape: QueryShape | MultiTableJoinShape,
+        *,
+        runtime_state: (
+            AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | None
+        ) = None,
+        aux_state: JoinAuxState | None = None,
+        substrate: ColdRebuildSubstrate | None = None,
+        initial_value: Any = _UNSET,
+    ) -> None:
+        self.register_shape(
+            shape,
+            runtime_state=runtime_state,
+            aux_state=aux_state,
+            substrate=substrate,
+            initial_value=initial_value,
+        )
 
     def _shape_matches_event(
         self, shape: QueryShape | MultiTableJoinShape, event: WriteEvent
@@ -421,10 +587,80 @@ class RegisteredShapesRegistry:
                 self.aux_states[shape.name] = old_aux
         self.store.set(shape.name, _extract_runtime_values(runtime_state))
 
+    @staticmethod
+    def _event_payload_signature(event: WriteEvent) -> tuple[Any, ...]:
+        return (
+            normalize_relation(event.relation),
+            event.operation,
+            tuple(sorted((str(k), repr(v)) for k, v in event.old.items())),
+            tuple(sorted((str(k), repr(v)) for k, v in event.new.items())),
+        )
+
     def process_write_event(self, event: WriteEvent) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
+        store_wm = self.store.get_watermark(self.stream_id)
+        evt_lsn = (
+            str(event.boundary_clock).strip()
+            if event.boundary_clock is not None and str(event.boundary_clock).strip()
+            else None
+        )
+        evt_id = str(event.event_id) if event.event_id else "unknown"
+        is_known_evt_id = evt_id not in _NON_UNIQUE_DEFAULT_EVENT_IDS
+        evt_sig = self._event_payload_signature(event)
+
+        is_fresh_batch_sibling = (
+            evt_lsn is not None
+            and store_wm is not None
+            and evt_lsn == str(store_wm).strip()
+            and self._current_batch_lsn == evt_lsn
+            and is_known_evt_id
+            and evt_id.startswith(f"wal_{evt_lsn}_")
+            and evt_id not in self._applied_event_ids
+        )
+        lsn_already_applied = (
+            evt_lsn is not None
+            and store_wm is not None
+            and is_lsn_at_or_below_watermark(evt_lsn, store_wm)
+            and not is_fresh_batch_sibling
+        )
+
+        matched_any = False
+        skipped_any = False
         for shape in self.shapes.values():
             if self._shape_matches_event(shape, event):
+                matched_any = True
+                applied_key = (shape.name, evt_id)
+                already_applied_entry = (
+                    self._applied_events.get(applied_key) if is_known_evt_id else None
+                )
+                if lsn_already_applied or (
+                    already_applied_entry is not None
+                    and already_applied_entry.get("sig") == evt_sig
+                ):
+                    skipped_any = True
+                    dup_cert = Certificate(
+                        shape=shape.name,
+                        event_id=evt_id,
+                        relation=(
+                            shape.base_relation
+                            if isinstance(shape, MultiTableJoinShape)
+                            else shape.relation
+                        ),
+                        decision_kind=DecisionKind.PRESERVE,
+                        reason_code="duplicate_lsn_skipped",
+                        boundary_clock=evt_lsn or store_wm,
+                    )
+                    results.append(
+                        {
+                            "shape": shape.name,
+                            "decision": DecisionKind.PRESERVE.value,
+                            "reason": "duplicate_lsn_skipped",
+                            "proposed_decision": DecisionKind.PRESERVE.value,
+                            "certificate": asdict(dup_cert),
+                        }
+                    )
+                    continue
+
                 runtime_state = self.runtime_states.get(shape.name)
                 if runtime_state is not None:
                     if isinstance(runtime_state, JoinCacheManager):
@@ -469,15 +705,33 @@ class RegisteredShapesRegistry:
                     cert = self.store.apply_certified_decision(shape.name, dec)
 
                 self.decision_counts[cert.decision_kind.value] += 1
-                results.append(
-                    {
-                        "shape": shape.name,
-                        "decision": cert.decision_kind.value,
-                        "reason": cert.reason_code,
-                        "proposed_decision": dec.kind.value,
-                        "certificate": asdict(cert),
+                res_entry = {
+                    "shape": shape.name,
+                    "decision": cert.decision_kind.value,
+                    "reason": cert.reason_code,
+                    "proposed_decision": dec.kind.value,
+                    "certificate": asdict(cert),
+                }
+                if is_known_evt_id:
+                    self._applied_events[applied_key] = {
+                        "sig": evt_sig,
+                        "result": res_entry,
                     }
-                )
+                results.append(res_entry)
+
+        if matched_any and not skipped_any:
+            if is_known_evt_id:
+                self._applied_event_ids.add(evt_id)
+            if (
+                evt_lsn is not None
+                and not evt_lsn.lower().startswith("seq:")
+                and parse_postgres_lsn(evt_lsn) is not None
+            ):
+                self._current_batch_lsn = evt_lsn
+                self.store.set_watermark(evt_lsn, self.stream_id)
+        elif skipped_any:
+            self._current_batch_lsn = None
+
         return results
 
 

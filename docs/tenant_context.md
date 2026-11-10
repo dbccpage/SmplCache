@@ -177,3 +177,16 @@ testable here, but it does not reproduce PgCache's wire protocol, privilege
 checks, catalog monitoring or general SQL coverage. This is a bounded feature
 comparison, not evidence that SmplCache is faster or more complete.
 [PgCache compatibility](https://www.pgcache.com/docs/compatibility/).
+
+
+## Review guard corrections
+
+An unscoped QueryShape name cannot use the reserved `smplctx:` namespace. A
+shape wrapper does not turn a raw scoped key into a context-authorized read;
+use the original template and ReadContext, or its explicitly typed cache key.
+These API checks remain separate from authentication at the trusted boundary.
+
+Session/JWT compilation refuses unverified cast modifiers. This includes
+JSON/JSONB parameters that a SQL parser may erase during normalization; source
+tokens are checked before promoting an expression to a context parameter.
+Quoted setting names containing similar text remain ordinary string values.

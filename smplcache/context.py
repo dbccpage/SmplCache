@@ -17,7 +17,8 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
-from sqlglot import exp
+from sqlglot import Dialect, exp
+from sqlglot.tokens import TokenType
 
 from smplcache.predicates import Expr, Predicate, scalar
 
@@ -216,6 +217,10 @@ def cache_key(
             )
             raise MissingReadContext(f"Missing read context: {', '.join(missing)}")
     if context is None and not shape.context_keys and group is None:
+        if shape.name.startswith("smplctx:"):
+            raise MissingReadContext(
+                "An unscoped shape cannot name a scoped cache entry"
+            )
         return shape.name
     if not isinstance(context, ReadContext):
         raise MissingReadContext("A typed ReadContext is required")
@@ -281,6 +286,17 @@ def _text(node: Any) -> str | None:
     return None
 
 
+def _plain_cast(node: Any) -> bool:
+    return (
+        type(node) is exp.Cast
+        and not any(
+            value for key, value in node.args.items() if key not in ("this", "to")
+        )
+        and type(node.args.get("to")) is exp.DataType
+        and not node.args["to"].expressions
+    )
+
+
 def _jwt_path(node: Any, *, terminal: bool = True) -> tuple[str, ...] | None:
     node = _unwrap(node)
     if type(node) is exp.JSONExtractScalar and not terminal:
@@ -301,7 +317,7 @@ def _jwt_path(node: Any, *, terminal: bool = True) -> tuple[str, ...] | None:
             return None
         parent = _jwt_path(node.this, terminal=False)
         return None if parent is None else (*parent, key)
-    if type(node) is exp.Cast and str(node.args["to"].this).rsplit(".", 1)[-1] in (
+    if _plain_cast(node) and str(node.args["to"].this).rsplit(".", 1)[-1] in (
         "JSON",
         "JSONB",
     ):
@@ -318,6 +334,8 @@ def _jwt_path(node: Any, *, terminal: bool = True) -> tuple[str, ...] | None:
 
 def _session_param(node: Any, dialect: str, sql: str) -> ContextParam | None:
     if type(node) is exp.Cast:
+        if not _plain_cast(node):
+            return None
         inner = _session_param(_unwrap(node.this), dialect, sql)
         target = node.args.get("to")
         if (
@@ -389,6 +407,16 @@ def _session_param(node: Any, dialect: str, sql: str) -> ContextParam | None:
 def rewrite_session_parameters(
     stmt: exp.Expression, dialect: str, sql: str
 ) -> exp.Expression:
+    # sqlglot can erase JSON(n) type modifiers during parsing. Do not turn
+    # such an unverified source expression into a trusted context parameter.
+    tokens = Dialect.get_or_raise(dialect).tokenize(sql)
+    if any(
+        token.token_type in (TokenType.JSON, TokenType.JSONB)
+        and tokens[index + 1].token_type == TokenType.L_PAREN
+        for index, token in enumerate(tokens[:-1])
+    ):
+        return stmt
+
     def visit(node: exp.Expression) -> exp.Expression:
         param = _session_param(node, dialect, sql)
         if param is None:

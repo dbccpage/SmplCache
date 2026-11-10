@@ -117,3 +117,11 @@ DECIMAL(38,10) storage. This is a conservative source-storage admission boundary
 not recovery of precision already lost in an external database. The regression
 suite covers high-precision conditional literals, mixed-type and float predicate
 refusals, source-storage rounding, and sums beyond the active Decimal context.
+
+
+For exact row reconstruction, SQLite booleans are restored only from retained,
+unambiguous boolean source-type evidence. Integers are not guessed to be
+booleans, mixed relevant type evidence is refused, and unrelated columns do
+not impose extra type requirements. This preserves boolean IN/CASE without
+admitting integer/boolean coercion. Context templates must be bound before
+cold row access.

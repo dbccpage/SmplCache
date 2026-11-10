@@ -1,0 +1,296 @@
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
+# Copyright: Copyright 2026 Jeremy Carroll
+from decimal import Decimal
+import sqlite3
+import tempfile
+from pathlib import Path
+
+import fakeredis
+from hypothesis import given, settings, strategies as st
+import pytest
+
+from smplcache import ReadContext, parse_sql, parse_join_sql, parse_set_sql
+from smplcache.production import (
+    Authority,
+    Identity,
+    ProductionError,
+    Publisher,
+    RedisMirror,
+    binary_fingerprint,
+)
+from smplcache.production_runtime import Binding, RuntimeCatalog
+
+
+def catalog():
+    parsed = parse_sql(
+        "SELECT SUM(amount) FROM public.items WHERE tenant_id = current_setting('app.tenant_id')::int",
+        dialect="postgres",
+    )
+    assert parsed.is_supported, parsed.reason
+    assert parsed.shape is not None
+    return RuntimeCatalog(
+        [
+            Binding(
+                f"tenant-{tenant}",
+                parsed.shape,
+                ReadContext({"app.tenant_id": tenant}, source_id="pg"),
+            )
+            for tenant in (1, 2)
+        ]
+    )
+
+
+def setup(path, cat=None):
+    cat = cat or catalog()
+    identity = Identity(
+        "pg",
+        "instance",
+        "slot",
+        cat.fingerprint,
+        "schema",
+        "policy",
+        binary_fingerprint(),
+    )
+    authority = Authority.sqlite(str(path), "runtime")
+    lease = authority.acquire(identity, "worker", 300_000)
+    publisher = Publisher(
+        authority, identity, lease, RedisMirror(fakeredis.FakeRedis(), "runtime")
+    )
+    return cat, publisher
+
+
+def change(kind, old=None, new=None):
+    result = {"kind": kind, "schema": "public", "table": "items"}
+    if new is not None:
+        result.update(
+            columnnames=["id", "tenant_id", "amount"],
+            columntypes=["integer", "integer", "numeric"],
+            columnvalues=[new[k] for k in ("id", "tenant_id", "amount")],
+        )
+    if old is not None:
+        result["oldkeys"] = {
+            "keynames": ["id", "tenant_id", "amount"],
+            "keytypes": ["integer", "integer", "numeric"],
+            "keyvalues": [old[k] for k in ("id", "tenant_id", "amount")],
+        }
+    return result
+
+
+def values(publisher):
+    return {
+        key: entry["value"]
+        for key, entry in publisher.authority.view()[0]["manifest"]["outputs"].items()
+    }
+
+
+def test_multi_context_transaction_and_reconstruction(tmp_path):
+    cat, p = setup(tmp_path / "state.db")
+    rows = [{"id": 1, "tenant_id": 1, "amount": Decimal(3)}]
+    cat.bootstrap(p, {"public.items": rows}, 10, lambda _: None)
+    moved = {"id": 1, "tenant_id": 2, "amount": Decimal(9)}
+    payload = {"xid": 20, "change": [change("update", rows[0], moved)]}
+    cat.apply(p, payload, 20, 10, lambda _: None)
+    assert values(p) == {"tenant-1": {(): None}, "tenant-2": {(): Decimal(9)}}
+    p.authority.release(p.lease)
+    lease = p.authority.acquire(p.identity, "restarted", 300_000)
+    restarted = Publisher(
+        Authority(p.authority.connect, "runtime"), p.identity, lease, p.mirror
+    )
+    restarted.recover()
+    cat.apply(
+        restarted,
+        {"xid": 30, "change": [change("delete", moved)]},
+        30,
+        20,
+        lambda _: None,
+    )
+    assert values(restarted) == {"tenant-1": {(): None}, "tenant-2": {(): None}}
+
+
+def test_second_output_failure_leaves_first_output_unpublished(tmp_path, monkeypatch):
+    cat, p = setup(tmp_path / "state.db")
+    cat.bootstrap(p, {"public.items": []}, 10, lambda _: None)
+    before = p.authority.view()[0]
+    original = Binding.build
+
+    def failing(binding, tables):
+        if binding.key == "tenant-2":
+            raise RuntimeError("second output failed")
+        return original(binding, tables)
+
+    monkeypatch.setattr(Binding, "build", failing)
+    row = {"id": 1, "tenant_id": 1, "amount": 3}
+    with pytest.raises(RuntimeError):
+        cat.apply(
+            p,
+            {"xid": 20, "change": [change("insert", new=row)]},
+            20,
+            10,
+            lambda _: pytest.fail("ack before all outputs committed"),
+        )
+    assert p.authority.view()[0] == before
+
+
+def test_invalidated_context_remains_unservable_across_replay(tmp_path):
+    cat, p = setup(tmp_path / "state.db")
+    cat.bootstrap(p, {"public.items": []}, 10, lambda _: None)
+    payload = {
+        "xid": 20,
+        "change": [change("update", new={"id": 1, "tenant_id": 1, "amount": 3})],
+    }
+    cat.apply(p, payload, 20, 10, lambda _: None)
+    outputs = p.authority.view()[0]["manifest"]["outputs"]
+    assert all(not output["valid"] for output in outputs.values())
+    cat.apply(p, {"xid": 30, "change": []}, 30, 20, lambda _: None)
+    assert all(not output["valid"] for output in p.recover()["outputs"].values())
+
+
+@pytest.mark.parametrize(
+    "kind", ["min", "max", "distinct", "topk", "join", "membership", "set"]
+)
+def test_all_runtime_kinds_reconstruct_before_next_transaction(tmp_path, kind):
+    if kind in ("min", "max", "distinct"):
+        aggregate = (
+            "COUNT(DISTINCT tenant_id)"
+            if kind == "distinct"
+            else f"{kind.upper()}(amount)"
+        )
+        parsed = parse_sql(f"SELECT {aggregate} FROM public.items", allow_extremum=True)
+    elif kind == "topk":
+        parsed = parse_sql(
+            "SELECT id,amount FROM public.items ORDER BY amount DESC,id ASC LIMIT 2",
+            unique_key=("id",),
+        )
+    elif kind == "join":
+        parsed = parse_join_sql(
+            "SELECT SUM(o.amount) FROM public.items o JOIN public.labels l ON o.tenant_id=l.id"
+        )
+    elif kind == "membership":
+        parsed = parse_join_sql(
+            "SELECT COUNT(*) FROM public.items o WHERE EXISTS(SELECT 1 FROM public.labels l WHERE l.id=o.tenant_id)"
+        )
+    else:
+        parsed = parse_set_sql(
+            "SELECT tenant_id FROM public.items EXCEPT SELECT id FROM public.labels"
+        )
+    assert parsed.is_supported, parsed.reason
+    binding = Binding("out", parsed.shape, ReadContext({}, source_id="pg"))
+    cat = RuntimeCatalog([binding])
+    metadata = {
+        "public.items": {
+            "columns": [["id", "int4"], ["tenant_id", "int4"], ["amount", "numeric"]],
+            "primary_key": ["id"],
+        },
+        "public.labels": {"columns": [["id", "int4"]], "primary_key": ["id"]},
+    }
+    cat.validate_schema(metadata)
+    cat, p = setup(tmp_path / "state.db", cat)
+    old = {"id": 1, "tenant_id": 1, "amount": Decimal(10)}
+    new = {"id": 1, "tenant_id": 2, "amount": Decimal(20)}
+    cat.bootstrap(
+        p, {"public.items": [old], "public.labels": [{"id": 1}]}, 10, lambda _: None
+    )
+    cat.apply(
+        p, {"xid": 1, "change": [change("update", old, new)]}, 20, 10, lambda _: None
+    )
+    expected = {
+        "min": {"extremum": 20},
+        "max": {"extremum": 20},
+        "distinct": {(): 1},
+        "topk": {0: (1, 20)},
+        "join": {(): None},
+        "membership": {(): 0},
+        "set": {(2,): 1},
+    }[kind]
+    output = p.recover()["outputs"]["out"]
+    assert output["valid"] and output["value"] == expected
+
+
+@pytest.mark.parametrize(
+    "sql,columns",
+    [
+        ("SELECT SUM(missing) FROM public.items", [["id", "int4"]]),
+        (
+            "SELECT SUM(amount) FROM public.items WHERE id='1'",
+            [["id", "int4"], ["amount", "numeric"]],
+        ),
+        ("SELECT SUM(amount) FROM public.items", [["id", "int4"], ["amount", "text"]]),
+    ],
+)
+def test_empty_source_cannot_hide_invalid_sql_types_or_columns(sql, columns):
+    parsed = parse_sql(sql)
+    assert parsed.is_supported
+    cat = RuntimeCatalog(
+        [Binding("out", parsed.shape, ReadContext({}, source_id="pg"))]
+    )
+    with pytest.raises(ProductionError):
+        cat.validate_schema(
+            {"public.items": {"columns": columns, "primary_key": ["id"]}}
+        )
+
+
+@settings(max_examples=1000, deadline=None)
+@given(
+    st.lists(
+        st.tuples(
+            st.integers(1, 4),
+            st.integers(1, 2),
+            st.one_of(st.none(), st.integers(-1000, 1000)),
+            st.booleans(),
+        ),
+        max_size=12,
+    )
+)
+def test_transaction_generations_match_independent_sqlite(operations):
+    """Two context outputs + restart after every commit versus origin SQL."""
+    with tempfile.TemporaryDirectory(prefix="smpl-generation-") as directory:
+        cat, p = setup(Path(directory) / "state.db")
+        origin = sqlite3.connect(":memory:")
+        origin.execute(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)"
+        )
+        cat.bootstrap(p, {"public.items": []}, 10, lambda _: None)
+        rows = {}
+        previous = 10
+        for index, (key, tenant, amount, delete) in enumerate(operations):
+            old = rows.get(key)
+            new = {"id": key, "tenant_id": tenant, "amount": amount}
+            if delete and old is not None:
+                event = change("delete", old)
+                del rows[key]
+                origin.execute("DELETE FROM items WHERE id=?", (key,))
+            elif not delete:
+                event = change("insert" if old is None else "update", old, new)
+                rows[key] = new
+                origin.execute(
+                    "INSERT INTO items VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET tenant_id=excluded.tenant_id, amount=excluded.amount",
+                    (key, tenant, amount),
+                )
+            else:
+                continue
+            offset = 20 + index
+            payload = {"xid": index + 1, "change": [event]}
+            cat.apply(p, payload, offset, previous, lambda _: None)
+            expected = {
+                f"tenant-{t}": {
+                    (): origin.execute(
+                        "SELECT SUM(amount) FROM items WHERE tenant_id=?", (t,)
+                    ).fetchone()[0]
+                }
+                for t in (1, 2)
+            }
+            assert values(p) == expected
+            assert all(
+                o["valid"]
+                for o in p.authority.view()[0]["manifest"]["outputs"].values()
+            )
+            # New catalog/authority objects must restore the same auxiliary state.
+            cat = catalog()
+            p = Publisher(
+                Authority(p.authority.connect, "runtime"), p.identity, p.lease, p.mirror
+            )
+            p.recover()
+            cat.apply(p, payload, offset, previous, lambda _: None)
+            assert values(p) == expected
+            previous = offset
+        origin.close()

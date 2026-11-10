@@ -1,0 +1,186 @@
+# PostgreSQL 16 / Redis 7 production protocol
+
+This is the first release profile requested for SmplCache. Its implementation is
+in `smplcache.production`, `smplcache.production_runtime`, and
+`smplcache.production_postgres`. Release evidence must come from the **same
+commit** as the deployed package. The native gate is
+`pytest tests/production_native.py` with `REQUIRE_PRODUCTION_NATIVE=1`.
+Until that gate and the full compatibility/mutation/browser suite pass, this
+document is an implementation contract, not a production certification.
+
+## Authority and publication
+
+PostgreSQL holds one durable control row per namespace. A row lock serializes
+lease acquisition, fence allocation, revocation, and generation publication.
+Control sessions also serialize the per-database replication origin, because
+PostgreSQL 16 allows only one active session per origin. Control locks/statements
+time out after five seconds; timeouts force origin fallback or worker recovery.
+The fixed control table lives in `public`, independent of the role's search path.
+The source and control row reside on the **same PostgreSQL primary**. The source
+system identifier, timeline and database OID are checked, including on readers.
+`fsync` and synchronous commit are required. A promoted primary, restored foreign
+database, changed binary, schema, security contract or query catalog requires a
+new identity and aligned snapshot. This release does not provide transparent
+PostgreSQL promotion or repair an asynchronously lost PostgreSQL commit.
+
+Every generation contains all registered outputs (including explicit invalid
+outputs), runtime and auxiliary snapshots, decision receipts, source commit LSN,
+query/context identities, policy epoch, fence and a content digest. All are
+committed in one PostgreSQL transaction. Runtime reconstruction and event
+application occur on private objects. A stale owner or stale expected generation
+cannot publish. There is no compensation/rollback claim after an uncertain SQL
+commit: recovery reads and validates the committed generation.
+
+Redis stores one bounded, expiring copy of that whole generation under
+`smplgen:{namespace-digest}:current`. A single SET is atomic on both standalone
+Redis and Redis Cluster. Every read compares the entire decoded copy with the
+authoritative generation. Delayed SETs, eviction, corruption, restart, replica
+rollback and slot movement can cause an origin fallback; they cannot authorize
+an older generation. Redis is neither a lease allocator nor the source-ack
+authority. Cache loss is recoverable from the PostgreSQL record.
+
+Source acknowledgement occurs only after the complete generation is durably
+committed and its Redis copy is confirmed. Lost acknowledgements are retried
+from durable state. Replayed transaction receipts never republish an old value.
+The bounded receipt window detects conflicting retained transaction identities;
+older source positions cannot be applied as new work.
+
+## Snapshot, source and SQL scope
+
+`PostgresSource.snapshot()` creates a new persistent wal2json slot using the
+replication protocol's exported snapshot. The SQL reconstruction imports that
+snapshot while the exporter remains open. The exact consistent-point LSN is
+published with its state, then native transactions after that point are applied.
+Existing slots are never silently dropped or reseeded. Slot loss, retention loss,
+an upstream acknowledgement ahead of durable state, incompatible identity or
+schema change gates reads and requires operator recovery.
+
+The adapter consumes complete wal2json format-1 transaction objects. It does not
+invent row effects for missing WAL. A dedicated replication origin excludes
+SmplCache control transactions from its own feed, preventing a publication
+feedback loop. Only the control connection may use that origin.
+
+The admitted source tables are persistent ordinary tables with primary keys,
+`REPLICA IDENTITY FULL`, no inheritance, RLS or generated columns, and the checked integer,
+finite NUMERIC, Boolean, or binary-collated text/varchar types. Relation names
+must be explicitly schema-qualified. The existing SQL/operator refusal
+boundaries still apply. Context parameters are bound before any cache seed.
+
+| Native effect | Profile behavior and gate |
+| --- | --- |
+| INSERT / UPDATE / DELETE | Native committed row effects; independent source SQL comparison |
+| UPSERT / MERGE | Observe resulting native row effects, including mixed insert/update transactions |
+| COPY / bulk / large transactions | Observe complete native transaction within configured event/state limits; refuse without ack when limits are exceeded |
+| Multi-statement transactions / savepoints / rollback | Publish committed effects together; aborted effects never enter the slot output |
+| Triggers / cascades | Observe physical changes to managed relations, including writes caused by an unregistered relation |
+| TRUNCATE | Format-1 has no sufficient row effects. Changed relation storage identity gates readers and requires reseeding |
+| Partitions, inheritance, RLS, generated columns, unsupported types | Origin required; registration/preflight refuses them |
+| Schema / replica-identity changes | Catalog identity changes gate reads before reuse; new aligned reconstruction required |
+
+## Reader and authentication contract
+
+`Reader.read()` returns a `ReadResult`. A miss/refusal **must execute origin SQL
+under origin authentication**, or return an unavailable response. Never return a
+previous cache value as a fallback. Repeatable-read/serializable requests always
+use origin. The cache read linearizes at its authoritative generation read; an
+in-flight read may precede a concurrent publication or revocation.
+
+The trusted application login boundary issues a short-lived HMAC read grant using
+`TokenAuthority`. Keys must contain at least 32 bytes of secret entropy, remain on
+trusted servers, and be rotated with the policy epoch. No unauthenticated token
+issuance endpoint is provided. Grants bind audience, complete source identity,
+subject, context digest, revocation epoch, expiry and minimum source offset.
+Tokens are not arbitrary JWTs or caller-supplied `ReadContext` objects.
+
+`PostgresSource.authorizer()` additionally checks the current native SELECT
+privileges, source/slot health and catalog on **every read**. Its role-to-context
+grant map is trusted server configuration. Native privilege revocation, an
+explicit durable policy revocation, foreign context, or expired grant prevents a
+cache hit. A read-your-writes offset beyond the published source offset causes an
+origin read. Without a minimum offset, reads use the declared bounded-lag
+READ COMMITTED contract, not a promise of the latest source commit.
+
+## Limits and operations
+
+Install the optional drivers with `pip install '.[production]'`. Start from
+`examples/production.postgres.json`, replacing its source tables, SQL, tenant
+bindings, namespace, slot and policy version. Supply the PostgreSQL DSN and Redis
+URL through the named environment variables (or a secret manager), not committed
+configuration. The source must already have logical WAL, wal2json installed,
+adequate WAL retention and the admitted table schema/replica identity.
+
+```sh
+python -m smplcache.production_cli check --config /etc/smplcache.json
+python -m smplcache.production_cli bootstrap --config /etc/smplcache.json
+python -m smplcache.production_cli run --config /etc/smplcache.json
+python -m smplcache.production_cli incident --config /etc/smplcache.json
+```
+
+`check` inspects identity and initializes the control table/origin; it is not a
+read-only database command. Bootstrap runs once with a fresh slot. `run` restores
+that namespace and consumes new commits. Run exactly one active worker per
+namespace; competing owners are refused. The CLI admits the existing single-table
+aggregate extractor profile; the Python `RuntimeCatalog` also accepts admitted
+extremum, top-k, join and set-operation registrations with their explicit evidence
+contracts. Neither interface admits arbitrary SQL.
+
+Build `Dockerfile.production` for a non-root worker. In the deployment manifest,
+set an OS memory limit (CI uses 512 MiB), CPU limit, restart policy, read-only
+configuration volume and secret environment injection. PostgreSQL control
+connections require replication-origin/slot and catalog permissions in addition
+to SELECT and control-table writes. Keep this worker credential private. Reader
+subjects are separately checked against native SELECT and schema USAGE privileges;
+never give clients the worker credential or the token signing key. Keep worker
+and reader packages at the same binary fingerprint.
+
+Applications construct `Reader(authority, identity, tokens, mirror,
+source.authorizer(identity, trusted_role_context_grants, authority))`. Only the
+trusted authenticated login boundary calls `tokens.issue(...)` with the validated
+subject, registered context digest, current policy epoch and required minimum
+LSN. On `reader.read(key, grant).hit == False`, execute the original parameterized
+query under that user's origin authorization. The worker does not expose an
+HTTP authentication service or automatically proxy origin queries.
+
+The default limits are 8 MiB encoded control state, 100,000 wire nodes, depth 40,
+128 outputs, 10,000 incoming row events and 128 retained transaction receipts.
+The exact typed codec rejects unsupported/nonfinite values, duplicate keys and
+corrupt digests. Limits include outputs **and** auxiliary/snapshot/receipt state.
+Redis retains one generation per namespace, with an expiry; configure a bounded
+Redis `maxmemory` and a bounded number of namespaces. Run workers with an OS or
+container memory limit; a worker death is a recovery event, never permission to
+serve unchecked state. The native CI cluster uses 64 MiB per node.
+
+A worker renews its lease only while its run loop progresses. A verified empty
+native peek refreshes the caught-up heartbeat using the observation start time;
+publishing old transactions from a backlog never refreshes it. Expired ownership, lag beyond
+`max_lag_ms`, backpressure, schema drift and unknown source effects force origin.
+Large transactions are refused before transfer/decoding when their encoded WAL
+payload exceeds the byte limit. Disk-full/commit failures produce no ack.
+
+`Authority.incident()` emits bounded identity hashes, counters, status, reason,
+lag, lease state and encoded size without source rows, user claims or credentials.
+Native CI retains JUnit results, these incident records, installed dependencies,
+container digests and the checked commit in `production-native-results`.
+
+Recovery procedure: stop the old worker; acquire a new fence after release/expiry;
+validate source identity and slot retention; call `PostgresWorker.recover()`;
+then resume polling. For changed identity, missing WAL or incompatible/corrupt
+state, keep reads at origin and create a new namespace and replication slot for
+an exported-snapshot bootstrap. Do not reset counters, clear a blocked state or
+edit a manifest to make it readable. Drop obsolete slots only after their
+consumers are deliberately retired, because retained WAL consumes source disk.
+
+## Sources and evidence limits
+
+PostgreSQL documents [exported-snapshot alignment and duplicate delivery after
+restart](https://www.postgresql.org/docs/16/logicaldecoding-explanation.html) and
+the [replication protocol](https://www.postgresql.org/docs/16/protocol-replication.html).
+The plugin's [format and filtering contract](https://github.com/eulerto/wal2json)
+explains why TRUNCATE needs an explicit refusal in format 1. Redis Cluster's
+[asynchronous replication limits](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/)
+are why it is a disposable mirror here.
+
+Unit/fault tests, the 1,000-example independent SQLite campaign, native DML,
+process-restart tests, and a six-node Redis Cluster failover test are separate
+evidence layers. They are not an exhaustive schedule proof, general SQL support,
+a comparative performance result, or a deployment-specific capacity/SLO claim.

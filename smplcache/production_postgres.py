@@ -1,0 +1,468 @@
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
+# Copyright: Copyright 2026 Jeremy Carroll
+"""PostgreSQL 16 / wal2json-v1 production source with exported-snapshot alignment.
+
+This profile refuses RLS, partitions, unlogged/temporary tables and unverified
+types. TRUNCATE/DDL change the catalog fingerprint and gate reads immediately.
+No hand-built fallback CDC is substituted for a missing native change stream.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from decimal import Decimal
+import json
+import re
+import time
+from typing import Any, Callable, Iterator, Mapping
+
+from smplcache.debezium import parse_postgres_lsn
+from smplcache.production import (
+    Authority,
+    Identity,
+    Limits,
+    ProductionError,
+    Publisher,
+    RedisMirror,
+    _unique,
+    digest,
+    encode,
+    postgres_incarnation,
+    require,
+)
+from smplcache.production_runtime import RuntimeCatalog, lsn_text
+
+
+class PostgresSource:
+    def __init__(
+        self,
+        dsn: str,
+        slot: str,
+        relations: set[str],
+        *,
+        limits: Limits = Limits(),
+        connect: Callable[..., Any] | None = None,
+    ) -> None:
+        require(bool(re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", slot)), "invalid_slot_name")
+        require(
+            bool(relations)
+            and all(
+                re.fullmatch(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*", rel)
+                for rel in relations
+            ),
+            "schema_qualified_relations_required",
+        )
+        if connect is None:
+            import psycopg
+
+            connect = psycopg.connect
+        self.connect, self.dsn, self.slot = connect, dsn, slot
+        self.relations, self.limits = frozenset(relations), limits
+
+    @contextmanager
+    def connection(self, **kwargs: Any) -> Iterator[Any]:
+        conn = self.connect(self.dsn, connect_timeout=5, **kwargs)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def authority(self, namespace: str) -> Authority:
+        # Control state and source share one PostgreSQL incarnation. Promotion to
+        # another timeline invalidates both readers and writers until reseeding.
+        return Authority(
+            lambda: self.connect(self.dsn, connect_timeout=5),
+            namespace,
+            postgres=True,
+            limits=self.limits,
+        )
+
+    def _catalog(self, conn: Any) -> dict[str, Any]:
+        require(
+            160000
+            <= int(conn.execute("SHOW server_version_num").fetchone()[0])
+            < 170000,
+            "postgres16_profile_required",
+        )
+        require(
+            not conn.execute("SELECT pg_is_in_recovery()").fetchone()[0],
+            "source_primary_required",
+        )
+        require(
+            conn.execute("SHOW wal_level").fetchone()[0] == "logical",
+            "logical_wal_required",
+        )
+        catalog = {}
+        for relation in sorted(self.relations):
+            row = conn.execute(
+                "SELECT oid::bigint, relfilenode::bigint, relkind, relpersistence, relreplident, relrowsecurity, relforcerowsecurity, relispartition FROM pg_class WHERE oid = to_regclass(%s)",
+                (relation,),
+            ).fetchone()
+            require(row is not None, "source_relation_missing")
+            require(
+                row[2] == "r" and row[3] == "p" and not row[7],
+                "partition_or_nonpersistent_origin_required",
+            )
+            require(row[4] == "f", "replica_identity_full_required")
+            require(not row[5] and not row[6], "rls_origin_required")
+            require(
+                not conn.execute(
+                    "SELECT EXISTS(SELECT 1 FROM pg_inherits WHERE inhrelid=%s OR inhparent=%s)",
+                    (row[0], row[0]),
+                ).fetchone()[0],
+                "inherited_table_origin_required",
+            )
+            cols = conn.execute(
+                "SELECT a.attname, t.typname, a.atttypmod, a.attnotnull, a.attgenerated, coalesce(c.collname, '') FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid LEFT JOIN pg_collation c ON c.oid=a.attcollation WHERE a.attrelid=%s AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum",
+                (row[0],),
+            ).fetchall()
+            require(bool(cols), "source_columns_required")
+            for name, typ, _, _, generated, collation in cols:
+                require(
+                    bool(re.fullmatch(r"[a-z_][a-z0-9_]*", name)),
+                    "source_column_identifier_unverified",
+                )
+                require(not generated, "generated_column_origin_required")
+                require(
+                    typ
+                    in ("int2", "int4", "int8", "numeric", "bool", "text", "varchar"),
+                    "source_type_unverified",
+                )
+                require(
+                    typ not in ("text", "varchar") or collation in ("C", "POSIX"),
+                    "source_collation_unverified",
+                )
+            constraints = conn.execute(
+                "SELECT contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=%s ORDER BY contype, oid",
+                (row[0],),
+            ).fetchall()
+            require(
+                any(kind == "p" for kind, _ in constraints),
+                "source_primary_key_required",
+            )
+            primary_key = conn.execute(
+                "SELECT a.attname FROM pg_index i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum, ord) JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum WHERE i.indrelid=%s AND i.indisprimary ORDER BY k.ord",
+                (row[0],),
+            ).fetchall()
+            catalog[relation] = {
+                "relation": list(row),
+                "columns": [list(c) for c in cols],
+                "constraints": [list(c) for c in constraints],
+                "primary_key": [c[0] for c in primary_key],
+            }
+        return catalog
+
+    def inspect(self) -> tuple[str, str]:
+        with self.connection(autocommit=True) as conn:
+            return postgres_incarnation(conn), digest(self._catalog(conn))
+
+    def validate_catalog(self, catalog: RuntimeCatalog) -> None:
+        with self.connection(autocommit=True) as conn:
+            catalog.validate_schema(self._catalog(conn))
+
+    def assert_identity(self, identity: Identity) -> None:
+        incarnation, schema = self.inspect()
+        require(incarnation == identity.incarnation, "source_incarnation_changed")
+        require(schema == identity.schema, "source_schema_changed")
+        require(identity.stream == self.slot, "source_slot_mismatch")
+
+    @contextmanager
+    def snapshot(
+        self, identity: Identity
+    ) -> Iterator[tuple[dict[str, list[dict[str, Any]]], int]]:
+        """Create a NEW persistent slot and read its exact exported snapshot.
+
+        The replication connection stays open until the snapshot transaction has
+        finished. A failed bootstrap leaves its slot for explicit recovery/cleanup;
+        this method never drops a possibly used slot or silently reseeds one.
+        """
+        from psycopg import ClientCursor, sql
+
+        with self.connection(
+            autocommit=True, replication="database", cursor_factory=ClientCursor
+        ) as replication:
+            system = replication.execute("IDENTIFY_SYSTEM").fetchone()
+            with self.connection(autocommit=True) as inspect_conn:
+                require(
+                    postgres_incarnation(inspect_conn) == identity.incarnation,
+                    "source_incarnation_changed",
+                )
+            require(
+                str(system[0]) == identity.incarnation.split(":")[0],
+                "source_incarnation_changed",
+            )
+            created = replication.execute(
+                sql.SQL(
+                    "CREATE_REPLICATION_SLOT {} LOGICAL wal2json (SNAPSHOT 'export')"
+                ).format(sql.Identifier(self.slot))
+            ).fetchone()
+            offset = parse_postgres_lsn(created[1])
+            require(offset is not None and created[2], "exported_snapshot_required")
+            with self.connection() as conn:
+                conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                conn.execute(
+                    sql.SQL("SET TRANSACTION SNAPSHOT {}").format(
+                        sql.Literal(created[2])
+                    )
+                )
+                metadata = self._catalog(conn)
+                require(
+                    digest(metadata) == identity.schema,
+                    "snapshot_schema_changed",
+                )
+                tables: dict[str, list[dict[str, Any]]] = {}
+                count = 0
+                total_bytes = 0
+                for relation in sorted(self.relations):
+                    with conn.cursor(name="smpl_seed") as cursor:
+                        cursor.itersize = 1
+                        cursor.execute(
+                            sql.SQL(
+                                "SELECT CASE WHEN octet_length(row_to_json(t)::text) <= %s THEN row_to_json(t)::text ELSE NULL END FROM {}.{} t"
+                            ).format(
+                                *(sql.Identifier(part) for part in relation.split("."))
+                            ),
+                            (self.limits.max_bytes,),
+                        )
+                        rows = []
+                        for row in cursor:
+                            count += 1
+                            require(
+                                count <= self.limits.max_nodes, "snapshot_row_limit"
+                            )
+                            require(row[0] is not None, "snapshot_row_bytes_limit")
+                            value = json.loads(
+                                row[0], parse_float=Decimal, object_pairs_hook=_unique
+                            )
+                            for name, typ, *_ in metadata[relation]["columns"]:
+                                scalar = value[name]
+                                require(
+                                    scalar is None
+                                    or (
+                                        type(scalar) is bool
+                                        if typ == "bool"
+                                        else (
+                                            type(scalar) is str
+                                            if typ in ("text", "varchar")
+                                            else type(scalar) is int
+                                            or isinstance(scalar, Decimal)
+                                        )
+                                    ),
+                                    "source_value_type_unverified",
+                                )
+                            total_bytes += len(encode(value, self.limits).encode())
+                            require(
+                                total_bytes <= self.limits.max_bytes,
+                                "snapshot_bytes_limit",
+                            )
+                            rows.append(value)
+                        tables[relation] = rows
+                        encode(tables, self.limits)
+                if offset is None:
+                    raise ProductionError("exported_snapshot_required")
+                yield tables, offset
+                conn.commit()
+
+    def health(self, identity: Identity, durable_offset: int) -> None:
+        self.assert_identity(identity)
+        with self.connection(autocommit=True) as conn:
+            row = conn.execute(
+                "SELECT plugin, slot_type, database, active, restart_lsn::text, confirmed_flush_lsn::text, wal_status FROM pg_replication_slots WHERE slot_name=%s",
+                (self.slot,),
+            ).fetchone()
+            require(
+                row is not None and row[0] == "wal2json" and row[1] == "logical",
+                "source_slot_lost_or_incompatible",
+            )
+            require(
+                row[2] == conn.execute("SELECT current_database()").fetchone()[0],
+                "foreign_slot_database",
+            )
+            require(not row[3], "source_slot_competing_consumer")
+            require(row[6] in ("reserved", "extended"), "source_retention_gap")
+            restart, confirmed = parse_postgres_lsn(row[4]), parse_postgres_lsn(row[5])
+            require(
+                restart is not None
+                and confirmed is not None
+                and restart <= durable_offset
+                and confirmed <= durable_offset,
+                "source_offset_gap",
+            )
+
+    def peek(
+        self, identity: Identity, durable_offset: int
+    ) -> tuple[dict[str, Any], int] | None:
+        self.health(identity, durable_offset)
+        with self.connection(autocommit=True) as conn:
+            origin = conn.execute(
+                "SELECT roident::text FROM pg_replication_origin WHERE roname='smplcache_control_v1_' || (SELECT oid::text FROM pg_database WHERE datname=current_database())"
+            ).fetchone()
+            require(origin is not None, "control_origin_required")
+            # Server-side byte cap prevents an oversized transaction from being
+            # transferred/decoded in the worker. It is refused without an ack.
+            row = conn.execute(
+                "SELECT lsn::text, CASE WHEN octet_length(data) <= %s THEN data ELSE NULL END, octet_length(data) FROM pg_logical_slot_peek_changes(%s, NULL, 1, 'format-version', '1', 'include-lsn', 'true', 'include-xids', 'true', 'include-types', 'true', 'filter-origins', %s, 'add-tables', %s) LIMIT 1",
+                (
+                    self.limits.max_bytes,
+                    self.slot,
+                    origin[0],
+                    ",".join(sorted(self.relations)),
+                ),
+            ).fetchone()
+            if row is None:
+                return None
+            require(row[1] is not None, "transaction_bytes_limit")
+            payload = json.loads(
+                row[1],
+                parse_float=Decimal,
+                object_pairs_hook=_unique,
+                parse_constant=lambda _: require(False, "nonfinite_source_number"),
+            )
+            require(
+                type(payload) is dict
+                and type(payload.get("change")) is list
+                and payload.get("xid") is not None,
+                "incomplete_native_transaction",
+            )
+            require(
+                len(payload["change"]) <= self.limits.max_events,
+                "transaction_event_limit",
+            )
+            offset = parse_postgres_lsn(row[0])
+            require(offset is not None, "native_commit_lsn_required")
+            # The SQL function's LSN is the authoritative consumption boundary;
+            # runtime event clocks are stamped from it by RuntimeCatalog.
+            if offset is None:
+                raise ProductionError("native_commit_lsn_required")
+            return payload, offset
+
+    def acknowledge(
+        self, authority: Authority, identity: Identity, offset: int
+    ) -> None:
+        doc, _ = authority.view()
+        require(
+            doc["identity"] == identity.__dict__
+            and doc["manifest"] is not None
+            and doc["manifest"]["offset"] >= offset,
+            "ack_before_publication",
+        )
+        self.assert_identity(identity)
+        with self.connection(autocommit=True) as conn:
+            row = conn.execute(
+                "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=%s",
+                (self.slot,),
+            ).fetchone()
+            require(row is not None, "source_slot_lost")
+            confirmed = parse_postgres_lsn(row[0])
+            require(
+                confirmed is not None and confirmed <= doc["manifest"]["offset"],
+                "source_offset_gap",
+            )
+            if confirmed is not None and confirmed >= offset:
+                return
+            conn.execute(
+                "SELECT pg_replication_slot_advance(%s, %s::pg_lsn)",
+                (self.slot, lsn_text(offset)),
+            ).fetchone()
+
+    def authorizer(
+        self,
+        identity: Identity,
+        grants: Mapping[str, frozenset[str]],
+        authority: Authority,
+    ) -> Callable[[str, str], bool]:
+        """Each read checks current PostgreSQL SELECT privilege and source catalog.
+
+        ``grants`` is trusted server configuration mapping a database role to the
+        context digests it may use. It is never supplied by the requesting client.
+        """
+        allowed = {subject: frozenset(contexts) for subject, contexts in grants.items()}
+
+        def authorize(subject: str, context: str) -> bool:
+            if context not in allowed.get(subject, frozenset()):
+                return False
+            state, _ = authority.view()
+            require(state["manifest"] is not None, "aligned_snapshot_required")
+            self.health(identity, state["manifest"]["offset"])
+            with self.connection(autocommit=True) as conn:
+                return all(
+                    conn.execute(
+                        "SELECT has_table_privilege(%s, %s, 'SELECT') AND has_schema_privilege(%s, %s, 'USAGE')",
+                        (subject, relation, subject, relation.split(".")[0]),
+                    ).fetchone()[0]
+                    for relation in self.relations
+                )
+
+        return authorize
+
+
+class PostgresWorker:
+    def __init__(
+        self, source: PostgresSource, catalog: RuntimeCatalog, publisher: Publisher
+    ) -> None:
+        require(
+            source.relations == catalog.relations, "source_catalog_relation_mismatch"
+        )
+        require(source.limits == publisher.authority.limits, "source_limit_mismatch")
+        source.validate_catalog(catalog)
+        self.source, self.catalog, self.publisher = source, catalog, publisher
+
+    def bootstrap(self) -> dict[str, Any]:
+        p = self.publisher
+        with self.source.snapshot(p.identity) as (tables, offset):
+            # The exported SQL snapshot is still open during construction. Its
+            # relation data and boundary enter the same durable generation.
+            receipt = self.catalog.bootstrap(
+                p,
+                tables,
+                offset,
+                lambda _: None,
+            )
+        self.source.acknowledge(p.authority, p.identity, offset)
+        return receipt
+
+    def recover(self) -> dict[str, Any]:
+        p = self.publisher
+        manifest = p.recover()
+        self.source.health(p.identity, manifest["offset"])
+        self.source.acknowledge(p.authority, p.identity, manifest["offset"])
+        return manifest
+
+    def poll(self) -> bool:
+        p = self.publisher
+        doc, observed_at = p.authority.view()
+        require(doc["manifest"] is not None, "aligned_snapshot_required")
+        previous = doc["manifest"]["offset"]
+        try:
+            batch = self.source.peek(p.identity, previous)
+            if batch is None:
+                p.authority.caught_up(p.lease, doc["generation"], previous, observed_at)
+                p.mirror.put(doc["manifest"])
+                return False
+            payload, offset = batch
+            # Crash/restart can return the last committed transaction again.
+            # Recovery first acknowledges the durable boundary without replay.
+            if offset <= previous:
+                self.source.acknowledge(p.authority, p.identity, previous)
+                return True
+            self.catalog.apply(
+                p,
+                payload,
+                offset,
+                previous,
+                lambda lsn: self.source.acknowledge(p.authority, p.identity, lsn),
+            )
+            return True
+        except ProductionError as exc:
+            p.authority.block(p.lease, str(exc)[:256])
+            raise
+        except (TypeError, ValueError) as exc:
+            p.authority.block(p.lease, "source_semantics_unverified")
+            raise ProductionError("source_semantics_unverified") from exc
+
+    def run(self, stop: Callable[[], bool], *, poll_seconds: float = 0.1) -> None:
+        require(0.01 <= poll_seconds <= 5, "invalid_poll_interval")
+        while not stop():
+            self.publisher.authority.renew(self.publisher.lease)
+            if not self.poll():
+                time.sleep(poll_seconds)

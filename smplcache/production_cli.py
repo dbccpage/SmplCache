@@ -1,0 +1,180 @@
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
+# Copyright: Copyright 2026 Jeremy Carroll
+"""Run the PostgreSQL/Redis worker; credentials come from named environment vars."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import signal
+import threading
+import uuid
+from typing import Any
+
+from smplcache.context import ReadContext
+from smplcache.extractor import parse_sql
+from smplcache.production import (
+    Identity,
+    Limits,
+    ProductionError,
+    Publisher,
+    RedisMirror,
+    _unique,
+    binary_fingerprint,
+    require,
+)
+from smplcache.production_postgres import PostgresSource, PostgresWorker
+from smplcache.production_runtime import Binding, RuntimeCatalog
+
+
+def configuration(path: Path) -> dict[str, Any]:
+    require(path.stat().st_size <= 65536, "configuration_too_large")
+    config = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+    require(
+        type(config) is dict
+        and set(config)
+        == {
+            "namespace",
+            "source_id",
+            "slot",
+            "policy_version",
+            "postgres_dsn_env",
+            "redis_url_env",
+            "redis_cluster",
+            "bindings",
+            "limits",
+        },
+        "invalid_configuration_fields",
+    )
+    for name in (
+        "namespace",
+        "source_id",
+        "slot",
+        "policy_version",
+        "postgres_dsn_env",
+        "redis_url_env",
+    ):
+        require(
+            type(config[name]) is str and bool(config[name]),
+            "invalid_configuration_identity",
+        )
+    require(
+        type(config["redis_cluster"]) is bool
+        and type(config["bindings"]) is list
+        and type(config["limits"]) is dict,
+        "invalid_configuration_types",
+    )
+    require(
+        set(config["limits"]) <= set(asdict(Limits())), "unknown_configuration_limit"
+    )
+    return config
+
+
+def prepare(
+    config: dict[str, Any],
+) -> tuple[PostgresSource, RuntimeCatalog, Identity, Any, RedisMirror]:
+    import redis
+
+    limits = Limits(**config["limits"])
+    bindings = []
+    for spec in config["bindings"]:
+        require(
+            type(spec) is dict and set(spec) == {"key", "sql", "context"},
+            "invalid_binding_configuration",
+        )
+        parsed = parse_sql(spec["sql"], dialect="postgres")
+        require(
+            parsed.is_supported and parsed.shape is not None,
+            "configured_sql_not_admitted",
+        )
+        if parsed.shape is None:
+            raise ProductionError("configured_sql_not_admitted")
+        bindings.append(
+            Binding(
+                spec["key"],
+                parsed.shape,
+                ReadContext(
+                    spec["context"],
+                    source_id=config["source_id"],
+                    policy_version=config["policy_version"],
+                ),
+            )
+        )
+    catalog = RuntimeCatalog(bindings)
+    dsn = os.environ[config["postgres_dsn_env"]]
+    source = PostgresSource(dsn, config["slot"], catalog.relations, limits=limits)
+    incarnation, schema = source.inspect()
+    identity = Identity(
+        config["source_id"],
+        incarnation,
+        config["slot"],
+        catalog.fingerprint,
+        schema,
+        config["policy_version"],
+        binary_fingerprint(),
+    )
+    authority = source.authority(config["namespace"])
+    url = os.environ[config["redis_url_env"]]
+    client = (
+        redis.RedisCluster.from_url(url, socket_timeout=5)
+        if config["redis_cluster"]
+        else redis.Redis.from_url(url, socket_timeout=5)
+    )
+    mirror = RedisMirror(client, config["namespace"], limits=limits)
+    return source, catalog, identity, authority, mirror
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("bootstrap", "run", "incident", "check"))
+    parser.add_argument("--config", required=True, type=Path)
+    args = parser.parse_args(argv)
+    mirror = None
+    lease = None
+    authority = None
+    try:
+        source, catalog, identity, authority, mirror = prepare(
+            configuration(args.config)
+        )
+        if args.command == "check":
+            print(
+                json.dumps(
+                    {"identity": asdict(identity), "limits": asdict(authority.limits)}
+                )
+            )
+            return 0
+        if args.command == "incident":
+            print(json.dumps(authority.incident()))
+            return 0
+        lease = authority.acquire(identity, "worker-" + uuid.uuid4().hex)
+        worker = PostgresWorker(
+            source, catalog, Publisher(authority, identity, lease, mirror)
+        )
+        if args.command == "bootstrap":
+            print(json.dumps(worker.bootstrap()))
+        else:
+            stop = threading.Event()
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(signum, lambda *_: stop.set())
+            worker.recover()
+            worker.run(stop.is_set)
+        return 0
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, ProductionError) else type(exc).__name__
+        print(json.dumps({"status": "origin_required", "reason": reason}))
+        return 1
+    finally:
+        if lease is not None and authority is not None:
+            try:
+                authority.release(lease)
+            except Exception:
+                pass  # An expired/replaced fence cannot release another owner.
+        if mirror is not None:
+            mirror.client.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

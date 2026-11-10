@@ -21,6 +21,73 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 MUTANTS = [
     (
+        "set-invalid-seed-published",
+        "store_adapter.py",
+        "if isinstance(runtime_state, SetCache) and runtime_state.is_invalidated:",
+        "if False:",
+    ),
+    (
+        "membership-invalid-seed-published",
+        "store_adapter.py",
+        "runtime_state.aux_state.is_invalidated\n                or not runtime_state.cache._from_rows",
+        "False",
+    ),
+    (
+        "cte-filter-lost",
+        "rewrites.py",
+        "inherited = cte_input.predicate if cte_input else None",
+        "inherited = None",
+    ),
+    ("membership-null-poison-ignored", "membership.py", "nulls == 0", "True"),
+    (
+        "membership-count-overwritten",
+        "membership.py",
+        "self.counts.get(key, 0) + weight",
+        "weight",
+    ),
+    (
+        "membership-anti-inverted",
+        "membership.py",
+        "return not present",
+        "return present",
+    ),
+    (
+        "membership-checkpoint-identity-forgotten",
+        "membership.py",
+        'raise ValueError("membership_checkpoint_identity_mismatch")',
+        "pass",
+    ),
+    (
+        "set-union-all-deduplicated",
+        "setops.py",
+        "return left + right",
+        "return int(left + right > 0)",
+    ),
+    (
+        "set-intersect-becomes-union",
+        "setops.py",
+        "return int(left > 0 and right > 0)",
+        "return int(left > 0 or right > 0)",
+    ),
+    (
+        "set-except-right-ignored",
+        "setops.py",
+        "return int(left > 0 and right == 0)",
+        "return int(left > 0)",
+    ),
+    (
+        "set-delete-sign-inverted",
+        "setops.py",
+        "self._delta(rel, old[1], -1)",
+        "self._delta(rel, old[1], 1)",
+    ),
+    (
+        "set-checkpoint-identity-forgotten",
+        "setops.py",
+        'raise ValueError("set_checkpoint_identity_mismatch")',
+        "pass",
+    ),
+    (
         "distinct-value-update-classified-noop",
         "smplcache.py",
         "and not shape.count_distinct",
@@ -226,6 +293,10 @@ def main() -> int:
                 "test_tenant_context.py",
                 "test_stateful_aggregates.py",
                 "test_topk.py",
+                "test_cte_rewrites.py",
+                "test_membership.py",
+                "test_setops.py",
+                "test_relational_integration.py",
             ):
                 shutil.copyfile(
                     ROOT / "tests" / test_file, sandbox / "tests" / test_file
@@ -258,8 +329,12 @@ def main() -> int:
                         "tests/test_tenant_context.py",
                         "tests/test_stateful_aggregates.py",
                         "tests/test_topk.py",
+                        "tests/test_cte_rewrites.py",
+                        "tests/test_membership.py",
+                        "tests/test_setops.py",
+                        "tests/test_relational_integration.py",
                         "-k",
-                        "not operator_stream and not context_partition_stream and not stream_oracle",
+                        "not operator_stream and not context_partition_stream and not stream_oracle and not near_cancellation",
                     ],
                     cwd=sandbox,
                     env=env,

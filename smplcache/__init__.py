@@ -1,6 +1,14 @@
 # License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
 # Copyright: Copyright 2026 Jeremy Carroll
 from smplcache.topk import TopKCache
+from smplcache.membership import MembershipSpec
+from smplcache.setops import (
+    SetBranch,
+    SetOperationShape,
+    SetCache,
+    SetExtractorResult,
+    parse_set_sql,
+)
 from smplcache.stateful_spec import TopKSpec, OrderTerm
 from smplcache.smplcache import (
     NULL_GROUP_KEY,
@@ -142,6 +150,12 @@ from smplcache.store_adapter import (
 from smplcache.substrate import ColdRebuildAdapter, ColdRebuildSubstrate, HAS_DUCKDB
 
 __all__ = [
+    "MembershipSpec",
+    "SetBranch",
+    "SetOperationShape",
+    "SetCache",
+    "SetExtractorResult",
+    "parse_set_sql",
     "TopKCache",
     "TopKSpec",
     "OrderTerm",

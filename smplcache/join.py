@@ -13,6 +13,14 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import zlib
 
+from smplcache.membership import (
+    MembershipSpec,
+    MatchCounts,
+    membership_filter_columns,
+    membership_matches,
+    validate_membership,
+)
+
 from smplcache.smplcache import (
     AggFn,
     AggregateCache,
@@ -32,7 +40,7 @@ from smplcache.smplcache import (
     normalize_relation,
 )
 
-JoinType = Literal["INNER", "LEFT"]
+JoinType = Literal["INNER", "LEFT", "SEMI", "ANTI"]
 EvictionPolicy = Literal["fifo", "lru", "lfu", "w_lfu", "wtinylfu"]
 
 
@@ -195,6 +203,7 @@ class MultiTableJoinShape:
     name: str = "join_shape"
     is_supported: bool = True
     unsupported_reason: str = ""
+    membership: MembershipSpec | None = None
 
     @property
     def effective_base_qualifier(self) -> str:
@@ -276,6 +285,7 @@ class MultiTableJoinShape:
         for q, c, _, _ in self.predicate_terms:
             if self.qualifier_to_relation(q) == target_rel:
                 filter_cols.add(c.lower())
+        filter_cols.update(membership_filter_columns(self, target_rel))
 
         for q, c in self.security_cols:
             if self.qualifier_to_relation(q) == target_rel:
@@ -337,6 +347,7 @@ class MultiTableJoinShape:
         for q, c, _, _ in self.predicate_terms:
             if self.qualifier_to_relation(q) == target_rel:
                 cols.add(c.lower())
+        cols.update(membership_filter_columns(self, target_rel))
 
         return frozenset(cols)
 
@@ -366,6 +377,7 @@ class JoinAuxState:
         default_factory=dict
     )
     is_invalidated: bool = False
+    membership_counts: MatchCounts | None = None
     max_total_rows: int | None = None
     max_rows_per_table: Mapping[str, int] | int | None = None
     max_fk_fanout: int | None = None
@@ -409,6 +421,21 @@ class JoinAuxState:
     )
 
     def __post_init__(self) -> None:
+        validate_membership(self.shape)
+        if self.shape.membership is not None:
+            if self.extra_shapes or any(
+                value is not None
+                for value in (
+                    self.max_total_rows,
+                    self.max_rows_per_table,
+                    self.max_fk_fanout,
+                    self.max_tombstones,
+                )
+            ):
+                raise ValueError("membership_requires_complete_unshared_state")
+            self.membership_counts = MatchCounts()
+        elif any(s.membership is not None for s in self.extra_shapes):
+            raise ValueError("membership_requires_complete_unshared_state")
         pol = str(self.eviction_policy).lower()
         if pol not in ("fifo", "lru", "lfu", "w_lfu", "wtinylfu"):
             raise ValueError(f"Unknown eviction policy: {self.eviction_policy}")
@@ -1067,7 +1094,10 @@ class JoinAuxState:
         )
         for seed_shape in state.all_shapes():
             for join in seed_shape.joins:
-                if join.right_key.lower() != state.pk_col_for(join.right_relation):
+                if (
+                    seed_shape.membership is None
+                    and join.right_key.lower() != state.pk_col_for(join.right_relation)
+                ):
                     raise ValueError("Right join key must be the primary key")
         managed_rels = state.all_relations()
         # Validate the complete seed before indexing or eviction can hide duplicates.
@@ -1097,6 +1127,24 @@ class JoinAuxState:
                     isinstance(lower.get(col), (bool, float)) for col in join_key_cols
                 ):
                     raise ValueError("Boolean and float join keys are unsupported")
+                if shape.membership is not None:
+                    from smplcache.stateful_spec import exact_value_key
+
+                    exact_value_key(lower[pk_col], "ascii_binary")
+                    spec = shape.membership
+                    join = shape.joins[0]
+                    key_col = (
+                        join.left_key
+                        if rel == normalize_relation(shape.base_relation)
+                        else join.right_key
+                    )
+                    spec.key(lower[key_col])
+                    pred = (
+                        spec.left_predicate
+                        if rel == normalize_relation(shape.base_relation)
+                        else spec.right_predicate
+                    )
+                    pred.matches(lower)
                 pk = _normalize_group_atom(lower[pk_col])
                 try:
                     if pk in seen[rel]:
@@ -1192,6 +1240,13 @@ class JoinAuxState:
     def _index_row_fks(
         self, rel: str, pk_val: Any, lower_row: Mapping[str, Any]
     ) -> None:
+        if self.shape.membership is not None and rel == normalize_relation(
+            self.shape.joins[0].right_relation
+        ):
+            assert self.membership_counts is not None
+            self.membership_counts.update(
+                self.shape.membership, self.shape.joins[0].right_key, lower_row, 1
+            )
         for (child_rel, fk_col), bucket_map in self.fk_index.items():
             if child_rel == rel:
                 raw_fk = lower_row.get(fk_col)
@@ -1228,6 +1283,13 @@ class JoinAuxState:
     def _unindex_row_fks(
         self, rel: str, pk_val: Any, lower_row: Mapping[str, Any]
     ) -> None:
+        if self.shape.membership is not None and rel == normalize_relation(
+            self.shape.joins[0].right_relation
+        ):
+            assert self.membership_counts is not None
+            self.membership_counts.update(
+                self.shape.membership, self.shape.joins[0].right_key, lower_row, -1
+            )
         for (child_rel, fk_col), bucket_map in self.fk_index.items():
             if child_rel == rel:
                 raw_fk = lower_row.get(fk_col)
@@ -1402,6 +1464,16 @@ class JoinAuxState:
         ]
 
         for j in eff_shape.joins:
+            if eff_shape.membership is not None:
+                if not membership_matches(
+                    self,
+                    lower_fact,
+                    override_rel=override_rel,
+                    removed_pk=override_removed_pk,
+                    upserted=override_upserted_row,
+                ):
+                    composite_envs = []
+                break
             r_rel = normalize_relation(j.right_relation)
             r_qual = j.effective_right_qualifier
             l_qual = j.left_qualifier.lower()
@@ -1777,12 +1849,16 @@ def _compute_join_event_deltas(
             if op in ("UPDATE", "INSERT") and new_map.get(rk) is not None:
                 touched_join_keys.add(_normalize_group_atom(new_map.get(rk)))
 
-    affected_fact_pks = aux_state.get_referencing_fact_pks(
-        event_rel,
-        touched_join_keys,
-        record_access=record_access,
-        shape=shape,
-        accessed_log=accessed_log,
+    affected_fact_pks = (
+        set(aux_state.table_rows.get(base_rel, {}))
+        if shape.membership is not None
+        else aux_state.get_referencing_fact_pks(
+            event_rel,
+            touched_join_keys,
+            record_access=record_access,
+            shape=shape,
+            accessed_log=accessed_log,
+        )
     )
     if not affected_fact_pks:
         return [], [], 0
@@ -1851,9 +1927,38 @@ def certify_join_event(
             shape.unsupported_reason or "unsupported_join_shape", cert
         )
 
+    try:
+        validate_membership(shape)
+    except (TypeError, ValueError) as exc:
+        return Decision.unsupported(str(exc), cert)
+
+    if shape.membership is not None and event_rel in shape.relations():
+        if (
+            aux_state is None
+            or aux_state.is_invalidated
+            or aux_state.membership_counts is None
+        ):
+            return Decision.invalidate(
+                (
+                    "antijoin_nonmonotone"
+                    if shape.membership.mode.startswith("NOT")
+                    else "membership_counts_missing"
+                ),
+                cert,
+            )
+        if aux_state.shape != shape:
+            return Decision.invalidate("membership_shape_mismatch", cert)
+        if (
+            aux_state.extra_shapes
+            or any(aux_state.evicted_pks.values())
+            or any(aux_state.evicted_fk_buckets.values())
+            or aux_state.tombstone_overflowed
+        ):
+            return Decision.invalidate("membership_incomplete_state", cert)
+
     for join in shape.joins:
         pk_col = aux_state.pk_col_for(join.right_relation) if aux_state else "id"
-        if join.right_key.lower() != pk_col:
+        if shape.membership is None and join.right_key.lower() != pk_col:
             return Decision.unsupported("right_join_key_not_primary_key", cert)
 
     if shape.agg_fn is not None and shape.agg_fn not in (
@@ -1930,6 +2035,7 @@ def certify_join_event(
         for qualifier, col, _, _ in shape.predicate_terms
         if shape.qualifier_to_relation(qualifier) == event_rel
     }
+    predicate_cols.update(membership_filter_columns(shape, event_rel))
     join_key_cols = {pk_col}
     for join in shape.joins:
         if shape.qualifier_to_relation(join.left_qualifier) == event_rel:
@@ -1942,6 +2048,23 @@ def certify_join_event(
         if shape.qualifier_to_relation(qualifier) == event_rel:
             agg_col = col.lower()
     for row in (old_map, new_map):
+        if shape.membership is not None and row:
+            if pk_col not in row or row[pk_col] is None:
+                return Decision.invalidate("membership_primary_key_missing", cert)
+            join = shape.joins[0]
+            key_col = (
+                join.left_key
+                if event_rel == normalize_relation(shape.base_relation)
+                else join.right_key
+            )
+            try:
+                from smplcache.stateful_spec import exact_value_key
+
+                exact_value_key(row[pk_col], "ascii_binary")
+                if key_col in row:
+                    shape.membership.key(row[key_col])
+            except (TypeError, ValueError, InvalidOperation):
+                return Decision.invalidate("membership_key_profile_mismatch", cert)
         if any(isinstance(row.get(col), (bool, float)) for col in group_cols):
             return Decision.invalidate("invalid_evidence_type", cert)
         if agg_col is not None and isinstance(row.get(agg_col), (bool, float)):
@@ -2133,6 +2256,12 @@ def certify_join_event(
     if op == "INSERT":
         new_pk = _normalize_group_atom(new_map.get(pk_col))
         if new_pk in rel_store:
+            return Decision.invalidate("stale_join_auxiliary_state", cert)
+    if shape.membership is not None and op == "UPDATE":
+        if (
+            old_map.get(pk_col) != new_map.get(pk_col)
+            and _normalize_group_atom(new_map.get(pk_col)) in rel_store
+        ):
             return Decision.invalidate("stale_join_auxiliary_state", cert)
 
     accessed_log: list[tuple[str, Any]] = []
@@ -2468,6 +2597,8 @@ class SharedJoinAuxPool:
             raise ValueError(
                 "SharedJoinAuxPool requires at least one MultiTableJoinShape"
             )
+        if any(s.membership is not None for s in shapes):
+            raise ValueError("membership_requires_complete_unshared_state")
         normalized_shapes: list[MultiTableJoinShape] = []
         seen_names: set[str] = set()
         for idx, s in enumerate(shapes):
@@ -2580,6 +2711,8 @@ class SharedJoinAuxPool:
         seeding `self.caches[shape.name]` from `cache`, `tables`, or resident
         `self.aux_state.table_rows` when complete and un-evicted.
         """
+        if shape.membership is not None:
+            raise ValueError("membership_requires_complete_unshared_state")
         if shape.name in self.caches and not replace:
             raise ValueError(f"Shape {shape.name!r} is already registered")
 

@@ -585,6 +585,8 @@ class ColdRebuildSubstrate:
             raise ValueError("stateful_auxiliary_rows_required")
         sum_fn = "SMPL_DEC_SUM" if self.backend == "sqlite" else "SUM"
         if isinstance(shape, MultiTableJoinShape):
+            if shape.membership is not None:
+                raise ValueError("membership_requires_source_snapshot_rebuild")
             base_rel = normalize_relation(shape.base_relation)
             base_qual = shape.effective_base_qualifier
             qual_to_rel: dict[str, str] = {base_qual.lower(): base_rel}

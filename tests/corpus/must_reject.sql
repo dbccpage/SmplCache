@@ -20,7 +20,7 @@ SELECT customer_id FROM orders WHERE status IS TRUE
 SELECT customer_id, SUM(amount) OVER (PARTITION BY customer_id) FROM orders
 SELECT customer_id FROM orders WHERE amount > (SELECT AVG(amount) FROM orders)
 SELECT customer_id FROM (SELECT customer_id FROM orders) sub
-WITH paid AS (SELECT customer_id, amount FROM orders) SELECT customer_id, SUM(amount) FROM paid GROUP BY customer_id
+WITH paid AS (SELECT customer_id, SUM(amount) AS amount FROM orders GROUP BY customer_id) SELECT customer_id, SUM(amount) FROM paid GROUP BY customer_id
 SELECT customer_id FROM orders UNION SELECT customer_id FROM archived_orders
 SELECT customer_id, MIN(amount) FROM orders GROUP BY customer_id
 SELECT customer_id, MAX(amount) FROM orders GROUP BY customer_id

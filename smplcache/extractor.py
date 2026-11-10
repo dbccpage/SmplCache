@@ -23,6 +23,7 @@ from sqlglot.errors import SqlglotError
 
 from smplcache.join import JoinClause, JoinType, MultiTableJoinShape
 from smplcache.context import ContextParam, rewrite_session_parameters
+from smplcache.rewrites import inline_ctes
 from smplcache.stateful_spec import AGGREGATE_VALUE, OrderTerm, TopKSpec
 from smplcache.normal_forms import (
     ForeignKeySpec,
@@ -409,6 +410,10 @@ def parse_sql(
         return ExtractorResult(False, reason=type(stmt).__name__)
 
     stmt = rewrite_session_parameters(stmt, dialect, sql)
+    try:
+        stmt = inline_ctes(stmt)
+    except (ValueError, TypeError) as exc:
+        return ExtractorResult(False, reason=str(exc))
 
     # Check disallowed Select-level clauses first so specific clause names are reported
     allowed_select_args = {
@@ -846,6 +851,7 @@ def parse_join_sql(
     primary_keys: Mapping[str, str] | None = None,
     ddl_sql: str | None = None,
     foreign_keys: Iterable[ForeignKeySpec] | None = None,
+    text_profile: str | None = None,
 ) -> JoinExtractorResult:
     """
     AST allowlist extractor for Upgrade 3 foreign-key `INNER JOIN` and `LEFT JOIN`
@@ -881,6 +887,31 @@ def parse_join_sql(
 
     if type(stmt) is not exp.Select:
         return JoinExtractorResult(False, reason=type(stmt).__name__)
+
+    if any(
+        type(n) is exp.Exists or (type(n) is exp.In and n.args.get("query") is not None)
+        for n in stmt.walk()
+    ):
+        from smplcache.membership_extract import extract_membership
+
+        if ddl_sql is not None or foreign_keys is not None:
+            return JoinExtractorResult(
+                False, reason="membership_use_explicit_primary_keys"
+            )
+        try:
+            return JoinExtractorResult(
+                True,
+                shape=extract_membership(
+                    stmt,
+                    dialect=read_dialect,
+                    name=name,
+                    security_cols=security_cols,
+                    primary_keys=primary_keys,
+                    text_profile=text_profile,
+                ),
+            )
+        except (ValueError, TypeError) as exc:
+            return JoinExtractorResult(False, reason=str(exc))
 
     allowed_select_args = {
         "expressions",

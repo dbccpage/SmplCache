@@ -37,6 +37,7 @@ from smplcache.join import (
 )
 from smplcache.normal_forms import SortedMultisetExtremumCache
 from smplcache.topk import TopKCache
+from smplcache.setops import SetCache, SetOperationShape, certify_set_event
 from smplcache.smplcache import (
     AggregateCache,
     Certificate,
@@ -204,7 +205,11 @@ def _deserialize_cache_values(data: dict[str, Any]) -> dict[Any, Any]:
 
 def _extract_runtime_values(
     runtime_state: (
-        AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | TopKCache
+        AggregateCache
+        | JoinCacheManager
+        | SortedMultisetExtremumCache
+        | TopKCache
+        | SetCache
     ),
 ) -> dict[Any, Any]:
     if isinstance(runtime_state, JoinCacheManager):
@@ -794,10 +799,16 @@ class RegisteredShapesRegistry:
         store: SmplCacheStore | None = None,
         stream_id: str = "default",
     ) -> None:
-        self.shapes: dict[str, QueryShape | MultiTableJoinShape] = {}
+        self.shapes: dict[str, QueryShape | MultiTableJoinShape | SetOperationShape] = (
+            {}
+        )
         self.runtime_states: dict[
             str,
-            AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | TopKCache,
+            AggregateCache
+            | JoinCacheManager
+            | SortedMultisetExtremumCache
+            | TopKCache
+            | SetCache,
         ] = {}
         self.aux_states: dict[str, JoinAuxState] = {}
         self.substrates: dict[str, ColdRebuildSubstrate] = {}
@@ -827,13 +838,14 @@ class RegisteredShapesRegistry:
 
     def register_shape(
         self,
-        shape: QueryShape | MultiTableJoinShape,
+        shape: QueryShape | MultiTableJoinShape | SetOperationShape,
         *,
         runtime_state: (
             AggregateCache
             | JoinCacheManager
             | SortedMultisetExtremumCache
             | TopKCache
+            | SetCache
             | None
         ) = None,
         aux_state: JoinAuxState | None = None,
@@ -848,6 +860,31 @@ class RegisteredShapesRegistry:
             )
         if isinstance(runtime_state, TopKCache) and runtime_state.shape != shape:
             raise ValueError("topk_shape_mismatch")
+        if isinstance(shape, SetOperationShape) and (
+            not isinstance(runtime_state, SetCache) or runtime_state.shape != shape
+        ):
+            raise ValueError("set_matching_runtime_required")
+        if isinstance(runtime_state, SetCache) and runtime_state.shape != shape:
+            raise ValueError("set_shape_mismatch")
+        if isinstance(runtime_state, SetCache) and runtime_state.is_invalidated:
+            raise ValueError("set_runtime_requires_snapshot")
+        if isinstance(shape, MultiTableJoinShape) and shape.membership is not None:
+            if (
+                not isinstance(runtime_state, JoinCacheManager)
+                or runtime_state.shape != shape
+            ):
+                raise ValueError("membership_matching_runtime_required")
+            if (
+                runtime_state.aux_state.is_invalidated
+                or not runtime_state.cache._from_rows
+            ):
+                raise ValueError("membership_runtime_requires_snapshot")
+        if (
+            isinstance(runtime_state, JoinCacheManager)
+            and runtime_state.shape.membership is not None
+            and runtime_state.shape != shape
+        ):
+            raise ValueError("membership_shape_mismatch")
         self.shapes[shape.name] = shape
         if runtime_state is not None:
             self.runtime_states[shape.name] = runtime_state
@@ -867,13 +904,14 @@ class RegisteredShapesRegistry:
 
     def register(
         self,
-        shape: QueryShape | MultiTableJoinShape,
+        shape: QueryShape | MultiTableJoinShape | SetOperationShape,
         *,
         runtime_state: (
             AggregateCache
             | JoinCacheManager
             | SortedMultisetExtremumCache
             | TopKCache
+            | SetCache
             | None
         ) = None,
         aux_state: JoinAuxState | None = None,
@@ -889,17 +927,33 @@ class RegisteredShapesRegistry:
         )
 
     def _shape_matches_event(
-        self, shape: QueryShape | MultiTableJoinShape, event: WriteEvent
+        self,
+        shape: QueryShape | MultiTableJoinShape | SetOperationShape,
+        event: WriteEvent,
     ) -> bool:
         evt_rel = normalize_relation(event.relation)
-        if isinstance(shape, MultiTableJoinShape):
+        if isinstance(shape, SetOperationShape) or (
+            isinstance(shape, MultiTableJoinShape) and shape.membership is not None
+        ):
+            from smplcache.smplcache import _ambiguous_relation
+
+            return (
+                evt_rel in ("", "*")
+                or evt_rel in shape.relations()
+                or any(_ambiguous_relation(r, evt_rel) for r in shape.relations())
+            )
+        if isinstance(shape, (MultiTableJoinShape, SetOperationShape)):
             return evt_rel in shape.relations()
         return normalize_relation(shape.relation) == evt_rel
 
     def _invalidate_runtime_state(
         self,
         runtime_state: (
-            AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | TopKCache
+            AggregateCache
+            | JoinCacheManager
+            | SortedMultisetExtremumCache
+            | TopKCache
+            | SetCache
         ),
         aux_state: JoinAuxState | None = None,
     ) -> None:
@@ -908,7 +962,7 @@ class RegisteredShapesRegistry:
             runtime_state.cache._from_rows = False
             runtime_state.cache.values.clear()
             runtime_state.cache._group_state.clear()
-        elif isinstance(runtime_state, TopKCache):
+        elif isinstance(runtime_state, (TopKCache, SetCache)):
             runtime_state.invalidate()
         elif isinstance(runtime_state, SortedMultisetExtremumCache):
             runtime_state.is_invalidated = True
@@ -927,19 +981,32 @@ class RegisteredShapesRegistry:
 
     def _rebuild_from_substrate(
         self,
-        shape: QueryShape | MultiTableJoinShape,
+        shape: QueryShape | MultiTableJoinShape | SetOperationShape,
         runtime_state: (
-            AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | TopKCache
+            AggregateCache
+            | JoinCacheManager
+            | SortedMultisetExtremumCache
+            | TopKCache
+            | SetCache
         ),
         substrate: ColdRebuildSubstrate,
     ) -> None:
         if isinstance(runtime_state, JoinCacheManager):
             substrate.rebuild_join_manager(runtime_state)
+        elif isinstance(runtime_state, SetCache):
+            with substrate.consistent_snapshot():
+                tables = {
+                    rel: substrate.fetch_table_rows(rel)
+                    for rel in runtime_state.shape.relations()
+                }
+            runtime_state.rebuild(tables)
         elif isinstance(runtime_state, TopKCache):
             substrate.rebuild_topk_cache(runtime_state)
         elif isinstance(runtime_state, SortedMultisetExtremumCache):
             substrate.rebuild_extremum_cache(runtime_state)
         else:
+            if isinstance(shape, SetOperationShape):
+                raise ValueError("set_matching_runtime_required")
             rebuilt = substrate.rebuild_aggregate_cache(shape)
             runtime_state.values = dict(rebuilt.values)
             runtime_state._group_state = dict(rebuilt._group_state)
@@ -1058,7 +1125,8 @@ class RegisteredShapesRegistry:
                     if isinstance(staged_runtime, JoinCacheManager):
                         dec = staged_runtime.process_event(event)
                     elif isinstance(
-                        staged_runtime, (SortedMultisetExtremumCache, TopKCache)
+                        staged_runtime,
+                        (SortedMultisetExtremumCache, TopKCache, SetCache),
                     ):
                         dec = staged_runtime.process(event)
                     elif isinstance(shape, MultiTableJoinShape):
@@ -1069,6 +1137,8 @@ class RegisteredShapesRegistry:
                             staged_aux,
                         )
                     else:
+                        if isinstance(shape, SetOperationShape):
+                            raise ValueError("set_matching_runtime_required")
                         dec = process_event(shape, staged_runtime, event)
 
                     try:
@@ -1118,6 +1188,8 @@ class RegisteredShapesRegistry:
                 else:
                     if isinstance(shape, MultiTableJoinShape):
                         dec = certify_join_event(shape, event, None)
+                    elif isinstance(shape, SetOperationShape):
+                        dec = certify_set_event(shape, event)
                     else:
                         dec = certify_event(shape, event)
                     cert = self.store.apply_certified_decision(shape.name, dec)

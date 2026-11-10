@@ -41,8 +41,10 @@ Phase 1: [admission contract and limits](row_local_predicates.md). The new
 property suite has 24 parameterized variants, each with 1,000 examples; native
 queries and substrate/replay checks are additional, differently scoped evidence.
 
-Phase 1 local final gate: 1,433 non-container tests passed (447.92 seconds),
-Black checked 86 files, mypy checked 33 source files, the CLI report smoke and
+Phase 1 local final gate: 1,433 non-container tests passed (543.88 seconds),
+Black checked 87 files, mypy checked 33 source files, the CLI report smoke and
 Chromium E2E passed, and 18/18 curated mutants were killed against a passing
 186-test baseline. Live database execution is recorded by the phase PR's CI;
 local collection found all eleven live cases without running those services.
+The final gate includes the dependency security fix from PR #30 and package
+discovery for running the live test file in isolation.

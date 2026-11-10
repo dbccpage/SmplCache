@@ -89,6 +89,15 @@ uvicorn demo.api.app:app --host 0.0.0.0 --port 8000
 
 Note: SmplCache is not published as an open-source PyPI package. `pip install smplcache` is not supported. For adoption guidance and terminal output logs, refer to the [Adoption Guide](docs/quickstart_15_minute_adoption.md).
 
+The core library supports Python 3.10+. The MongoDB driver in the optional
+`live` extra requires Python 3.11+: on Python 3.10 that extra intentionally does
+not install PyMongo. The supported MongoDB installation requires dnspython
+2.9.0 or later, which fixes
+[GHSA-45c3-73f7-pv4m](https://github.com/rthalley/dnspython/security/advisories/GHSA-45c3-73f7-pv4m).
+Use Python 3.11+ to run the full live-service suite. Already-installed older
+drivers must be upgraded or removed separately; changing project metadata does
+not uninstall packages from an existing environment.
+
 ---
 
 ## Integration contract

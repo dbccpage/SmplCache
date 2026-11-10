@@ -202,6 +202,24 @@ class ScopedCacheKey(str):
     """Internal typed key. Raw scoped strings cannot use the public read path."""
 
 
+def semantic_identity(shape: QueryShape) -> str:
+    """Bind auxiliary state to the complete current query and scoped identity."""
+    return _digest(
+        [
+            [
+                [f.name, _typed(getattr(shape, f.name))]
+                for f in fields(shape)
+                if f.name not in ("context_identity", "bound_context_key")
+            ],
+            (
+                str(shape.bound_context_key)
+                if shape.bound_context_key is not None
+                else None
+            ),
+        ]
+    )
+
+
 def cache_key(
     shape: QueryShape, context: ReadContext | None = None, group: Any = None
 ) -> str:
@@ -250,6 +268,7 @@ def bind_context(shape: QueryShape, context: ReadContext) -> QueryShape:
     object.__setattr__(
         bound, "aggregate_filter", _bind(shape.aggregate_filter, context)
     )
+    object.__setattr__(bound, "having", _bind(shape.having, context))
     object.__setattr__(bound, "context_identity", str(key).split(":")[2])
     object.__setattr__(bound, "bound_context_key", key)
     return bound

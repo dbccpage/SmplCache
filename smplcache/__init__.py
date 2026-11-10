@@ -1,5 +1,7 @@
 # License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
 # Copyright: Copyright 2026 Jeremy Carroll
+from smplcache.topk import TopKCache
+from smplcache.stateful_spec import TopKSpec, OrderTerm
 from smplcache.smplcache import (
     NULL_GROUP_KEY,
     AggregateCache,
@@ -140,6 +142,9 @@ from smplcache.store_adapter import (
 from smplcache.substrate import ColdRebuildAdapter, ColdRebuildSubstrate, HAS_DUCKDB
 
 __all__ = [
+    "TopKCache",
+    "TopKSpec",
+    "OrderTerm",
     "ReadContext",
     "ContextParam",
     "MissingReadContext",

@@ -1,5 +1,33 @@
 # smplcache: Invalidation Rules & Incremental Aggregation
 
+## Stateful operator additions (phase 3)
+
+The bounded [stateful admission contract](stateful_aggregates.md) extends the
+historical rules below. HAVING over the maintained SUM/COUNT, exact COUNT DISTINCT
+and a declared total-order top-k can now repair with their required auxiliary state.
+
+| Reason | Outcome and recovery |
+| --- | --- |
+| `having_aggregate_not_maintained`, `having_requires_aggregate` | Extraction refused; no unmaintained aggregate, alias or raw grouping-column predicate |
+| `having_avg_rounding_profile_unverified`, `having_extremum_not_admitted` | Extraction refused until the missing numeric/group-presence contract is supplied |
+| `distinct_aggregate_not_admitted` | Only COUNT(DISTINCT one column) admitted |
+| `distinct_refcounts_required`, `stateful_auxiliary_rows_required` | Totals-only seed/rebuild refused; fetch the necessary source rows |
+| `stateful_shape_mismatch`, `missing_aggregate_state` | INVALIDATE; reseed the intended shape/context |
+| `repair_type_error`, `stateful_value_type_or_collation_unverified` | Invalid exact evidence clears state; source/profile must be corrected before rebuild |
+| `topk_total_order_required`, `topk_duplicate_order_column` | Extraction/profile refused; declare a source-enforced non-NULL unique ordering key |
+| `topk_order_and_limit_required`, `topk_limit_not_positive_integer`, `topk_buffer_not_nonnegative_integer` | Extraction/profile refused |
+| `topk_aggregate_not_admitted`, `topk_order_expression_not_admitted`, `topk_order_modifier`, `topk_limit_modifier`, `topk_projection_alias_not_admitted` | Extraction refused; no guessed alias, expression, aggregate or pagination semantics |
+| `topk_limit_not_native_tsql`, `topk_null_order_not_native_tsql` | Non-native T-SQL syntax refused |
+| `topk_requires_auxiliary_state` | Stateless/ordinary aggregate path refuses; use TopKCache |
+| `topk_buffer_exhausted`, `topk_state_invalidated` | INVALIDATE; unknown rows may enter the top k, so read a fresh consistent snapshot |
+| `topk_incomplete_evidence`, `topk_old_image_disagrees`, `topk_old_row_missing`, `topk_population_disagrees` | Seed refused or delta INVALIDATE; auxiliary evidence cannot certify the result |
+| `topk_unique_key_null`, `topk_unique_key_duplicate`, `topk_mixed_order_types` | Seed refused or delta INVALIDATE; declared key/type contract violated |
+
+Existing schema, transaction, security, unavailable-column and context rules apply
+before a top-k repair. Invalid checkpoints raise before staged state is published;
+they do not silently resume from visible results alone. A checkpoint hash/identity
+is not source authentication or a proof of snapshot/log alignment.
+
 Beyond basic dependency fingerprinting, distinguishing between **Dependency Classes** allows smplcache to not only avoid false invalidations but also incrementally update complex aggregates without executing the query again.
 
 ## 1. Join-Aware Invalidation Rules

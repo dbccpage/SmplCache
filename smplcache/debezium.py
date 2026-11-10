@@ -22,6 +22,7 @@ from smplcache.join import (
     process_join_event,
 )
 from smplcache.normal_forms import SortedMultisetExtremumCache
+from smplcache.topk import TopKCache
 from smplcache.smplcache import (
     AggregateCache,
     Certificate,
@@ -840,9 +841,11 @@ def adapt_wal_payload(
     )
 
 
-CacheTarget = AggregateCache | SortedMultisetExtremumCache | JoinCacheManager
+CacheTarget = (
+    AggregateCache | SortedMultisetExtremumCache | JoinCacheManager | TopKCache
+)
 _CacheT = TypeVar(
-    "_CacheT", AggregateCache, SortedMultisetExtremumCache, JoinCacheManager
+    "_CacheT", AggregateCache, SortedMultisetExtremumCache, JoinCacheManager, TopKCache
 )
 InvalidateCallback = Callable[[], Any]
 
@@ -850,7 +853,7 @@ InvalidateCallback = Callable[[], Any]
 def _serialize_aggregate_cache(c: AggregateCache) -> dict[str, Any]:
     from smplcache.store_adapter import _encode_typed_item, _serialize_cache_values
 
-    return {
+    result = {
         "type": "AggregateCache",
         "values": _serialize_cache_values(c.values),
         "_group_state": [
@@ -864,6 +867,19 @@ def _serialize_aggregate_cache(c: AggregateCache) -> dict[str, Any]:
         ],
         "_from_rows": bool(c._from_rows),
     }
+    if c._feature_identity is not None:
+        result["feature_identity"] = c._feature_identity
+        result["distinct_refcounts"] = [
+            {
+                "k": _encode_typed_item(group),
+                "counts": [
+                    {"v": _encode_typed_item(value), "n": count}
+                    for value, count in counts.items()
+                ],
+            }
+            for group, counts in c._distinct_counts.items()
+        ]
+    return result
 
 
 def _serialize_extremum_cache(c: SortedMultisetExtremumCache) -> dict[str, Any]:
@@ -1061,6 +1077,8 @@ class WalStreamProcessor:
                 cache_state = _serialize_aggregate_cache(target)
             elif isinstance(target, SortedMultisetExtremumCache):
                 cache_state = _serialize_extremum_cache(target)
+            elif isinstance(target, TopKCache):
+                cache_state = target.checkpoint_state()
             elif isinstance(target, JoinAuxState):
                 cache_state = _serialize_join_aux_state(target)
 
@@ -1148,9 +1166,12 @@ class WalStreamProcessor:
                     target_cache._group_counts.clear()
                     target_cache.is_invalidated = True
                     target_cache._from_rows = False
+                elif isinstance(target_cache, TopKCache):
+                    target_cache.invalidate()
                 elif isinstance(target_cache, AggregateCache):
                     target_cache.values.clear()
                     target_cache._group_state.clear()
+                    target_cache._distinct_counts.clear()
                     target_cache._from_rows = False
                 elif isinstance(target_cache, JoinAuxState):
                     target_cache.is_invalidated = True
@@ -1159,6 +1180,14 @@ class WalStreamProcessor:
             return target_cache
 
         cache_state = state.get("cache_state")
+        if isinstance(target_cache, TopKCache) and not isinstance(cache_state, Mapping):
+            raise ValueError("checkpoint topk evidence missing")
+        if (
+            isinstance(target_cache, AggregateCache)
+            and target_cache._feature_identity is not None
+            and not isinstance(cache_state, Mapping)
+        ):
+            raise ValueError("checkpoint stateful evidence missing")
         if target_cache is not None and isinstance(cache_state, Mapping):
             if cache_state.get("type") != type(target_cache).__name__:
                 raise ValueError("checkpoint cache type mismatch")
@@ -1210,7 +1239,49 @@ class WalStreamProcessor:
                 _deserialize_cache_values,
             )
 
-            if isinstance(target_cache, AggregateCache):
+            if isinstance(target_cache, TopKCache):
+                from smplcache.context import semantic_identity
+
+                if (
+                    not isinstance(self.shape, QueryShape)
+                    or semantic_identity(self.shape) != target_cache._identity
+                ):
+                    raise ValueError("checkpoint topk processor identity mismatch")
+                target_cache.restore_checkpoint(cache_state)
+            elif isinstance(target_cache, AggregateCache):
+                feature_identity = cache_state.get("feature_identity")
+                if feature_identity != target_cache._feature_identity:
+                    raise ValueError("checkpoint stateful shape identity mismatch")
+                if feature_identity is not None:
+                    if not isinstance(self.shape, QueryShape):
+                        raise ValueError("checkpoint stateful shape type mismatch")
+                    from smplcache.context import semantic_identity
+
+                    if feature_identity != semantic_identity(self.shape):
+                        raise ValueError(
+                            "checkpoint stateful processor identity mismatch"
+                        )
+                    if (
+                        not {"distinct_refcounts", "_group_state", "values"}
+                        <= cache_state.keys()
+                        or type(cache_state.get("_from_rows")) is not bool
+                    ):
+                        raise ValueError("checkpoint stateful evidence missing")
+                    groups_seen = set()
+                    for entry in cache_state.get("_group_state", []):
+                        group = _decode_typed_item(entry["k"])
+                        if group in groups_seen:
+                            raise ValueError("checkpoint duplicate aggregate group")
+                        groups_seen.add(group)
+                        n, r = entry.get("nnc"), entry.get("rc")
+                        if type(n) is not int or type(r) is not int or not 0 <= n <= r:
+                            raise ValueError("checkpoint stateful counts invalid")
+                    if (
+                        cache_state["_from_rows"]
+                        and not self.shape.group_cols
+                        and groups_seen != {()}
+                    ):
+                        raise ValueError("checkpoint global aggregate missing")
                 if "values" in cache_state:
                     target_cache.values = _deserialize_cache_values(
                         cache_state["values"]
@@ -1230,6 +1301,68 @@ class WalStreamProcessor:
                     }
                 if "_from_rows" in cache_state:
                     target_cache._from_rows = bool(cache_state["_from_rows"])
+                if feature_identity is not None:
+                    from smplcache.stateful_spec import exact_value_key
+
+                    if not isinstance(self.shape, QueryShape):
+                        raise ValueError("checkpoint stateful shape type mismatch")
+
+                    counts_by_group: dict[Any, dict[tuple[str, Any], int]] = {}
+                    for entry in cache_state["distinct_refcounts"]:
+                        group = _decode_typed_item(entry["k"])
+                        if group in counts_by_group:
+                            raise ValueError("checkpoint duplicate distinct group")
+                        counts: dict[tuple[str, Any], int] = {}
+                        for record in entry["counts"]:
+                            key = _decode_typed_item(record["v"])
+                            count = record["n"]
+                            if (
+                                not isinstance(key, tuple)
+                                or len(key) != 2
+                                or type(count) is not int
+                                or count <= 0
+                                or key in counts
+                            ):
+                                raise ValueError("checkpoint distinct refcount invalid")
+                            if (
+                                exact_value_key(
+                                    key[1], self.shape.distinct_text_profile
+                                )
+                                != key
+                            ):
+                                raise ValueError("checkpoint distinct value invalid")
+                            counts[key] = count
+                        counts_by_group[group] = counts
+                    if not set(counts_by_group) <= set(target_cache._group_state):
+                        raise ValueError("checkpoint unknown distinct group")
+                    for group, (total, nonnull, _) in target_cache._group_state.items():
+                        if not total.is_finite():
+                            raise ValueError("checkpoint nonfinite aggregate state")
+                        if target_cache._count_distinct and (
+                            total != 0
+                            or sum(counts_by_group.get(group, {}).values()) != nonnull
+                        ):
+                            raise ValueError("checkpoint distinct counts disagree")
+                    if not target_cache._count_distinct and counts_by_group:
+                        raise ValueError("checkpoint unexpected distinct counts")
+                    target_cache._distinct_counts = counts_by_group
+                    if not target_cache._from_rows and (
+                        target_cache.values
+                        or target_cache._group_state
+                        or counts_by_group
+                    ):
+                        raise ValueError(
+                            "checkpoint invalid aggregate retains evidence"
+                        )
+                    published = dict(target_cache.values)
+                    target_cache.values.clear()
+                    for group in list(target_cache._group_state):
+                        target_cache._refresh_group_value(
+                            group, self.shape.agg_fn, bool(self.shape.group_cols)
+                        )
+                    target_cache._apply_having()
+                    if target_cache.values != published:
+                        raise ValueError("checkpoint stateful result disagrees")
 
             elif isinstance(target_cache, SortedMultisetExtremumCache):
                 if "values" in cache_state:
@@ -1440,6 +1573,8 @@ class WalStreamProcessor:
             self.aux_state = cache.aux_state
         elif isinstance(cache, SortedMultisetExtremumCache):
             cache.is_invalidated = True
+        elif isinstance(cache, TopKCache):
+            cache.invalidate()
         if self.aux_state is not None:
             self.aux_state.is_invalidated = True
         if on_invalidate is None:
@@ -1456,6 +1591,8 @@ class WalStreamProcessor:
                 cache.is_invalidated = True
             elif isinstance(cache, AggregateCache):
                 cache.values.clear()
+                cache._group_state.clear()
+                cache._distinct_counts.clear()
                 cache._from_rows = False
             if self.aux_state is not None:
                 self.aux_state.is_invalidated = True
@@ -1484,8 +1621,13 @@ class WalStreamProcessor:
                 self.is_invalidated = False
             return cache
 
-        if isinstance(cache, SortedMultisetExtremumCache):
-            if isinstance(rebuilt, SortedMultisetExtremumCache):
+        if isinstance(cache, (SortedMultisetExtremumCache, TopKCache)):
+            expected_type = (
+                TopKCache
+                if isinstance(cache, TopKCache)
+                else SortedMultisetExtremumCache
+            )
+            if isinstance(rebuilt, expected_type):
                 if not rebuilt.is_invalidated:
                     self.is_invalidated = False
                 return rebuilt  # type: ignore[return-value]
@@ -1522,7 +1664,10 @@ class WalStreamProcessor:
             dec = cache.process(evt)
             self.aux_state = cache.aux_state
             return dec
-        if isinstance(cache, SortedMultisetExtremumCache):
+        if isinstance(cache, (SortedMultisetExtremumCache, TopKCache)):
+            if isinstance(cache, TopKCache) and cache.shape != self.shape:
+                cache.invalidate()
+                raise ValueError("topk_shape_mismatch")
             return cache.process(evt)
         if isinstance(self.shape, MultiTableJoinShape):
             return process_join_event(self.shape, cache, evt, self.aux_state)

@@ -661,7 +661,7 @@ def test_cli_subcommands_and_data_room_doc_parity(tmp_path: Path) -> None:
         main(
             [
                 "extract",
-                "SELECT customer_id, SUM(amount) FROM orders GROUP BY customer_id HAVING SUM(amount) > 100",
+                "SELECT customer_id, SUM(amount) FROM orders GROUP BY customer_id HAVING COUNT(*) > 100",
                 "--format",
                 "json",
             ]

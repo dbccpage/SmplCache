@@ -32,6 +32,7 @@ from smplcache.debezium import (
 )
 from smplcache.join import JoinCacheManager, MultiTableJoinShape, SharedJoinAuxPool
 from smplcache.normal_forms import SortedMultisetExtremumCache, _comparable_extremum_val
+from smplcache.topk import TopKCache
 from smplcache.smplcache import (
     AggregateCache,
     Decision,
@@ -677,6 +678,8 @@ class ColdRebuildSubstrate:
     ) -> tuple[str, list[str]]:
         if isinstance(shape, QueryShape):
             require_bound(shape)
+            if shape.count_distinct or shape.topk is not None:
+                raise ValueError("stateful_auxiliary_rows_required")
         sum_fn = "SMPL_DEC_SUM" if self.backend == "sqlite" else "SUM"
         if isinstance(shape, MultiTableJoinShape):
             base_rel = normalize_relation(shape.base_relation)
@@ -941,8 +944,43 @@ class ColdRebuildSubstrate:
         self, shape: QueryShape | MultiTableJoinShape
     ) -> AggregateCache:
         self.cold_rebuild_count += 1
+        if isinstance(shape, QueryShape) and shape.count_distinct:
+            require_bound(shape)
+            return AggregateCache.from_rows(
+                shape,
+                self.fetch_table_rows(
+                    shape.relation,
+                    preserve_types=True,
+                    typed_columns=shape.required_evidence(),
+                ),
+            )
         stats = self.query_group_state(shape)
         return AggregateCache.from_group_state(shape, stats)
+
+    def rebuild_topk_cache(self, cache: TopKCache) -> TopKCache:
+        self.cold_rebuild_count += 1
+        # Invalidate before fetching: source/type preflight can itself fail.
+        cache.invalidate()
+        require_bound(cache.shape)
+        cache.rebuild(
+            self.fetch_table_rows(
+                cache.shape.relation,
+                preserve_types=True,
+                typed_columns=cache.shape.required_evidence(),
+            )
+        )
+        return cache
+
+    @overload
+    def process_or_rebuild(
+        self,
+        shape: QueryShape,
+        cache: TopKCache,
+        event: WriteEvent,
+        *,
+        apply_to_substrate: bool = False,
+        pk_col: str | None = None,
+    ) -> tuple[Decision, TopKCache, bool]: ...
 
     @overload
     def process_or_rebuild(
@@ -969,12 +1007,14 @@ class ColdRebuildSubstrate:
     def process_or_rebuild(
         self,
         shape: QueryShape,
-        cache: AggregateCache | SortedMultisetExtremumCache,
+        cache: AggregateCache | SortedMultisetExtremumCache | TopKCache,
         event: WriteEvent,
         *,
         apply_to_substrate: bool = False,
         pk_col: str | None = None,
-    ) -> tuple[Decision, AggregateCache | SortedMultisetExtremumCache, bool]:
+    ) -> tuple[
+        Decision, AggregateCache | SortedMultisetExtremumCache | TopKCache, bool
+    ]:
         """
         Certify and process `event` against `(shape, cache)`.
         If `apply_to_substrate=True`, first applies `event` to the SQL substrate.
@@ -984,6 +1024,15 @@ class ColdRebuildSubstrate:
         """
         if apply_to_substrate:
             self.apply_write_event(event, pk_col=pk_col)
+
+        if isinstance(cache, TopKCache):
+            if cache.shape != shape:
+                raise ValueError("topk_shape_mismatch")
+            decision = cache.process(event)
+            if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR):
+                return decision, cache, False
+            self.rebuild_topk_cache(cache)
+            return decision, cache, True
 
         if isinstance(cache, SortedMultisetExtremumCache):
             decision = cache.process(event)
@@ -999,6 +1048,12 @@ class ColdRebuildSubstrate:
         rebuilt = self.rebuild_aggregate_cache(shape)
         cache.values = dict(rebuilt.values)
         cache._group_state = dict(rebuilt._group_state)
+        cache._distinct_counts = {
+            key: dict(counts) for key, counts in rebuilt._distinct_counts.items()
+        }
+        cache._count_distinct = rebuilt._count_distinct
+        cache._having = rebuilt._having
+        cache._feature_identity = rebuilt._feature_identity
         cache._from_rows = True
         return decision, cache, True
 

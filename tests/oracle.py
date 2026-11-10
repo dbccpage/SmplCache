@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 import re
 import sqlite3
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from smplcache import (
     NULL_GROUP_KEY,
@@ -169,15 +169,19 @@ def oracle_literal(value: Any) -> str:
     return str(value)
 
 
-def oracle_predicate_sql(expr: Expr) -> str:
+def oracle_predicate_sql(expr: Expr, column: Callable[[str], str] | None = None) -> str:
     """Independent SQL renderer: the oracle evaluates SQL, never Expr.evaluate."""
     if isinstance(expr, Constant):
         return oracle_literal(expr.value)
     if isinstance(expr, (And, Or)):
-        return f"({oracle_predicate_sql(expr.left)} {'OR' if isinstance(expr, Or) else 'AND'} {oracle_predicate_sql(expr.right)})"
+        return f"({oracle_predicate_sql(expr.left, column)} {'OR' if isinstance(expr, Or) else 'AND'} {oracle_predicate_sql(expr.right, column)})"
     if isinstance(expr, Not):
-        return f"NOT ({oracle_predicate_sql(expr.child)})"
-    col = '"' + getattr(expr, "col").replace('"', '""') + '"'
+        return f"NOT ({oracle_predicate_sql(expr.child, column)})"
+    col = (
+        column(expr.col)
+        if column
+        else '"' + getattr(expr, "col").replace('"', '""') + '"'
+    )
     if isinstance(expr, Cmp):
         return f"{col} {expr.op} {oracle_literal(expr.literal)}"
     if isinstance(expr, In):
@@ -218,13 +222,15 @@ def shape_to_sql(shape: QueryShape) -> str:
     if shape.agg_fn == "sum":
         select_parts.append(f"SUM({shape.agg_col})")
     elif shape.agg_fn == "count":
-        select_parts.append(f"COUNT({shape.agg_col})")
+        select_parts.append(
+            f"COUNT({'DISTINCT ' if shape.count_distinct else ''}{shape.agg_col})"
+        )
     elif shape.agg_fn == "count_star":
         select_parts.append("COUNT(*)")
     elif shape.agg_fn == "avg":
         select_parts.append(f"AVG({shape.agg_col})")
     else:
-        for p in sorted(shape.projection_cols):
+        for p in (shape.topk.columns if shape.topk else sorted(shape.projection_cols)):
             if p not in select_parts:
                 select_parts.append(p)
 
@@ -233,7 +239,9 @@ def shape_to_sql(shape: QueryShape) -> str:
         value = oracle_literal(filt.literal) if filt.use_literal else str(shape.agg_col)
         pred = oracle_predicate_sql(filt.predicate.expression)
         arg = f"CASE WHEN {pred} THEN {value} ELSE {'0' if filt.else_zero else 'NULL'} END"
-        select_parts[-1] = f"{str(shape.agg_fn).upper()}({arg})"
+        select_parts[-1] = (
+            f"{str(shape.agg_fn).upper()}({'DISTINCT ' if shape.count_distinct else ''}{arg})"
+        )
 
     if not select_parts:
         select_parts.append("1")
@@ -244,6 +252,20 @@ def shape_to_sql(shape: QueryShape) -> str:
 
     if shape.group_cols:
         sql += " GROUP BY " + ", ".join(shape.group_cols)
+
+    if shape.having is not None:
+        sql += " HAVING " + oracle_predicate_sql(
+            shape.having.expression, lambda _: select_parts[-1]
+        )
+    if shape.topk is not None:
+        sql += (
+            " ORDER BY "
+            + ", ".join(
+                f"{t.column} {'DESC' if t.descending else 'ASC'} NULLS {'FIRST' if t.nulls_first else 'LAST'}"
+                for t in shape.topk.order
+            )
+            + f" LIMIT {shape.topk.limit}"
+        )
 
     return sql
 
@@ -267,6 +289,51 @@ def query_oracle(
     if not all_cols_set:
         all_cols_set.add("id")
     ordered_cols = tuple(sorted(all_cols_set))
+
+    if shape.having is not None or shape.count_distinct or shape.topk is not None:
+        # Legacy SUM's string-valued Decimal UDF cannot implement SQL HAVING
+        # comparisons, and NUMERIC affinity collapses distinct text "01"/"1".
+        # New stateful evidence uses native SQL with an explicit exact domain.
+        native_rows = []
+        types: dict[str, set[type]] = {col: set() for col in ordered_cols}
+        for raw in rows:
+            lower = {str(k).lower(): v for k, v in raw.items()}
+            normalized = {}
+            for col in ordered_cols:
+                value = lower.get(col)
+                if (
+                    isinstance(value, Decimal)
+                    and value.is_finite()
+                    and value == value.to_integral_value()
+                ):
+                    value = int(value)
+                if value is not None:
+                    if type(value) not in (int, str) or (
+                        type(value) is int and not -(2**63) <= value < 2**63
+                    ):
+                        raise ValueError(
+                            "Native SQLite oracle requires bounded integers/text; use a native decimal engine for fractional Decimal"
+                        )
+                    types[col].add(type(value))
+                normalized[col] = value
+            native_rows.append(normalized)
+        if any(len(kinds) > 1 for kinds in types.values()):
+            raise ValueError("Native SQLite oracle requires homogeneous column types")
+        columns_sql = {
+            col: "TEXT COLLATE BINARY" if str in kinds else "INTEGER"
+            for col, kinds in types.items()
+        }
+        fetched_native = execute_native_sqlite_oracle(
+            native_rows, sql or shape_to_sql(shape), columns_sql, shape.relation
+        )
+        if shape.agg_fn is None:
+            return fetched_native
+        result_native = {}
+        for record in fetched_native:
+            key = tuple(_from_sqlite_group_key(x) for x in record[:-1])
+            group = key[0] if len(shape.group_cols) == 1 else key
+            result_native[group] = _from_sqlite_agg_val(record[-1])
+        return result_native
 
     con = _get_oracle_conn(shape.relation, ordered_cols)
 
@@ -300,7 +367,7 @@ def query_oracle(
         if num_groups == 0:
             if fetched:
                 result[()] = _from_sqlite_agg_val(fetched[0][-1])
-            else:
+            elif shape.having is None:
                 result[()] = (
                     Decimal(0) if shape.agg_fn in ("count", "count_star") else None
                 )
@@ -316,6 +383,8 @@ def query_oracle(
                 result[g_key] = agg_val
         return result
 
+    if shape.topk is not None:
+        return fetched
     normalized_rows = [
         tuple(_from_sqlite_group_key(x) for x in row_tuple) for row_tuple in fetched
     ]
@@ -333,6 +402,30 @@ def rebuild_cache(
 ) -> AggregateCache:
     """Rebuild an AggregateCache for `shape` from `rows`."""
     return AggregateCache.from_rows(shape, rows)
+
+
+def execute_native_sqlite_oracle(
+    rows: Sequence[Mapping[str, Any]],
+    sql: str,
+    columns: Mapping[str, str],
+    relation: str = "orders",
+) -> list[tuple[Any, ...]]:
+    """Independent native SQL over explicitly typed small exact test domains.
+
+    This deliberately does not call production renderers/evaluators or register
+    replacement aggregate functions. Decimal tests need a native decimal engine.
+    """
+    with sqlite3.connect(":memory:") as db:
+        db.execute("PRAGMA case_sensitive_like=ON")
+        _attach_namespace(db, relation)
+        db.execute(
+            f"CREATE TABLE {relation} ({', '.join(f'{c} {t}' for c, t in columns.items())})"
+        )
+        db.executemany(
+            f"INSERT INTO {relation} VALUES ({', '.join('?' for _ in columns)})",
+            [tuple(row[c] for c in columns) for row in rows],
+        )
+        return db.execute(sql).fetchall()
 
 
 # ---------------------------------------------------------------------------

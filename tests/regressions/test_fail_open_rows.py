@@ -375,7 +375,7 @@ def test_must_reject_corpus():
         ("STAR", "SELECT * FROM orders"),
         (
             "HAVING",
-            "SELECT customer_id, SUM(amount) FROM orders GROUP BY customer_id HAVING SUM(amount) > 10",
+            "SELECT customer_id, SUM(amount) FROM orders GROUP BY customer_id HAVING COUNT(*) > 10",
         ),
         ("DISTINCT", "SELECT DISTINCT customer_id FROM orders"),
         ("ORDER_BY", "SELECT customer_id FROM orders ORDER BY customer_id"),

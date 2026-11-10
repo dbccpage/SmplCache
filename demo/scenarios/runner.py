@@ -292,20 +292,20 @@ def get_rejected_sql_examples() -> list[dict[str, Any]]:
             "sql": "SELECT region, MAX(amount_cents) FROM orders GROUP BY region",
             "explanation": (
                 "Deleting or lowering the current maximum cannot be repaired from a "
-                "single scalar total without maintaining an ordered all-values index."
+                "single scalar total without retained candidate values or a reread."
             ),
         },
         {
             "id": "having_clause",
-            "label": "Post-aggregation HAVING filter",
+            "label": "HAVING over an unmaintained aggregate",
             "parser": "parse_sql",
             "sql": (
                 "SELECT region, SUM(amount_cents) FROM orders "
-                "GROUP BY region HAVING SUM(amount_cents) > 50000"
+                "GROUP BY region HAVING COUNT(*) > 50000"
             ),
             "explanation": (
-                "HAVING predicates over aggregate outputs are rejected by the select-clause "
-                "AST allowlist."
+                "HAVING over the selected SUM is supported. This query also needs a "
+                "COUNT aggregate that the cached shape does not maintain."
             ),
         },
         {

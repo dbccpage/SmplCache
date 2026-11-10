@@ -248,7 +248,7 @@ class Authority:
                 ).fetchone():
                     conn.execute("SELECT pg_replication_origin_create(%s)", (origin,))
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
+                f"CREATE TABLE IF NOT EXISTS {'public.' if postgres else ''}smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
             )
             conn.commit()
 

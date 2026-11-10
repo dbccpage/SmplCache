@@ -1,0 +1,421 @@
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
+# Copyright: Copyright 2026 Jeremy Carroll
+"""Versioned receipt exports: internal consistency, optionally pinned to a head."""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass
+from datetime import datetime
+import hashlib
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any, Generator, IO, Iterable, Iterator, Mapping, TextIO
+from urllib.parse import unquote, urlparse
+
+from smplcache.debezium import parse_postgres_lsn
+from smplcache.smplcache import DecisionKind
+
+SCHEMA = "smplcache-certs-v1"
+CERT_FIELDS = (
+    "shape",
+    "event_id",
+    "relation",
+    "decision_kind",
+    "reason_code",
+    "required_evidence",
+    "available_evidence",
+    "repair_program",
+    "boundary_clock",
+    "operation",
+    "old_image_complete",
+    "new_image_complete",
+    "changed_cols_complete",
+    "context_cache_key",
+)
+CSV_COLUMNS = (
+    "type",
+    "schema",
+    "algorithm",
+    "source_kind",
+    "selection",
+    "index",
+    "count",
+    "previous",
+    "hash",
+    "cache_key",
+    "recorded_at",
+    *CERT_FIELDS,
+)
+_HEX = re.compile(r"[0-9a-f]{64}\Z")
+_LSN = re.compile(r"[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}\Z")
+_TIME = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})\Z"
+)
+
+
+class AuditError(ValueError):
+    """Named audit refusal without echoing source credentials or payloads."""
+
+
+def _json(value: Any) -> str:
+    return json.dumps(
+        value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+    )
+
+
+def strict_json(text: str | bytes) -> Any:
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in items:
+            if key in result:
+                raise AuditError("audit_duplicate_json_field")
+            result[key] = value
+        return result
+
+    def constant(value: str) -> Any:
+        raise AuditError("audit_nonfinite_json_number")
+
+    def noninteger(value: str) -> Any:
+        raise AuditError("audit_noninteger_json_number")
+
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=pairs,
+            parse_constant=constant,
+            parse_float=noninteger,
+        )
+    except (json.JSONDecodeError, UnicodeError, TypeError, RecursionError) as exc:
+        raise AuditError("audit_invalid_json") from exc
+
+
+def _time(value: Any) -> datetime:
+    if type(value) is not str or not _TIME.fullmatch(value):
+        raise AuditError("audit_timestamp_requires_iso8601_timezone")
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise AuditError("audit_invalid_timestamp") from exc
+
+
+def normalize_receipt(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise AuditError("audit_receipt_object_required")
+    raw = dict(raw)
+    cache_key, recorded_at = raw.pop("cache_key", None), raw.pop("recorded_at", None)
+    if "certificate" in raw:
+        if set(raw) != {"certificate"} or not isinstance(raw["certificate"], Mapping):
+            raise AuditError("audit_receipt_envelope_invalid")
+        cert = dict(raw["certificate"])
+    else:
+        cert = raw
+    for alias, canonical in (("decision", "decision_kind"), ("reason", "reason_code")):
+        if alias in cert:
+            if canonical in cert and cert[canonical] != cert[alias]:
+                raise AuditError("audit_certificate_alias_conflict")
+            cert[canonical] = cert.pop(alias)
+    if set(cert) - set(CERT_FIELDS):
+        raise AuditError("audit_unknown_certificate_field")
+    if isinstance(cert.get("decision_kind"), DecisionKind):
+        cert["decision_kind"] = cert["decision_kind"].value
+    for field in CERT_FIELDS[:5]:
+        if type(cert.get(field)) is not str or not cert[field]:
+            raise AuditError("audit_certificate_identity_required")
+    if cert["decision_kind"] not in {kind.value for kind in DecisionKind}:
+        raise AuditError("audit_unknown_decision")
+    for field in ("repair_program", "boundary_clock", "operation", "context_cache_key"):
+        if cert.get(field) is not None and type(cert[field]) is not str:
+            raise AuditError("audit_certificate_string_required")
+    for field in ("old_image_complete", "new_image_complete", "changed_cols_complete"):
+        if cert.get(field) is not None and type(cert[field]) is not bool:
+            raise AuditError("audit_evidence_flag_requires_bool")
+    for field in ("required_evidence", "available_evidence"):
+        value = cert.get(field)
+        if value is not None and (
+            type(value) is not list or any(type(v) is not str for v in value)
+        ):
+            raise AuditError("audit_evidence_list_required")
+    if cache_key is not None and (type(cache_key) is not str or not cache_key):
+        raise AuditError("audit_cache_key_invalid")
+    if recorded_at is not None:
+        _time(recorded_at)
+    # Missing legacy metadata stays unknown; it is not fabricated as complete.
+    return {
+        "cache_key": cache_key,
+        "recorded_at": recorded_at,
+        "certificate": {key: cert.get(key) for key in CERT_FIELDS},
+    }
+
+
+@dataclass(frozen=True)
+class Selection:
+    since: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.since is None:
+            return
+        if type(self.since) is not str or not self.since:
+            raise AuditError("audit_since_invalid")
+        value = self.since.removeprefix("lsn:")
+        if not _LSN.fullmatch(value):
+            _time(self.since)
+
+    def includes(self, receipt: Mapping[str, Any]) -> bool:
+        if self.since is None:
+            return True
+        value = self.since.removeprefix("lsn:")
+        if _LSN.fullmatch(value):
+            clock = receipt["certificate"]["boundary_clock"]
+            if type(clock) is not str or not _LSN.fullmatch(clock):
+                raise AuditError("audit_lsn_unavailable")
+            threshold, current = parse_postgres_lsn(value), parse_postgres_lsn(clock)
+            assert threshold is not None and current is not None
+            return current >= threshold
+        recorded = receipt["recorded_at"]
+        if recorded is None:
+            raise AuditError("audit_time_unavailable")
+        return _time(recorded) >= _time(self.since)
+
+
+def _hash(block: Mapping[str, Any]) -> str:
+    return hashlib.sha256(
+        (SCHEMA + "\0" + _json(dict(block))).encode("utf-8")
+    ).hexdigest()
+
+
+def _signed(block: dict[str, Any]) -> dict[str, Any]:
+    return {**block, "hash": _hash(block)}
+
+
+def _flatten(block: Mapping[str, Any]) -> dict[str, str]:
+    flat = dict(block)
+    if "receipt" in flat:
+        receipt = flat.pop("receipt")
+        flat.update(receipt["certificate"])
+        flat.update(cache_key=receipt["cache_key"], recorded_at=receipt["recorded_at"])
+    return {k: _json(v) for k, v in flat.items()}
+
+
+def _blocks(source: TextIO, format: str) -> Iterator[dict[str, Any]]:
+    first = source.readline()
+    if not first:
+        raise AuditError("audit_empty_export")
+    if format == "auto":
+        format = "jsonl" if first.lstrip().startswith("{") else "csv"
+    lines = itertools.chain([first], source)
+    if format == "jsonl":
+        for line in lines:
+            block = strict_json(line)
+            if type(block) is not dict:
+                raise AuditError("audit_block_object_required")
+            yield block
+    elif format == "csv":
+        reader = csv.DictReader(lines, strict=True)
+        if reader.fieldnames != list(CSV_COLUMNS):
+            raise AuditError("audit_csv_schema_mismatch")
+        for row in reader:
+            if None in row or any(v is None for v in row.values()):
+                raise AuditError("audit_csv_width_mismatch")
+            block = {k: strict_json(v) for k, v in row.items() if v != ""}
+            if block.get("type") == "certificate":
+                cert = {k: block.pop(k) for k in CERT_FIELDS if k in block}
+                receipt = {
+                    k: block.pop(k) for k in ("cache_key", "recorded_at") if k in block
+                }
+                receipt["certificate"] = cert
+                block["receipt"] = receipt
+            yield block
+    else:
+        raise AuditError("audit_format_not_admitted")
+
+
+def export_certificates(
+    receipts: Iterable[Mapping[str, Any]],
+    output: IO[str],
+    *,
+    since: str | None = None,
+    format: str = "jsonl",
+    source_kind: str = "provided",
+) -> dict[str, Any]:
+    selection = Selection(since)
+    if format not in ("jsonl", "csv") or source_kind not in (
+        "file",
+        "redis",
+        "memory",
+        "provided",
+    ):
+        raise AuditError("audit_export_profile_invalid")
+    writer = (
+        csv.DictWriter(output, fieldnames=CSV_COLUMNS, lineterminator="\n")
+        if format == "csv"
+        else None
+    )
+    if writer is not None:
+        writer.writeheader()
+
+    def emit(block: dict[str, Any]) -> None:
+        if writer is None:
+            output.write(_json(block) + "\n")
+        else:
+            writer.writerow(_flatten(block))
+
+    header = _signed(
+        {
+            "type": "header",
+            "schema": SCHEMA,
+            "algorithm": "sha256",
+            "source_kind": source_kind,
+            "selection": {"since": since},
+        }
+    )
+    emit(header)
+    previous, count = header["hash"], 0
+    for raw in receipts:
+        receipt = normalize_receipt(raw)
+        if not selection.includes(receipt):
+            continue
+        count += 1
+        block = _signed(
+            {
+                "type": "certificate",
+                "index": count,
+                "previous": previous,
+                "receipt": receipt,
+            }
+        )
+        emit(block)
+        previous = block["hash"]
+    footer = _signed({"type": "footer", "count": count, "previous": previous})
+    emit(footer)
+    return {"records": count, "head": footer["hash"]}
+
+
+def verify_certificates(
+    source: TextIO,
+    *,
+    format: str = "auto",
+    expected_head: str | None = None,
+    expected_count: int | None = None,
+) -> dict[str, Any]:
+    if expected_head is not None and (
+        type(expected_head) is not str or not _HEX.fullmatch(expected_head)
+    ):
+        raise AuditError("audit_expected_head_invalid")
+    if expected_count is not None and (
+        type(expected_count) is not int or expected_count < 0
+    ):
+        raise AuditError("audit_expected_count_invalid")
+    previous: str | None = None
+    count, ended = 0, False
+    selection = Selection()
+    for block in _blocks(source, format):
+        if ended:
+            raise AuditError("audit_trailing_records")
+        digest = block.get("hash")
+        if (
+            type(digest) is not str
+            or not _HEX.fullmatch(digest)
+            or _hash({k: v for k, v in block.items() if k != "hash"}) != digest
+        ):
+            raise AuditError("audit_hash_mismatch")
+        kind = block.get("type")
+        if previous is None:
+            if (
+                set(block)
+                != {"type", "schema", "algorithm", "source_kind", "selection", "hash"}
+                or kind != "header"
+                or block["schema"] != SCHEMA
+                or block["algorithm"] != "sha256"
+                or block["source_kind"] not in ("file", "redis", "memory", "provided")
+            ):
+                raise AuditError("audit_header_invalid")
+            if type(block["selection"]) is not dict or set(block["selection"]) != {
+                "since"
+            }:
+                raise AuditError("audit_selection_invalid")
+            selection = Selection(block["selection"]["since"])
+        elif kind == "certificate":
+            if (
+                set(block) != {"type", "index", "previous", "receipt", "hash"}
+                or type(block["index"]) is not int
+                or block["index"] != count + 1
+                or block["previous"] != previous
+            ):
+                raise AuditError("audit_sequence_mismatch")
+            normalized = normalize_receipt(block["receipt"])
+            if normalized != block["receipt"] or not selection.includes(normalized):
+                raise AuditError("audit_receipt_not_canonical_or_selected")
+            count += 1
+        elif kind == "footer":
+            if (
+                set(block) != {"type", "count", "previous", "hash"}
+                or type(block["count"]) is not int
+                or block["count"] != count
+                or block["previous"] != previous
+            ):
+                raise AuditError("audit_footer_mismatch")
+            ended = True
+        else:
+            raise AuditError("audit_block_kind_invalid")
+        previous = digest
+    if not ended:
+        raise AuditError("audit_missing_footer")
+    if expected_head is not None and previous != expected_head:
+        raise AuditError("audit_anchor_mismatch")
+    if expected_count is not None and count != expected_count:
+        raise AuditError("audit_count_mismatch")
+    return {
+        "valid": True,
+        "records": count,
+        "head": previous,
+        "anchored": expected_head is not None,
+        "scope": "export_consistency_only",
+    }
+
+
+def receipt_file_path(uri: str) -> Path | None:
+    parsed = urlparse(uri)
+    if parsed.scheme != "file":
+        return None
+    if parsed.netloc not in ("", "localhost") or parsed.query or parsed.fragment:
+        raise AuditError("audit_file_uri_not_local")
+    path = unquote(parsed.path)
+    if path.startswith("//") or path.startswith("\\\\"):
+        raise AuditError("audit_file_uri_not_local")
+    if os.name == "nt" and re.match(r"/[A-Za-z]:/", path):
+        path = path[1:]
+    if not path or not Path(path).is_absolute():
+        raise AuditError("audit_absolute_file_uri_required")
+    return Path(path)
+
+
+def receipts_from_uri(uri: str) -> Generator[dict[str, Any], None, None]:
+    try:
+        path = receipt_file_path(uri)
+        if path is not None:
+            with path.open(encoding="utf-8", newline="") as source:
+                for line in source:
+                    yield normalize_receipt(strict_json(line))
+            return
+        if urlparse(uri).scheme not in ("redis", "rediss"):
+            raise AuditError("audit_store_uri_not_admitted")
+        try:
+            import redis
+        except ImportError as exc:
+            raise AuditError("audit_redis_dependency_unavailable") from exc
+        from smplcache.store_adapter import RedisStoreAdapter
+
+        client = redis.from_url(uri, socket_timeout=10, socket_connect_timeout=10)
+        try:
+            yield from RedisStoreAdapter(client).iter_receipts()
+        finally:
+            client.close()
+    except AuditError:
+        raise
+    except Exception:
+        # Connection exceptions can contain usernames/passwords from a URI.
+        raise AuditError("audit_source_unavailable") from None

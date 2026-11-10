@@ -2864,9 +2864,133 @@ def run_audit_cdc(args: argparse.Namespace) -> None:
             print(f"  Recommendation: {rec_sql}")
 
 
+def run_certs(args: argparse.Namespace) -> int:
+    import csv
+    from contextlib import suppress
+    from pathlib import Path
+    import os
+    import tempfile
+    from urllib.parse import urlparse
+    from smplcache.audit import (
+        AuditError,
+        export_certificates,
+        verify_certificates,
+        receipt_file_path,
+        receipts_from_uri,
+    )
+
+    temporary: Path | None = None
+    records = None
+    try:
+        if args.certs_command == "verify":
+            with Path(args.file).open(encoding="utf-8", newline="") as source:
+                summary = verify_certificates(
+                    source,
+                    format=args.format,
+                    expected_head=args.expected_head,
+                    expected_count=args.expected_count,
+                )
+            print(json.dumps(summary, sort_keys=True))
+            return 0
+        source_path = receipt_file_path(args.store)
+        source_kind = "file" if source_path is not None else "redis"
+        if source_path is None and urlparse(args.store).scheme not in (
+            "redis",
+            "rediss",
+        ):
+            raise AuditError("audit_store_uri_not_admitted")
+        records = receipts_from_uri(args.store)
+        if args.output:
+            destination = Path(args.output)
+            if (
+                source_path is not None
+                and destination.resolve() == source_path.resolve()
+            ):
+                raise AuditError("audit_output_would_replace_source")
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="",
+                prefix=".smplcache-certs-",
+                dir=destination.parent,
+                delete=False,
+            ) as output:
+                temporary = Path(output.name)
+                summary = export_certificates(
+                    records,
+                    output.file,
+                    since=args.since,
+                    format=args.format,
+                    source_kind=source_kind,
+                )
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, destination)
+            temporary = None
+        else:
+            summary = export_certificates(
+                records,
+                sys.stdout,
+                since=args.since,
+                format=args.format,
+                source_kind=source_kind,
+            )
+        print(json.dumps(summary, sort_keys=True), file=sys.stderr)
+        return 0
+    except AuditError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (OSError, UnicodeError, ValueError, csv.Error):
+        print("audit_io_or_format_error", file=sys.stderr)
+        return 2
+    finally:
+        if records is not None:
+            with suppress(Exception):
+                records.close()
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                print("audit_temporary_cleanup_failed", file=sys.stderr)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="smplcache Workload Advisor CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    certs_parser = subparsers.add_parser(
+        "certs", help="Export retained receipts or verify an export hash chain"
+    )
+    certs_commands = certs_parser.add_subparsers(dest="certs_command", required=True)
+    certs_export = certs_commands.add_parser(
+        "export", help="Stream a JSONL/CSV receipt hash chain"
+    )
+    certs_export.add_argument(
+        "--store",
+        required=True,
+        help="file:///absolute/receipts.jsonl or redis[s]:// URI",
+    )
+    certs_export.add_argument(
+        "--since",
+        default=None,
+        help="Inclusive PostgreSQL X/Y LSN or ISO8601 recorded-at time with timezone",
+    )
+    certs_export.add_argument("--format", choices=["jsonl", "csv"], default="jsonl")
+    certs_export.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        help="Atomically replace this file on success; default stdout",
+    )
+    certs_verify = certs_commands.add_parser(
+        "verify", help="Verify export consistency and an optional external head/count"
+    )
+    certs_verify.add_argument("file")
+    certs_verify.add_argument(
+        "--format", choices=["auto", "jsonl", "csv"], default="auto"
+    )
+    certs_verify.add_argument("--expected-head", default=None)
+    certs_verify.add_argument("--expected-count", type=int, default=None)
 
     report_parser = subparsers.add_parser(
         "report", help="Generate an advisor report from a workload JSON"
@@ -3275,7 +3399,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    if args.command == "report":
+    if args.command == "certs":
+        return run_certs(args)
+    elif args.command == "report":
         analyze_workload(
             args.workload_file, format_md=args.format, topomap=args.topomap
         )

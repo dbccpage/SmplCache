@@ -21,6 +21,37 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 MUTANTS = [
     (
+        "audit-hash-unchecked",
+        "audit.py",
+        '_hash({k: v for k, v in block.items() if k != "hash"}) != digest',
+        "False",
+    ),
+    (
+        "audit-links-unchecked",
+        "audit.py",
+        'or block["previous"] != previous',
+        "or False",
+    ),
+    ("audit-footer-optional", "audit.py", "if not ended:", "if False:"),
+    (
+        "audit-lsn-boundary-exclusive",
+        "audit.py",
+        "return current >= threshold",
+        "return current > threshold",
+    ),
+    (
+        "audit-unknown-time-skipped",
+        "audit.py",
+        'raise AuditError("audit_time_unavailable")',
+        "return False",
+    ),
+    (
+        "audit-receipt-not-rolled-back",
+        "store_adapter.py",
+        "self._audit_receipts = snap_audit_receipts",
+        "pass",
+    ),
+    (
         "window-old-partition-ignored",
         "windows.py",
         "images = [r for r in (old, new) if r]",
@@ -340,6 +371,7 @@ def main() -> int:
                 "test_setops.py",
                 "test_relational_integration.py",
                 "test_windows_recursion.py",
+                "test_audit_export.py",
             ):
                 shutil.copyfile(
                     ROOT / "tests" / test_file, sandbox / "tests" / test_file
@@ -377,8 +409,9 @@ def main() -> int:
                         "tests/test_setops.py",
                         "tests/test_relational_integration.py",
                         "tests/test_windows_recursion.py",
+                        "tests/test_audit_export.py",
                         "-k",
-                        "not operator_stream and not context_partition_stream and not stream_oracle and not near_cancellation",
+                        "not operator_stream and not context_partition_stream and not stream_oracle and not near_cancellation and not transport_roundtrip_property",
                     ],
                     cwd=sandbox,
                     env=env,

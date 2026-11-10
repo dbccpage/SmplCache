@@ -17,9 +17,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from decimal import Decimal
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterator
 
 from smplcache.context import MissingReadContext, ReadContext, ScopedCacheKey, store_key
 
@@ -62,6 +63,10 @@ _UNSET: Any = object()
 
 class StoreApplicationError(RuntimeError):
     """Application, post-eviction readback, or receipt custody failed."""
+
+
+def _receipt_time() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def _check_context_decision(key: str, decision: Decision) -> None:
@@ -218,6 +223,10 @@ def _extract_runtime_values(
 
 
 class SmplCacheStore(ABC):
+    def iter_receipts(self) -> Iterator[dict[str, Any]]:
+        """Read retained receipt envelopes; unsupported stores refuse explicitly."""
+        raise StoreApplicationError("audit_receipt_iteration_unavailable")
+
     def reserve_context_key(self, key: str) -> bool:
         """Reserve a fresh partition; durable reuse needs a recovery manifest."""
         raise StoreApplicationError("context_store_reservation_unavailable")
@@ -290,6 +299,7 @@ class InMemoryStoreAdapter(SmplCacheStore):
             raise ValueError("max_certificates must be a positive int")
         self._store: dict[str, Any] = {}
         self._certificates: list[Certificate] = []
+        self._audit_receipts: list[dict[str, Any]] = []
         self._receipt_index: dict[tuple[str, str], tuple[str, str]] = {}
         self._receipt_certs: dict[tuple[str, str], Certificate] = {}
         self._watermarks: dict[str, str] = {}
@@ -379,6 +389,7 @@ class InMemoryStoreAdapter(SmplCacheStore):
 
         snap_store = self._store.copy()
         snap_certificates = list(self._certificates)
+        snap_audit_receipts = list(self._audit_receipts)
         snap_receipt_index = self._receipt_index.copy()
         snap_receipt_certs = self._receipt_certs.copy()
         snap_watermarks = self._watermarks.copy()
@@ -427,12 +438,20 @@ class InMemoryStoreAdapter(SmplCacheStore):
 
             cloned_cert = _clone_certificate(cert)
             self._certificates.append(cloned_cert)
+            self._audit_receipts.append(
+                {
+                    "cache_key": str(key),
+                    "recorded_at": _receipt_time(),
+                    "certificate": asdict(cloned_cert),
+                }
+            )
             if is_known_evt:
                 self._receipt_index[receipt_id] = sig
                 self._receipt_certs[receipt_id] = _clone_certificate(cert)
         except StoreApplicationError:
             self._store = snap_store
             self._certificates = snap_certificates
+            self._audit_receipts = snap_audit_receipts
             self._receipt_index = snap_receipt_index
             self._receipt_certs = snap_receipt_certs
             self._watermarks = snap_watermarks
@@ -441,6 +460,7 @@ class InMemoryStoreAdapter(SmplCacheStore):
         except Exception as exc:
             self._store = snap_store
             self._certificates = snap_certificates
+            self._audit_receipts = snap_audit_receipts
             self._receipt_index = snap_receipt_index
             self._receipt_certs = snap_receipt_certs
             self._watermarks = snap_watermarks
@@ -451,6 +471,9 @@ class InMemoryStoreAdapter(SmplCacheStore):
 
     def get_certificates(self) -> list[Certificate]:
         return [_clone_certificate(c) for c in self._certificates]
+
+    def iter_receipts(self) -> Iterator[dict[str, Any]]:
+        return iter(deepcopy(self._audit_receipts))
 
 
 class RedisStoreAdapter(SmplCacheStore):
@@ -647,7 +670,10 @@ class RedisStoreAdapter(SmplCacheStore):
                 expected.update(
                     decision=cert.decision_kind.value, reason=cert.reason_code
                 )
-                if any(existing.get(k) != v for k, v in expected.items()):
+                if (
+                    any(existing.get(k) != v for k, v in expected.items())
+                    or existing.get("cache_key", key) != key
+                ):
                     raise StoreApplicationError(
                         f"conflicting receipt for key={key!r}, event_id={cert.event_id!r}"
                     )
@@ -686,6 +712,8 @@ class RedisStoreAdapter(SmplCacheStore):
             payload.update(
                 decision=cert.decision_kind.value,
                 reason=cert.reason_code,
+                cache_key=str(key),
+                recorded_at=_receipt_time(),
             )
             cert_json = json.dumps(payload)
             if self.redis is not None:
@@ -735,6 +763,34 @@ class RedisStoreAdapter(SmplCacheStore):
             ) from exc
 
         return _clone_certificate(cert)
+
+    def iter_receipts(self) -> Iterator[dict[str, Any]]:
+        from smplcache.audit import AuditError, strict_json, normalize_receipt
+
+        if self.redis is not None:
+            if not callable(getattr(self.redis, "scan_iter", None)):
+                raise StoreApplicationError("audit_scan_unavailable")
+            keys = sorted(set(self.redis.scan_iter(match="smpl:cert:*")))
+        else:
+            keys = sorted(k for k in self._mock_memory if k.startswith("smpl:cert:"))
+        for raw_key in keys:
+            key = (
+                raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
+            )
+            raw = self._raw_get(key)
+            if raw is None:
+                raise AuditError("audit_receipt_disappeared_during_scan")
+            data = strict_json(raw)
+            if not isinstance(data, dict) or type(data.get("event_id")) is not str:
+                raise AuditError("audit_receipt_identity_missing")
+            suffix = ":" + data["event_id"]
+            if not key.endswith(suffix):
+                raise AuditError("audit_receipt_key_mismatch")
+            cache_key = key[len("smpl:cert:") : -len(suffix)]
+            if data.get("cache_key", cache_key) != cache_key:
+                raise AuditError("audit_receipt_key_mismatch")
+            data["cache_key"] = cache_key
+            yield normalize_receipt(data)
 
     def _apply_transaction(
         self, key: str, decision: Decision, repaired_value: Any

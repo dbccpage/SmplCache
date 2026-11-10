@@ -2,7 +2,7 @@
 FROM node:22-alpine AS web-builder
 WORKDIR /build/demo/web
 COPY demo/web/package.json demo/web/package-lock.json* ./
-RUN npm install
+RUN npm ci
 COPY demo/web/ ./
 RUN npm run build
 
@@ -25,6 +25,8 @@ COPY --from=web-builder /build/demo/web/dist ./demo/web/dist
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir ".[demo]"
 
+RUN groupadd --system smplcache && useradd --system --gid smplcache --home-dir /app smplcache
+USER smplcache
 EXPOSE 8000
 
-CMD ["sh", "-c", "uvicorn demo.api.app:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "exec uvicorn demo.api.app:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --no-proxy-headers --limit-concurrency 32 --timeout-keep-alive 5 --timeout-graceful-shutdown 15"]

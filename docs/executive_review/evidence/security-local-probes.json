@@ -1,0 +1,8 @@
+{
+  "source_commit": "2b8e97ae48a277488c37d71cac59d198bed0e5a0",
+  "baseline_limiter_distinct_client_count": 5000,
+  "request_declared_attributes": 1,
+  "effective_attributes_after_fd_union": 41,
+  "ddl_untrusted_type_output": "CREATE TABLE x (\n    id INTEGER); DROP TABLE victim; -- NOT NULL,\n    CONSTRAINT pk_x PRIMARY KEY (id)\n);",
+  "scope": "local construction/output only; no attacker SQL executed"
+}

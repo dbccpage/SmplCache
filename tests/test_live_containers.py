@@ -31,6 +31,7 @@ import socket
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 from typing import Any
 from urllib.parse import urlparse
 
@@ -67,6 +68,7 @@ from smplcache import (
     synthesize_3nf,
     tableau_chase,
 )
+from smplcache.store_adapter import StoreApplicationError
 
 REQUIRE_LIVE = os.environ.get("REQUIRE_LIVE_DB_TESTS", "0") == "1"
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -899,6 +901,52 @@ def test_live_mysql84_3nf_lift_savepoint_and_extremum_join_oracle() -> None:
             conn.commit()
     finally:
         conn.close()
+
+
+def test_live_redis_watch_conflict_preserves_competing_writer() -> None:
+    """Exercise the actual Redis server's WATCH conflict, not a mock exception."""
+    redis_url = os.environ.get("SMPL_TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
+    parsed = urlparse(redis_url)
+    if not _check_tcp(parsed.hostname or "127.0.0.1", parsed.port or 6379):
+        _skip_or_fail("Redis required for watched-publication concurrency test")
+    try:
+        import redis
+    except ImportError:
+        _skip_or_fail("Redis driver required for watched-publication test")
+        return
+    client = redis.from_url(redis_url)
+    other = redis.from_url(redis_url)
+    key = f"review_watch_{os.getpid()}"
+    receipt = f"smpl:cert:{key}:raced"
+    adapter = RedisStoreAdapter(client)
+    original = client.pipeline
+
+    def racing_pipeline():
+        pipe = original()
+        execute = pipe.execute
+
+        def raced_execute():
+            RedisStoreAdapter(other).set(key, {"sum": 99})
+            return execute()
+
+        pipe.execute = raced_execute
+        return pipe
+
+    try:
+        client.delete(receipt)
+        adapter.set(key, {"sum": 1})
+        cert = Certificate(key, "raced", "orders", DecisionKind.REPAIR, "review")
+        with patch.object(client, "pipeline", side_effect=racing_pipeline):
+            with pytest.raises(StoreApplicationError):
+                adapter.apply_certified_decision(
+                    key, Decision.repair("review", cert), repaired_value={"sum": 2}
+                )
+        assert adapter.get(key) == {"sum": 99}
+        assert client.get(receipt) is None
+    finally:
+        client.delete(key, receipt, f"smpl:epoch:{key}")
+        client.close()
+        other.close()
 
 
 def test_live_redis7_store_adapter_watermark_and_in_place_repair() -> None:
@@ -3102,6 +3150,8 @@ def test_ci_workflow_live_containers_contract() -> None:
     assert "SMPL_TEST_MYSQL_DSN" in wf_text
     assert "SMPL_TEST_REDIS_URL" in wf_text
     assert "pytest tests/test_live_containers.py" in wf_text
+    assert "docker build --build-arg SMPLCACHE_COMMIT=" in wf_text
+    assert "smplcache-demo:ci" in wf_text
 
     pyproject_path = REPO_ROOT / "pyproject.toml"
     assert pyproject_path.is_file()

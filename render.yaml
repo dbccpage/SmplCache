@@ -3,14 +3,17 @@ services:
     name: smplcache-live
     runtime: python
     branch: main
-    plan: free
+    plan: 0.5c-512mb
     region: oregon
     buildCommand: pip install --upgrade pip && pip install ".[demo]"
-    startCommand: uvicorn demo.api.app:app --host 0.0.0.0 --port $PORT
+    startCommand: uvicorn demo.api.app:app --host 0.0.0.0 --port $PORT --workers 1 --no-proxy-headers --limit-concurrency 32 --timeout-keep-alive 5 --timeout-graceful-shutdown 15
     healthCheckPath: /healthz
-    autoDeploy: true
+    autoDeployTrigger: checksPass
     domains:
       - smplcache.anomalon.com
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.7"
+      # Fail closed to transport peer identity until edge-header overwrite is verified.
+      - key: SMPLCACHE_TRUST_RENDER_EDGE
+        value: "false"

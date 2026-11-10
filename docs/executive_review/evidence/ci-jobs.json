@@ -1,0 +1,348 @@
+{
+  "checked_at_local": "2026-11-09",
+  "head_sha": "2b8e97ae48a277488c37d71cac59d198bed0e5a0",
+  "source": "https://api.github.com/repos/dbccpage/smplcache/actions/runs/42616047151/jobs?per_page=10",
+  "run_url": "https://github.com/dbccpage/smplcache/actions/runs/42616047151",
+  "jobs": [
+    {
+      "id": 129156054394,
+      "name": "Live Database Containers (PostgreSQL 16 + MySQL 8.4 + SQL Server 2022 + Redis 7 + MongoDB 7)",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-11-09T12:19:30Z",
+      "completed_at": "2026-11-09T12:21:01Z",
+      "html_url": "https://github.com/dbccpage/smplcache/actions/runs/42616047151/job/129156054394",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Initialize containers",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Set up Python 3.12",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Configure PostgreSQL 16 (wal_level=logical, max_replication_slots=10, max_wal_senders=10, postgresql-16-wal2json)",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Start SQL Server 2022 container",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Install dependencies and live database drivers",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Wait for SQL Server 2022 readiness",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run live PostgreSQL 16, MySQL 8.4, SQL Server 2022, Redis 7, and MongoDB 7 integration tests",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Set up Python 3.12",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Stop containers",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 129156054800,
+      "name": "build (3.13)",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-11-09T12:19:30Z",
+      "completed_at": "2026-11-09T12:24:38Z",
+      "html_url": "https://github.com/dbccpage/smplcache/actions/runs/42616047151/job/129156054800",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Set up Python 3.13",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Install dependencies",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Check code formatting",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Check package types",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Test with pytest",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Clean venv install and CLI smoke test",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Set up Python 3.13",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 129156054867,
+      "name": "build (3.12)",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-11-09T12:19:30Z",
+      "completed_at": "2026-11-09T12:23:26Z",
+      "html_url": "https://github.com/dbccpage/smplcache/actions/runs/42616047151/job/129156054867",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Set up Python 3.12",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Install dependencies",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Check code formatting",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Check package types",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Test with pytest",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Clean venv install and CLI smoke test",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Set up Python 3.12",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 129156054971,
+      "name": "build (3.11)",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-11-09T12:19:30Z",
+      "completed_at": "2026-11-09T12:24:00Z",
+      "html_url": "https://github.com/dbccpage/smplcache/actions/runs/42616047151/job/129156054971",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Set up Python 3.11",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Install dependencies",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Check code formatting",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Check package types",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Test with pytest",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Clean venv install and CLI smoke test",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Set up Python 3.11",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 129156055027,
+      "name": "build (3.10)",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-11-09T12:19:31Z",
+      "completed_at": "2026-11-09T12:25:07Z",
+      "html_url": "https://github.com/dbccpage/smplcache/actions/runs/42616047151/job/129156055027",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Set up Python 3.10",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Install dependencies",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Check code formatting",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Check package types",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Test with pytest",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Clean venv install and CLI smoke test",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Set up Python 3.10",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    }
+  ]
+}

@@ -2453,10 +2453,8 @@ def run_stream(args: argparse.Namespace) -> None:
         aux = JoinAuxState.from_tables(shape, tables)
         cache: Any = rebuild_join_cache(shape, tables, aux_state=aux)
 
-        def _on_inv_join() -> tuple[AggregateCache, JoinAuxState]:
-            new_aux = JoinAuxState.from_tables(shape, tables)
-            new_c = rebuild_join_cache(shape, tables, aux_state=new_aux)
-            return new_c, new_aux
+        def _on_inv_join() -> tuple[AggregateCache, JoinAuxState] | None:
+            return None
 
         proc = WalStreamProcessor(
             shape=shape,
@@ -2473,10 +2471,8 @@ def run_stream(args: argparse.Namespace) -> None:
             shape, rel_rows, max_window_per_group=16
         )
 
-        def _on_inv_ext() -> SortedMultisetExtremumCache:
-            return SortedMultisetExtremumCache.from_rows(
-                shape, tables.get(shape.relation, []), max_window_per_group=16
-            )
+        def _on_inv_ext() -> SortedMultisetExtremumCache | None:
+            return None
 
         proc = WalStreamProcessor(
             shape=shape,
@@ -2490,8 +2486,8 @@ def run_stream(args: argparse.Namespace) -> None:
         rel_rows = tables.get(shape.relation, [])
         cache = AggregateCache.from_rows(shape, rel_rows)
 
-        def _on_inv_agg() -> AggregateCache:
-            return AggregateCache.from_rows(shape, tables.get(shape.relation, []))
+        def _on_inv_agg() -> AggregateCache | None:
+            return None
 
         proc = WalStreamProcessor(
             shape=shape,
@@ -2524,6 +2520,10 @@ def run_stream(args: argparse.Namespace) -> None:
             }
         )
 
+    is_invalid = (
+        proc.is_invalidated or counts["invalidate"] > 0 or counts["unsupported"] > 0
+    )
+
     out_summary = {
         "sql": effective_sql,
         "total_wal_messages": len(records),
@@ -2534,10 +2534,14 @@ def run_stream(args: argparse.Namespace) -> None:
         "invalidate_count": counts["invalidate"],
         "unsupported_count": counts["unsupported"],
         "last_boundary_clock": proc.last_boundary_clock,
-        "final_cache_values": {
-            str(k): (str(v) if v is not None else None)
-            for k, v in getattr(cache, "values", {}).items()
-        },
+        "final_cache_values": (
+            None
+            if is_invalid
+            else {
+                str(k): (str(v) if v is not None else None)
+                for k, v in getattr(cache, "values", {}).items()
+            }
+        ),
         "certificates": certs,
     }
     fmt = getattr(args, "format", "json")

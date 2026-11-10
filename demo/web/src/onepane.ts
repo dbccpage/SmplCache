@@ -318,7 +318,7 @@ function reset(updateUrl = true): void {
   setVerdict(
     "",
     "",
-    "Pick a change on the left. Every result is checked against the database."
+    "Pick a change on the left to inspect the illustrated decision and arithmetic."
   );
   others(
     "Drops the key on every write. The next read reruns the whole query.",
@@ -541,7 +541,9 @@ async function loadSeededFrontStep(state: ScreenUrlState): Promise<void> {
   }
   reset(false);
   if (state.step >= 1 && state.step <= 4) {
-    apply(state.step, { immediate: true, syncUrl: true });
+    for (let i = 1; i <= state.step; i++) {
+      apply(i, { immediate: i < state.step, syncUrl: i === state.step });
+    }
   } else {
     syncScreenUrlState(state);
     updateLabLinks();
@@ -708,25 +710,78 @@ async function applyRemoteScenarioStep(state: ScreenUrlState): Promise<void> {
   }
 }
 
-function copyRecord(): void {
+async function copyRecord(): Promise<void> {
   const text = formatPlainTextRecord(activeRecordInput);
-  const btn = document.getElementById("copy-record");
-  if (btn) {
-    btn.setAttribute("data-record", text);
-    btn.textContent = "Copied record";
+  const btn = document.getElementById("copy-record") as HTMLButtonElement | null;
+  if (!btn) return;
+  btn.setAttribute("data-record", text);
+
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) {
+      throw new Error("Clipboard API unavailable");
+    }
+    await navigator.clipboard.writeText(text);
+    btn.textContent = "✓ Copied record";
+    btn.setAttribute("aria-live", "polite");
     window.clearTimeout(copyTimer);
     copyTimer = window.setTimeout(() => {
       btn.textContent = "Copy record";
     }, 2000);
+  } catch {
+    // Fallback for non-HTTPS or denied permissions
+    let copied = false;
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      copied = document.execCommand("copy");
+      document.body.removeChild(textarea);
+    } catch {
+      copied = false;
+    }
+
+    if (copied) {
+      btn.textContent = "✓ Copied record";
+      btn.setAttribute("aria-live", "polite");
+      window.clearTimeout(copyTimer);
+      copyTimer = window.setTimeout(() => {
+        btn.textContent = "Copy record";
+      }, 2000);
+    } else {
+      btn.textContent = "Copy failed";
+      btn.setAttribute("aria-live", "polite");
+      window.clearTimeout(copyTimer);
+      copyTimer = window.setTimeout(() => {
+        btn.textContent = "Copy record";
+      }, 2500);
+    }
   }
-  navigator.clipboard?.writeText(text).catch(() => {});
+}
+
+function applyCumulativeStep(targetStep: number): void {
+  if (targetStep < 1 || targetStep > 4) return;
+  if (targetStep < s.last) {
+    reset(false);
+  }
+  for (let i = 1; i <= targetStep; i++) {
+    if (!s.done[i]) {
+      apply(i, {
+        immediate: i < targetStep,
+        syncUrl: i === targetStep,
+      });
+    }
+  }
 }
 
 document.querySelectorAll<HTMLButtonElement>("button.change").forEach((b) => {
   b.addEventListener("click", () => {
     const step = Number(b.dataset.step);
     if (Number.isInteger(step)) {
-      apply(step);
+      applyCumulativeStep(step);
     }
   });
 });
@@ -740,7 +795,7 @@ document.getElementById("reset")?.addEventListener("click", () => {
 });
 
 document.getElementById("copy-record")?.addEventListener("click", () => {
-  copyRecord();
+  void copyRecord();
 });
 
 // Initialize screen from URL parameters (?scenario=&seed=&size=&step=)
@@ -754,7 +809,9 @@ const isFrontStepScenario =
 
 if (isFrontStepScenario && urlState.seed === 42 && urlState.size === 1000) {
   if (urlState.step >= 1 && urlState.step <= 4) {
-    apply(urlState.step, { immediate: true, syncUrl: true });
+    for (let i = 1; i <= urlState.step; i++) {
+      apply(i, { immediate: i < urlState.step, syncUrl: i === urlState.step });
+    }
   } else if (window.location.search) {
     syncScreenUrlState(urlState);
   }
@@ -763,3 +820,24 @@ if (isFrontStepScenario && urlState.seed === 42 && urlState.size === 1000) {
 } else {
   void applyRemoteScenarioStep(urlState);
 }
+
+// Browser history back/forward navigation sync
+window.addEventListener("popstate", () => {
+  const newState = parseScreenUrlState(window.location.search, {
+    scenario: "customers_and_regions",
+    seed: 42,
+    size: 1000,
+    step: 0,
+    maxStep: 7,
+  });
+  if (newState.step !== urlState.step) {
+    urlState.step = newState.step;
+    reset(false);
+    if (urlState.step >= 1 && urlState.step <= 4) {
+      for (let i = 1; i <= urlState.step; i++) {
+        apply(i, { immediate: i < urlState.step, syncUrl: false });
+      }
+    }
+    updateLabLinks();
+  }
+});

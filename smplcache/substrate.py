@@ -13,6 +13,8 @@ without pulling raw base table scans into Python when only group statistics are 
 from __future__ import annotations
 
 import bisect
+from collections.abc import Iterator
+import contextlib
 from decimal import Decimal
 import importlib
 import re
@@ -151,6 +153,43 @@ class ColdRebuildSubstrate:
         self._applied_event_ids: set[str] = set()
         self._current_batch_lsn: str | None = None
         self.cold_rebuild_count: int = 0
+
+    @contextlib.contextmanager
+    def consistent_snapshot(self) -> Iterator[None]:
+        if self.backend == "sqlite":
+            in_tx = getattr(self.conn, "in_transaction", False)
+            we_started = False
+            if not in_tx:
+                self.conn.execute("BEGIN DEFERRED")
+                we_started = True
+            try:
+                yield
+                if we_started:
+                    self.conn.execute("COMMIT")
+            except BaseException:
+                if we_started:
+                    try:
+                        self.conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                raise
+        elif self.backend == "duckdb":
+            we_started = False
+            self.conn.execute("BEGIN TRANSACTION")
+            we_started = True
+            try:
+                yield
+                if we_started:
+                    self.conn.execute("COMMIT")
+            except BaseException:
+                if we_started:
+                    try:
+                        self.conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                raise
+        else:
+            raise ValueError(f"Unsupported snapshot backend: {self.backend!r}")
 
     def _ensure_watermark_table(self) -> None:
         if not self._watermarks_initialized:
@@ -836,7 +875,10 @@ class ColdRebuildSubstrate:
 
     def rebuild_join_manager(self, manager: JoinCacheManager) -> AggregateCache:
         self.cold_rebuild_count += 1
-        tables = {rel: self.fetch_table_rows(rel) for rel in manager.shape.relations()}
+        with self.consistent_snapshot():
+            tables = {
+                rel: self.fetch_table_rows(rel) for rel in manager.shape.relations()
+            }
         manager.rebuild(tables)
         return manager.cache
 
@@ -858,7 +900,8 @@ class ColdRebuildSubstrate:
             all_rels = sorted(
                 {rel for shape in pool.shapes for rel in shape.relations()}
             )
-            tables = {rel: self.fetch_table_rows(rel) for rel in all_rels}
+            with self.consistent_snapshot():
+                tables = {rel: self.fetch_table_rows(rel) for rel in all_rels}
             pool.rebuild(
                 tables,
                 preserve_telemetry=preserve_telemetry,
@@ -892,7 +935,8 @@ class ColdRebuildSubstrate:
                 for rel in shape.relations()
             }
         )
-        tables = {rel: self.fetch_table_rows(rel) for rel in needed_rels}
+        with self.consistent_snapshot():
+            tables = {rel: self.fetch_table_rows(rel) for rel in needed_rels}
         pool.rebuild(
             tables,
             preserve_telemetry=preserve_telemetry,
@@ -925,10 +969,11 @@ class ColdRebuildSubstrate:
         if target_shape is None:
             raise KeyError(f"Unknown shape {name!r}")
         self.cold_rebuild_count += 1
-        tables = {
-            rel: self.fetch_table_rows(rel)
-            for rel in sorted(target_shape.all_relations)
-        }
+        with self.consistent_snapshot():
+            tables = {
+                rel: self.fetch_table_rows(rel)
+                for rel in sorted(target_shape.all_relations)
+            }
         return pool.rebuild_shape(
             target_shape, tables, preserve_telemetry=preserve_telemetry
         )
@@ -949,7 +994,8 @@ class ColdRebuildSubstrate:
                 if relations is not None
                 else sorted(self._table_columns.keys())
             )
-            return {rel: self.fetch_table_rows(rel) for rel in target_rels}
+            with self.consistent_snapshot():
+                return {rel: self.fetch_table_rows(rel) for rel in target_rels}
 
         return _provider
 

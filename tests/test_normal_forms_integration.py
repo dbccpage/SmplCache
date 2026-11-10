@@ -807,8 +807,53 @@ def test_normal_forms_ddl_foreign_keys_and_live_lab_tuning_endpoints() -> None:
             "ddl_sql": custom_ddl,
         },
     )
-    assert tune_resp.status_code == 200
-    tune_body = tune_resp.json()
+    assert tune_resp.status_code == 503
+    assert (
+        tune_resp.json()["detail"]
+        == "Public tuning is temporarily disabled; run smplcache tune locally."
+    )
+
+    alias_resp = test_client.post(
+        "/api/tune",
+        json={"seed": 3, "writes": 60, "sections": ["e4"], "min_max_window_k": 8},
+    )
+    assert alias_resp.status_code == 503
+    assert (
+        alias_resp.json()["detail"]
+        == "Public tuning is temporarily disabled; run smplcache tune locally."
+    )
+
+    custom_norm_resp = test_client.post(
+        "/api/normalize",
+        json={"preset_id": "custom", "attributes": ["a", "b"]},
+    )
+    assert custom_norm_resp.status_code == 422
+    assert (
+        "Public normalizer currently accepts preset_id and dialect only"
+        in custom_norm_resp.json()["detail"]
+    )
+
+    for bad_tune in (
+        {"writes": 5},
+        {"writes": 999999},
+        {"sections": ["invalid_section"]},
+        {"unknown_field": 123},
+    ):
+        r_bad = test_client.post("/api/tuning", json=bad_tune)
+        assert r_bad.status_code == 422
+
+    # Direct engine execution remains available for local execution:
+    from demo.api.app import TuningRequestPayload, _execute_tuning
+
+    tune_body = _execute_tuning(
+        TuningRequestPayload(
+            seed=3,
+            writes=120,
+            sections=["baselines", "e4", "e5"],
+            min_max_window_k=12,
+            ddl_sql=custom_ddl,
+        )
+    )
     assert tune_body["total_oracle_mismatches"] == 0
     assert tune_body["all_receipt_chains_intact"] is True
     assert tune_body["min_max_window_k"] == 12
@@ -820,18 +865,133 @@ def test_normal_forms_ddl_foreign_keys_and_live_lab_tuning_endpoints() -> None:
     assert tune_body["ddl_metadata"]["primary_keys"]["orders"] == "ord_id"
     assert len(tune_body["ddl_metadata"]["foreign_keys"]) == 2
 
-    alias_resp = test_client.post(
-        "/api/tune",
-        json={"seed": 3, "writes": 60, "sections": ["e4"], "min_max_window_k": 8},
+    alias_body = _execute_tuning(
+        TuningRequestPayload(
+            seed=3,
+            writes=60,
+            sections=["e4"],
+            min_max_window_k=8,
+        )
     )
-    assert alias_resp.status_code == 200
-    assert alias_resp.json()["total_oracle_mismatches"] == 0
+    assert alias_body["total_oracle_mismatches"] == 0
 
-    for bad_tune in (
-        {"writes": 5},
-        {"writes": 999999},
-        {"sections": ["invalid_section"]},
-        {"unknown_field": 123},
+
+def test_ddl_hardening_rejections_and_case_collisions() -> None:
+    # 1. Unsafe explicit type injection
+    with pytest.raises(ValueError, match="Unsupported explicit SQL column type"):
+        generate_sql_ddl(
+            [
+                RelationalSchema(
+                    "x", ["id"], column_types={"id": "INTEGER); DROP TABLE victim; --"}
+                )
+            ]
+        )
+
+    # 2. Invalid identifier
+    with pytest.raises(ValueError, match="Unsupported SQL identifier"):
+        generate_sql_ddl([RelationalSchema("a-b", ["id"])])
+
+    # 3. Attribute collision after case normalization
+    with pytest.raises(
+        ValueError, match="SQL attribute names collide after case normalization"
     ):
-        r_bad = test_client.post("/api/tuning", json=bad_tune)
-        assert r_bad.status_code == 422
+        generate_sql_ddl([RelationalSchema("x", ["A", "a"])])
+
+    # 4. Table collision after case normalization
+    with pytest.raises(
+        ValueError, match="SQL relation names collide after case normalization"
+    ):
+        generate_sql_ddl([RelationalSchema("x", ["id"]), RelationalSchema("X", ["id"])])
+
+    # 5. Unknown attributes in FD
+    with pytest.raises(
+        ValueError, match="Functional dependency references unknown attributes"
+    ):
+        generate_sql_ddl(
+            [RelationalSchema("x", ["id"], functional_dependencies=["id -> ghost"])]
+        )
+
+    # 6. Valid numeric type accepted
+    ddl_res = generate_sql_ddl(
+        [RelationalSchema("x", ["amount"], column_types={"amount": "NUMERIC(12, 2)"})]
+    )
+    assert "NUMERIC(12, 2)" in ddl_res.ddl_script
+
+
+def test_unsized_numeric_and_decimal_sql_column_types() -> None:
+    from smplcache.normal_forms import _infer_sql_column_type
+
+    for dialect in ("postgres", "mssql", "mysql"):
+        assert (
+            _infer_sql_column_type(
+                "cost", dialect=dialect, explicit_types={"cost": "NUMERIC"}
+            )
+            == "NUMERIC"
+        )
+        assert (
+            _infer_sql_column_type(
+                "price", dialect=dialect, explicit_types={"price": "DECIMAL"}
+            )
+            == "DECIMAL"
+        )
+        assert (
+            _infer_sql_column_type(
+                "qty", dialect=dialect, explicit_types={"qty": "NUMERIC(10)"}
+            )
+            == "NUMERIC(10)"
+        )
+        assert (
+            _infer_sql_column_type(
+                "balance", dialect=dialect, explicit_types={"balance": "DECIMAL(18)"}
+            )
+            == "DECIMAL(18)"
+        )
+        assert (
+            _infer_sql_column_type(
+                "tax", dialect=dialect, explicit_types={"tax": "NUMERIC(10, 2)"}
+            )
+            == "NUMERIC(10, 2)"
+        )
+        assert (
+            _infer_sql_column_type(
+                "fee", dialect=dialect, explicit_types={"fee": "DECIMAL(18, 4)"}
+            )
+            == "DECIMAL(18, 4)"
+        )
+
+    # Cross-dialect DDL generation verification
+    for dialect in ("postgres", "mssql", "mysql"):
+        ddl = generate_sql_ddl(
+            [
+                RelationalSchema(
+                    "products",
+                    ["id", "cost", "price", "weight"],
+                    column_types={
+                        "id": "INTEGER",
+                        "cost": "NUMERIC",
+                        "price": "DECIMAL",
+                        "weight": "NUMERIC(8)",
+                    },
+                )
+            ],
+            dialect=dialect,
+        )
+        assert "cost NUMERIC NOT NULL" in ddl.ddl_script
+        assert "price DECIMAL NOT NULL" in ddl.ddl_script
+        assert "weight NUMERIC(8) NOT NULL" in ddl.ddl_script
+
+    # Invalid numeric specifications and injections
+    invalid_types = [
+        "NUMERIC; DROP TABLE x; --",
+        "DECIMAL; DROP TABLE x; --",
+        "NUMERIC(40)",
+        "NUMERIC(10, 15)",
+        "DECIMAL(0)",
+        "NUMERIC(0, 0)",
+        "DECIMAL(10, 2, 1)",
+    ]
+    for bad_t in invalid_types:
+        with pytest.raises(ValueError, match="Unsupported explicit SQL column type"):
+            _infer_sql_column_type(
+                "col", dialect="postgres", explicit_types={"col": bad_t}
+            )

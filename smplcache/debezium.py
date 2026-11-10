@@ -8,6 +8,7 @@ and transaction/schema-evolution stream harness for SmplCache.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from copy import copy, deepcopy
 from decimal import Decimal, InvalidOperation
 import json
 import re
@@ -846,6 +847,112 @@ _CacheT = TypeVar(
 InvalidateCallback = Callable[[], Any]
 
 
+def _serialize_aggregate_cache(c: AggregateCache) -> dict[str, Any]:
+    from smplcache.store_adapter import _encode_typed_item, _serialize_cache_values
+
+    return {
+        "type": "AggregateCache",
+        "values": _serialize_cache_values(c.values),
+        "_group_state": [
+            {
+                "k": _encode_typed_item(k),
+                "s": str(state[0]) if isinstance(state[0], Decimal) else state[0],
+                "nnc": state[1],
+                "rc": state[2],
+            }
+            for k, state in c._group_state.items()
+        ],
+        "_from_rows": bool(c._from_rows),
+    }
+
+
+def _serialize_extremum_cache(c: SortedMultisetExtremumCache) -> dict[str, Any]:
+    from smplcache.store_adapter import _encode_typed_item, _serialize_cache_values
+
+    return {
+        "type": "SortedMultisetExtremumCache",
+        "agg_fn": c.agg_fn,
+        "max_window_per_group": c.max_window_per_group,
+        "values": _serialize_cache_values(c.values),
+        "_windows": [
+            {
+                "k": _encode_typed_item(k),
+                "items": [_encode_typed_item(item) for item in items],
+            }
+            for k, items in c._windows.items()
+        ],
+        "_group_counts": [
+            {"k": _encode_typed_item(k), "cnt": cnt}
+            for k, cnt in c._group_counts.items()
+        ],
+        "_truncated_groups": [_encode_typed_item(k) for k in c._truncated_groups],
+        "_truncation_bound": [
+            {
+                "k": _encode_typed_item(k),
+                "b": _encode_typed_item(b),
+            }
+            for k, b in c._truncation_bound.items()
+        ],
+        "is_invalidated": bool(c.is_invalidated),
+        "_from_rows": bool(c._from_rows),
+    }
+
+
+def _serialize_join_aux_state(aux: JoinAuxState) -> dict[str, Any]:
+    from smplcache.store_adapter import _encode_typed_item
+
+    return {
+        "type": "JoinAuxState",
+        "primary_keys": dict(aux.primary_keys),
+        "table_rows": [
+            {
+                "rel": rel,
+                "rows": [
+                    {"pk": _encode_typed_item(pk), "row": _encode_typed_item(dict(row))}
+                    for pk, row in rows.items()
+                ],
+            }
+            for rel, rows in aux.table_rows.items()
+        ],
+        "fk_index": [
+            {
+                "child_rel": child_rel,
+                "fk_col": fk_col,
+                "buckets": [
+                    {
+                        "fk": _encode_typed_item(fk),
+                        "pks": [_encode_typed_item(pk) for pk in pks],
+                    }
+                    for fk, pks in bks.items()
+                ],
+            }
+            for (child_rel, fk_col), bks in aux.fk_index.items()
+        ],
+        "evicted_pks": [
+            {"rel": rel, "pks": [_encode_typed_item(pk) for pk in pks]}
+            for rel, pks in aux.evicted_pks.items()
+        ],
+        "evicted_fk_buckets": [
+            {
+                "child_rel": child_rel,
+                "fk_col": fk_col,
+                "fks": [_encode_typed_item(fk) for fk in fks],
+            }
+            for (child_rel, fk_col), fks in aux.evicted_fk_buckets.items()
+        ],
+        "tombstone_overflowed": bool(aux.tombstone_overflowed),
+        "is_invalidated": bool(aux.is_invalidated),
+    }
+
+
+def _serialize_join_cache_manager(m: JoinCacheManager) -> dict[str, Any]:
+    return {
+        "type": "JoinCacheManager",
+        "cache": _serialize_aggregate_cache(m.cache),
+        "aux_state": _serialize_join_aux_state(m.aux_state),
+    }
+
+
 @dataclass
 class WalStreamProcessor:
     """
@@ -936,13 +1043,27 @@ class WalStreamProcessor:
         ):
             self.watermark_store.set_watermark(self.watermark_lsn, self.stream_id)
 
-    def checkpoint_state(self) -> dict[str, Any]:
+    def checkpoint_state(
+        self, cache: CacheTarget | JoinAuxState | None = None
+    ) -> dict[str, Any]:
         """
         Export durable processor checkpoint state (committed watermark LSN,
-        committed transaction/event IDs, and observed schema metadata).
+        committed transaction/event IDs, observed schema metadata, and cache state).
         Uncommitted in-flight transactions are excluded so that crash recovery
         discards partial uncommitted transactions.
         """
+        cache_state: dict[str, Any] | None = None
+        target = cache if cache is not None else self.aux_state
+        if target is not None:
+            if isinstance(target, JoinCacheManager):
+                cache_state = _serialize_join_cache_manager(target)
+            elif isinstance(target, AggregateCache):
+                cache_state = _serialize_aggregate_cache(target)
+            elif isinstance(target, SortedMultisetExtremumCache):
+                cache_state = _serialize_extremum_cache(target)
+            elif isinstance(target, JoinAuxState):
+                cache_state = _serialize_join_aux_state(target)
+
         return {
             "stream_id": self.stream_id,
             "watermark_lsn": self.watermark_lsn,
@@ -956,13 +1077,91 @@ class WalStreamProcessor:
             "known_table_cols": {
                 k: sorted(v) for k, v in self._known_table_cols.items()
             },
+            "cache_state": cache_state,
         }
 
-    def restore_checkpoint(self, state: Mapping[str, Any]) -> None:
+    def restore_checkpoint(
+        self, state: Mapping[str, Any], target_cache: Any = None
+    ) -> Any:
+        """Decode privately; foreign identity or a failed decode publishes nothing."""
+        if state.get("stream_id", self.stream_id) != self.stream_id:
+            raise ValueError("checkpoint stream identity mismatch")
+        staged = copy(self)
+        for name, value in self.__dict__.items():
+            if isinstance(value, (dict, list, set)) or name == "aux_state":
+                setattr(staged, name, deepcopy(value))
+        staged_target = deepcopy(target_cache)
+        staged._restore_checkpoint(state, staged_target)
+        if target_cache is not None:
+            target_cache.__dict__.update(staged_target.__dict__)
+            if isinstance(target_cache, JoinCacheManager):
+                staged.aux_state = target_cache.aux_state
+            elif isinstance(target_cache, JoinAuxState):
+                staged.aux_state = target_cache
+        self.__dict__.update(staged.__dict__)
+        return target_cache
+
+    def _restore_checkpoint(
+        self, state: Mapping[str, Any], target_cache: Any = None
+    ) -> Any:
         """
         Restore processor state from a `checkpoint_state()` dictionary and
         discard any uncommitted in-flight transaction buffers or savepoints.
+        If watermark diverged from authoritative store, refuses state revival.
         """
+        snap_wm = state.get("watermark_lsn")
+        auth_wm = (
+            self.watermark_store.get_watermark(self.stream_id)
+            if self.watermark_store is not None
+            and hasattr(self.watermark_store, "get_watermark")
+            else None
+        )
+        if auth_wm is None and self.watermark_lsn is not None:
+            auth_wm = self.watermark_lsn
+
+        snap_str = (
+            str(snap_wm).strip()
+            if snap_wm is not None and str(snap_wm).strip()
+            else None
+        )
+        auth_str = (
+            str(auth_wm).strip()
+            if auth_wm is not None and str(auth_wm).strip()
+            else None
+        )
+        if auth_str is not None and snap_str != auth_str:
+            # Refuse state revival: watermarks diverged!
+            self.is_invalidated = True
+            if self.aux_state is not None:
+                self.aux_state.is_invalidated = True
+            if target_cache is not None:
+                if isinstance(target_cache, JoinCacheManager):
+                    target_cache.cache.values.clear()
+                    target_cache.cache._group_state.clear()
+                    target_cache.cache._from_rows = False
+                    target_cache.aux_state.is_invalidated = True
+                    target_cache.aux_state.table_rows.clear()
+                    target_cache.aux_state.fk_index.clear()
+                elif isinstance(target_cache, SortedMultisetExtremumCache):
+                    target_cache.values.clear()
+                    target_cache._windows.clear()
+                    target_cache._group_counts.clear()
+                    target_cache.is_invalidated = True
+                    target_cache._from_rows = False
+                elif isinstance(target_cache, AggregateCache):
+                    target_cache.values.clear()
+                    target_cache._group_state.clear()
+                    target_cache._from_rows = False
+                elif isinstance(target_cache, JoinAuxState):
+                    target_cache.is_invalidated = True
+                    target_cache.table_rows.clear()
+                    target_cache.fk_index.clear()
+            return target_cache
+
+        cache_state = state.get("cache_state")
+        if target_cache is not None and isinstance(cache_state, Mapping):
+            if cache_state.get("type") != type(target_cache).__name__:
+                raise ValueError("checkpoint cache type mismatch")
         if "stream_id" in state and state["stream_id"] is not None:
             self.stream_id = str(state["stream_id"])
         wm = state.get("watermark_lsn")
@@ -1004,12 +1203,207 @@ class WalStreamProcessor:
         self._active_tx_id = None
         self._tx_buffer.clear()
         self._savepoints.clear()
+        cache_state = state.get("cache_state")
+        if target_cache is not None and isinstance(cache_state, Mapping):
+            from smplcache.store_adapter import (
+                _decode_typed_item,
+                _deserialize_cache_values,
+            )
+
+            if isinstance(target_cache, AggregateCache):
+                if "values" in cache_state:
+                    target_cache.values = _deserialize_cache_values(
+                        cache_state["values"]
+                    )
+                if "_group_state" in cache_state:
+                    target_cache._group_state = {
+                        _decode_typed_item(entry["k"]): (
+                            (
+                                Decimal(str(entry["s"]))
+                                if entry.get("s") is not None
+                                else Decimal(0)
+                            ),
+                            int(entry["nnc"]),
+                            int(entry["rc"]),
+                        )
+                        for entry in cache_state["_group_state"]
+                    }
+                if "_from_rows" in cache_state:
+                    target_cache._from_rows = bool(cache_state["_from_rows"])
+
+            elif isinstance(target_cache, SortedMultisetExtremumCache):
+                if "values" in cache_state:
+                    target_cache.values = _deserialize_cache_values(
+                        cache_state["values"]
+                    )
+                if "_windows" in cache_state:
+                    target_cache._windows = {
+                        _decode_typed_item(w["k"]): [
+                            (
+                                _decode_typed_item(item)
+                                if (isinstance(item, dict) and "t" in item)
+                                else (
+                                    Decimal(str(item["v"]))
+                                    if (
+                                        isinstance(item, dict)
+                                        and item.get("v") is not None
+                                    )
+                                    else _decode_typed_item(item)
+                                )
+                            )
+                            for item in w.get("items", [])
+                        ]
+                        for w in cache_state["_windows"]
+                    }
+                if "_group_counts" in cache_state:
+                    target_cache._group_counts = {
+                        _decode_typed_item(gc["k"]): int(gc["cnt"])
+                        for gc in cache_state["_group_counts"]
+                    }
+                if "_truncated_groups" in cache_state:
+                    target_cache._truncated_groups = {
+                        _decode_typed_item(tg)
+                        for tg in cache_state["_truncated_groups"]
+                    }
+                if "_truncation_bound" in cache_state:
+
+                    def _decode_bound_val(val: Any) -> Any:
+                        if isinstance(val, dict) and "t" in val:
+                            return _decode_typed_item(val)
+                        if val is None:
+                            return None
+                        try:
+                            return Decimal(str(val))
+                        except Exception:
+                            return val
+
+                    target_cache._truncation_bound = {
+                        _decode_typed_item(tb["k"]): _decode_bound_val(tb.get("b"))
+                        for tb in cache_state["_truncation_bound"]
+                    }
+                if "is_invalidated" in cache_state:
+                    target_cache.is_invalidated = bool(cache_state["is_invalidated"])
+                if "_from_rows" in cache_state:
+                    target_cache._from_rows = bool(cache_state["_from_rows"])
+
+            elif isinstance(target_cache, JoinAuxState):
+                if "primary_keys" in cache_state:
+                    target_cache.primary_keys = dict(cache_state["primary_keys"])
+                if "table_rows" in cache_state:
+                    target_cache.table_rows = {
+                        entry["rel"]: {
+                            _decode_typed_item(r["pk"]): dict(
+                                _decode_typed_item(r["row"])
+                            )
+                            for r in entry["rows"]
+                        }
+                        for entry in cache_state["table_rows"]
+                    }
+                if "fk_index" in cache_state:
+                    target_cache.fk_index = {
+                        (entry["child_rel"], entry["fk_col"]): {
+                            _decode_typed_item(b["fk"]): {
+                                _decode_typed_item(pk) for pk in b["pks"]
+                            }
+                            for b in entry["buckets"]
+                        }
+                        for entry in cache_state["fk_index"]
+                    }
+                if "evicted_pks" in cache_state:
+                    target_cache.evicted_pks = {
+                        entry["rel"]: {_decode_typed_item(pk) for pk in entry["pks"]}
+                        for entry in cache_state["evicted_pks"]
+                    }
+                if "evicted_fk_buckets" in cache_state:
+                    target_cache.evicted_fk_buckets = {
+                        (entry["child_rel"], entry["fk_col"]): {
+                            _decode_typed_item(fk) for fk in entry["fks"]
+                        }
+                        for entry in cache_state["evicted_fk_buckets"]
+                    }
+                if "tombstone_overflowed" in cache_state:
+                    target_cache.tombstone_overflowed = bool(
+                        cache_state["tombstone_overflowed"]
+                    )
+                if "is_invalidated" in cache_state:
+                    target_cache.is_invalidated = bool(cache_state["is_invalidated"])
+                self.aux_state = target_cache
+
+            elif isinstance(target_cache, JoinCacheManager):
+                if "cache" in cache_state:
+                    inner_cache = target_cache.cache
+                    c_st = cache_state["cache"]
+                    if "values" in c_st:
+                        inner_cache.values = _deserialize_cache_values(c_st["values"])
+                    if "_group_state" in c_st:
+                        inner_cache._group_state = {
+                            _decode_typed_item(entry["k"]): (
+                                (
+                                    Decimal(str(entry["s"]))
+                                    if entry.get("s") is not None
+                                    else Decimal(0)
+                                ),
+                                int(entry["nnc"]),
+                                int(entry["rc"]),
+                            )
+                            for entry in c_st["_group_state"]
+                        }
+                    if "_from_rows" in c_st:
+                        inner_cache._from_rows = bool(c_st["_from_rows"])
+                if "aux_state" in cache_state:
+                    inner_aux = target_cache.aux_state
+                    a_st = cache_state["aux_state"]
+                    if "primary_keys" in a_st:
+                        inner_aux.primary_keys = dict(a_st["primary_keys"])
+                    if "table_rows" in a_st:
+                        inner_aux.table_rows = {
+                            entry["rel"]: {
+                                _decode_typed_item(r["pk"]): dict(
+                                    _decode_typed_item(r["row"])
+                                )
+                                for r in entry["rows"]
+                            }
+                            for entry in a_st["table_rows"]
+                        }
+                    if "fk_index" in a_st:
+                        inner_aux.fk_index = {
+                            (entry["child_rel"], entry["fk_col"]): {
+                                _decode_typed_item(b["fk"]): {
+                                    _decode_typed_item(pk) for pk in b["pks"]
+                                }
+                                for b in entry["buckets"]
+                            }
+                            for entry in a_st["fk_index"]
+                        }
+                    if "evicted_pks" in a_st:
+                        inner_aux.evicted_pks = {
+                            entry["rel"]: {
+                                _decode_typed_item(pk) for pk in entry["pks"]
+                            }
+                            for entry in a_st["evicted_pks"]
+                        }
+                    if "evicted_fk_buckets" in a_st:
+                        inner_aux.evicted_fk_buckets = {
+                            (entry["child_rel"], entry["fk_col"]): {
+                                _decode_typed_item(fk) for fk in entry["fks"]
+                            }
+                            for entry in a_st["evicted_fk_buckets"]
+                        }
+                    if "tombstone_overflowed" in a_st:
+                        inner_aux.tombstone_overflowed = bool(
+                            a_st["tombstone_overflowed"]
+                        )
+                    if "is_invalidated" in a_st:
+                        inner_aux.is_invalidated = bool(a_st["is_invalidated"])
+                    self.aux_state = inner_aux
+
         if (
             self.watermark_lsn is not None
             and self.watermark_store is not None
             and hasattr(self.watermark_store, "set_watermark")
         ):
             self.watermark_store.set_watermark(self.watermark_lsn, self.stream_id)
+        return target_cache
 
     def _advance_boundary_clock(self, candidate: str | None = None) -> str:
         self._sequence_clock += 1
@@ -1051,6 +1445,21 @@ class WalStreamProcessor:
         if on_invalidate is None:
             return cache
         rebuilt = on_invalidate()
+        if rebuilt is None:
+            self.is_invalidated = True
+            if isinstance(cache, JoinCacheManager):
+                cache.cache.values.clear()
+                cache.aux_state.is_invalidated = True
+                self.aux_state = cache.aux_state
+            elif isinstance(cache, SortedMultisetExtremumCache):
+                cache.values.clear()
+                cache.is_invalidated = True
+            elif isinstance(cache, AggregateCache):
+                cache.values.clear()
+                cache._from_rows = False
+            if self.aux_state is not None:
+                self.aux_state.is_invalidated = True
+            return cache
         if isinstance(cache, JoinCacheManager):
             if isinstance(rebuilt, JoinCacheManager):
                 self.aux_state = rebuilt.aux_state

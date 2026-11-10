@@ -15,6 +15,7 @@ receipt.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from dataclasses import asdict, replace
 from decimal import Decimal
 import json
@@ -38,6 +39,7 @@ from smplcache.smplcache import (
     Certificate,
     Decision,
     DecisionKind,
+    NULL_GROUP_KEY,
     QueryShape,
     WriteEvent,
     certify_event,
@@ -85,15 +87,108 @@ def _effective_certificate(
     )
 
 
-def _serialize_cache_values(raw_values: dict[Any, Any]) -> dict[Any, Any]:
+def _decision_epoch(decision: Decision) -> int | None:
+    epoch = getattr(decision, "epoch", None)
+    if epoch is not None and (type(epoch) is not int or epoch < 0):
+        raise StoreApplicationError("epoch must be a nonnegative integer")
+    return epoch
+
+
+def _encode_typed_item(val: Any) -> dict[str, Any]:
+    if val is NULL_GROUP_KEY:
+        return {"t": "null_group", "v": None}
+    if val is None:
+        return {"t": "null", "v": None}
+    if isinstance(val, bool):
+        return {"t": "bool", "v": val}
+    if isinstance(val, int):
+        return {"t": "int", "v": val}
+    if isinstance(val, float):
+        return {"t": "float", "v": val}
+    if isinstance(val, Decimal):
+        return {"t": "decimal", "v": str(val)}
+    if isinstance(val, str):
+        return {"t": "str", "v": val}
+    if isinstance(val, tuple):
+        return {"t": "tuple", "v": [_encode_typed_item(x) for x in val]}
+    if isinstance(val, list):
+        return {"t": "list", "v": [_encode_typed_item(x) for x in val]}
+    if isinstance(val, dict):
+        return {
+            "t": "dict",
+            "v": [
+                [_encode_typed_item(k), _encode_typed_item(v)] for k, v in val.items()
+            ],
+        }
+    raise TypeError(f"Unsupported cache wire type: {type(val).__name__}")
+
+
+def _decode_typed_item(item: Any) -> Any:
+    if not isinstance(item, dict) or "t" not in item:
+        return item
+    t, v = item.get("t"), item.get("v")
+    if t == "null_group":
+        return NULL_GROUP_KEY
+    if t == "null" or v is None:
+        return None
+    if t == "bool":
+        return bool(v)
+    if t == "int":
+        return int(v)  # type: ignore[arg-type]
+    if t == "float":
+        return float(v)  # type: ignore[arg-type]
+    if t == "decimal":
+        return Decimal(str(v))
+    if t == "str":
+        return str(v)
+    if t == "tuple":
+        return tuple(
+            _decode_typed_item(x) for x in (v if isinstance(v, (list, tuple)) else [])
+        )
+    if t == "list":
+        return list(
+            _decode_typed_item(x) for x in (v if isinstance(v, (list, tuple)) else [])
+        )
+    if t == "dict":
+        return {_decode_typed_item(k): _decode_typed_item(value) for k, value in v}
+    return v
+
+
+class _VersionedWireEntries(dict[str, Any]):
+    """Wire format dictionary that also supports direct key access for convenience."""
+
+    def __getitem__(self, key: Any) -> Any:
+        if key in self:
+            return super().__getitem__(key)
+        for entry in self.get("entries", []):
+            if _decode_typed_item(entry.get("k")) == key:
+                return _decode_typed_item(entry.get("v"))
+        raise KeyError(key)
+
+
+def _serialize_cache_values(raw_values: dict[Any, Any]) -> dict[str, Any]:
+    return _VersionedWireEntries(
+        {
+            "__v": 1,
+            "entries": [
+                {
+                    "k": _encode_typed_item(k),
+                    "v": _encode_typed_item(v),
+                }
+                for k, v in raw_values.items()
+            ],
+        }
+    )
+
+
+def _deserialize_cache_values(data: dict[str, Any]) -> dict[Any, Any]:
+    if not isinstance(data, dict) or data.get("__v") != 1 or "entries" not in data:
+        return data
     out: dict[Any, Any] = {}
-    for k, v in raw_values.items():
-        norm_k = str(k) if not isinstance(k, (int, str)) else k
-        if isinstance(v, Decimal):
-            norm_v: Any = int(v) if v == v.to_integral_value() else float(v)
-        else:
-            norm_v = v
-        out[norm_k] = norm_v
+    for entry in data.get("entries", []):
+        k = _decode_typed_item(entry.get("k"))
+        v = _decode_typed_item(entry.get("v"))
+        out[k] = v
     return out
 
 
@@ -101,8 +196,8 @@ def _extract_runtime_values(
     runtime_state: AggregateCache | JoinCacheManager | SortedMultisetExtremumCache,
 ) -> dict[Any, Any]:
     if isinstance(runtime_state, JoinCacheManager):
-        return _serialize_cache_values(runtime_state.cache.values)
-    return _serialize_cache_values(runtime_state.values)
+        return dict(runtime_state.cache.values)
+    return dict(runtime_state.values)
 
 
 class SmplCacheStore(ABC):
@@ -175,6 +270,7 @@ class InMemoryStoreAdapter(SmplCacheStore):
         self._receipt_index: dict[tuple[str, str], tuple[str, str]] = {}
         self._receipt_certs: dict[tuple[str, str], Certificate] = {}
         self._watermarks: dict[str, str] = {}
+        self._epochs: dict[str, int] = {}
         self._max_certificates = max_certificates
 
     @property
@@ -206,67 +302,56 @@ class InMemoryStoreAdapter(SmplCacheStore):
         self._watermarks[stream_id] = lsn_str
 
     def apply_certified_decision(
-        self, key: str, decision: Decision, *, repaired_value: Any = _UNSET
+        self,
+        key: str,
+        decision: Decision,
+        *,
+        repaired_value: Any = _UNSET,
     ) -> Certificate:
+        epoch = _decision_epoch(decision)
+        if epoch is not None:
+            current_epoch = self._epochs.get(key, 0)
+            if epoch < current_epoch:
+                raise StoreApplicationError(
+                    f"fenced by higher epoch: requested {epoch} < current {current_epoch}"
+                )
+
         has_repaired = repaired_value is not _UNSET
         cert = _effective_certificate(decision, has_repaired_value=has_repaired)
+        watermark_lsn = getattr(decision, "watermark_lsn", None) or getattr(
+            cert, "boundary_clock", None
+        )
         receipt_id = (key, str(cert.event_id))
         sig = (cert.decision_kind.value, cert.reason_code)
-        if (
-            cert.event_id
-            and str(cert.event_id) != "unknown"
-            and receipt_id in self._receipt_index
-        ):
-            if self._receipt_index[receipt_id] != sig:
+        is_known_evt = bool(cert.event_id and str(cert.event_id) != "unknown")
+
+        if is_known_evt and receipt_id in self._receipt_index:
+            if (
+                self._receipt_index[receipt_id] != sig
+                or self._receipt_certs.get(receipt_id) != cert
+            ):
                 raise StoreApplicationError(
                     f"conflicting receipt for key={key!r}, event_id={cert.event_id!r}"
                 )
-            try:
-                if cert.decision_kind == DecisionKind.REPAIR:
-                    if repaired_value is None:
-                        raise StoreApplicationError(
-                            "repaired cache value readback failed"
-                        )
-                    self.set(key, repaired_value)
-                    readback = self.get(key)
-                    if (
-                        readback is None
-                        or key not in self._store
-                        or readback != repaired_value
-                    ):
-                        raise StoreApplicationError(
-                            "repaired cache value readback failed"
-                        )
-                elif cert.decision_kind in (
-                    DecisionKind.INVALIDATE,
-                    DecisionKind.UNSUPPORTED,
-                ):
-                    self.delete(key)
-                    remaining = self.get(key)
-                    if remaining is not None or key in self._store:
-                        raise StoreApplicationError("cache key remains after eviction")
-            except StoreApplicationError:
-                raise
-            except Exception as exc:
-                raise StoreApplicationError("cache application failed") from exc
-            stored_cert = self._receipt_certs.get(receipt_id)
-            if stored_cert is not None:
-                return _clone_certificate(stored_cert)
-            for existing in reversed(self._certificates):
-                if (
-                    existing.shape == cert.shape
-                    and str(existing.event_id) == str(cert.event_id)
-                    and existing.decision_kind == cert.decision_kind
-                    and existing.reason_code == cert.reason_code
-                ):
-                    return _clone_certificate(existing)
-            return _clone_certificate(cert)
+            # A historical receipt is not permission to publish an old value again.
+            return _clone_certificate(self._receipt_certs[receipt_id])
+        else:
+            if len(self._certificates) >= self._max_certificates:
+                raise StoreApplicationError(
+                    f"receipt cap of {self._max_certificates} reached; application refused"
+                )
 
-        if len(self._certificates) >= self._max_certificates:
-            raise StoreApplicationError(
-                f"receipt cap of {self._max_certificates} reached; application refused"
-            )
+        snap_store = self._store.copy()
+        snap_certificates = list(self._certificates)
+        snap_receipt_index = self._receipt_index.copy()
+        snap_receipt_certs = self._receipt_certs.copy()
+        snap_watermarks = self._watermarks.copy()
+        snap_epochs = self._epochs.copy()
+
         try:
+            if epoch is not None:
+                self._epochs[key] = epoch
+
             if cert.decision_kind == DecisionKind.REPAIR:
                 if repaired_value is None:
                     raise StoreApplicationError("repaired cache value readback failed")
@@ -286,15 +371,46 @@ class InMemoryStoreAdapter(SmplCacheStore):
                 remaining = self.get(key)
                 if remaining is not None or key in self._store:
                     raise StoreApplicationError("cache key remains after eviction")
+
+            if watermark_lsn is not None:
+                self.advance_watermark(str(watermark_lsn))
+
+            if is_known_evt and receipt_id in self._receipt_index:
+                stored_cert = self._receipt_certs.get(receipt_id)
+                if stored_cert is not None:
+                    return _clone_certificate(stored_cert)
+                for existing in reversed(self._certificates):
+                    if (
+                        existing.shape == cert.shape
+                        and str(existing.event_id) == str(cert.event_id)
+                        and existing.decision_kind == cert.decision_kind
+                        and existing.reason_code == cert.reason_code
+                    ):
+                        return _clone_certificate(existing)
+                return _clone_certificate(cert)
+
             cloned_cert = _clone_certificate(cert)
             self._certificates.append(cloned_cert)
-            if cert.event_id and str(cert.event_id) != "unknown":
+            if is_known_evt:
                 self._receipt_index[receipt_id] = sig
                 self._receipt_certs[receipt_id] = _clone_certificate(cert)
         except StoreApplicationError:
+            self._store = snap_store
+            self._certificates = snap_certificates
+            self._receipt_index = snap_receipt_index
+            self._receipt_certs = snap_receipt_certs
+            self._watermarks = snap_watermarks
+            self._epochs = snap_epochs
             raise
         except Exception as exc:
+            self._store = snap_store
+            self._certificates = snap_certificates
+            self._receipt_index = snap_receipt_index
+            self._receipt_certs = snap_receipt_certs
+            self._watermarks = snap_watermarks
+            self._epochs = snap_epochs
             raise StoreApplicationError("cache application failed") from exc
+
         return _clone_certificate(cert)
 
     def get_certificates(self) -> list[Certificate]:
@@ -318,10 +434,25 @@ class RedisStoreAdapter(SmplCacheStore):
 
     def get(self, key: str) -> Any | None:
         value = self._raw_get(key)
-        return json.loads(value) if value is not None else None
+        if value is None:
+            return None
+        if isinstance(value, bytes):
+            value = value.decode("utf-8")
+        parsed = json.loads(value)
+        if isinstance(parsed, dict) and parsed.get("__v") == 1 and "entries" in parsed:
+            return _deserialize_cache_values(parsed)
+        return parsed
 
     def set(self, key: str, value: Any) -> None:
-        raw = json.dumps(value)
+        if (
+            isinstance(value, dict)
+            and not (value.get("__v") == 1 and "entries" in value)
+            and not key.startswith("smpl:")
+        ):
+            payload = _serialize_cache_values(value)
+            raw = json.dumps(payload)
+        else:
+            raw = json.dumps(value)
         if self.redis is not None:
             self.redis.set(key, raw)
         else:
@@ -355,6 +486,25 @@ class RedisStoreAdapter(SmplCacheStore):
         lsn_str = str(lsn).strip()
         if not lsn_str:
             return
+        if self.redis is not None and callable(getattr(self.redis, "pipeline", None)):
+            wm_key = f"smpl:watermark:{stream_id}"
+            try:
+                with self.redis.pipeline() as pipe:
+                    pipe.watch(wm_key)
+                    raw = pipe.get(wm_key)
+                    current = json.loads(raw) if raw is not None else None
+                    if current is not None and is_lsn_at_or_below_watermark(
+                        lsn_str, current
+                    ):
+                        return
+                    pipe.multi()
+                    pipe.set(wm_key, json.dumps(lsn_str))
+                    pipe.execute()
+                return
+            except Exception as exc:
+                raise StoreApplicationError(
+                    "watermark publication failed; recover from store"
+                ) from exc
         current = self.get_watermark(stream_id)
         if current is not None and is_lsn_at_or_below_watermark(lsn_str, current):
             return
@@ -366,36 +516,104 @@ class RedisStoreAdapter(SmplCacheStore):
             self._mock_memory[wm_key] = raw
 
     def apply_certified_decision(
-        self, key: str, decision: Decision, *, repaired_value: Any = _UNSET
+        self,
+        key: str,
+        decision: Decision,
+        *,
+        repaired_value: Any = _UNSET,
     ) -> Certificate:
+        if self.redis is not None and callable(getattr(self.redis, "pipeline", None)):
+            return self._apply_transaction(key, decision, repaired_value)
+        epoch = _decision_epoch(decision)
         has_repaired = repaired_value is not _UNSET
         cert = _effective_certificate(decision, has_repaired_value=has_repaired)
+        watermark_lsn = getattr(decision, "watermark_lsn", None) or getattr(
+            cert, "boundary_clock", None
+        )
         cert_key = f"smpl:cert:{key}:{cert.event_id}"
+        epoch_key = f"smpl:epoch:{key}"
+        wm_key = "smpl:watermark:default"
+
+        key_modified = False
+        cert_written = False
+        wm_modified = False
+        epoch_modified = False
+
+        prev_raw_value = None
+        prev_cert_raw = None
+        prev_wm_raw = None
+        prev_epoch_raw = None
+
+        def _raw_set_or_del(k: str, prev: Any) -> None:
+            if prev is None:
+                if self.redis is not None:
+                    try:
+                        self.redis.delete(k)
+                    except Exception:
+                        pass
+                self._mock_memory.pop(k, None)
+            else:
+                raw_str = prev.decode("utf-8") if isinstance(prev, bytes) else str(prev)
+                if self.redis is not None:
+                    self.redis.set(k, raw_str)
+                else:
+                    self._mock_memory[k] = raw_str
+
         try:
+            # 1. Epoch fencing
+            if epoch is not None:
+                existing_epoch_raw = self._raw_get(epoch_key)
+                if existing_epoch_raw is not None:
+                    try:
+                        if isinstance(existing_epoch_raw, bytes):
+                            existing_epoch_raw = existing_epoch_raw.decode("utf-8")
+                        cur_epoch = json.loads(existing_epoch_raw)
+                        if type(cur_epoch) is not int or cur_epoch < 0:
+                            raise StoreApplicationError("invalid stored epoch")
+                        if epoch < cur_epoch:
+                            raise StoreApplicationError(
+                                f"fenced by higher epoch: requested {epoch} < current {cur_epoch}"
+                            )
+                    except (ValueError, TypeError) as exc:
+                        raise StoreApplicationError("invalid stored epoch") from exc
+
+            # 2. Conflicting receipt check before mutation
             existing_raw = self._raw_get(cert_key)
             if (
                 existing_raw is not None
                 and cert.event_id
                 and str(cert.event_id) != "unknown"
             ):
+                if isinstance(existing_raw, bytes):
+                    existing_raw = existing_raw.decode("utf-8")
                 existing = json.loads(existing_raw)
-                if (
-                    existing.get("decision") != cert.decision_kind.value
-                    or existing.get("reason") != cert.reason_code
-                ):
+                expected = asdict(cert)
+                expected.update(
+                    decision=cert.decision_kind.value, reason=cert.reason_code
+                )
+                if any(existing.get(k) != v for k, v in expected.items()):
                     raise StoreApplicationError(
                         f"conflicting receipt for key={key!r}, event_id={cert.event_id!r}"
                     )
+                return _clone_certificate(cert)
+
+            # 3. Snapshot values
+            prev_raw_value = self._raw_get(key)
+            prev_cert_raw = existing_raw
+            prev_wm_raw = self._raw_get(wm_key) if watermark_lsn is not None else None
+            prev_epoch_raw = self._raw_get(epoch_key) if epoch is not None else None
+
+            # 4. Mutate cache key
             if cert.decision_kind == DecisionKind.REPAIR:
                 if repaired_value is None:
                     raise StoreApplicationError("repaired cache value readback failed")
-                expected_value = json.loads(json.dumps(repaired_value))
                 self.set(key, repaired_value)
+                key_modified = True
                 readback = self.get(key)
                 if (
                     readback is None
                     or self._raw_get(key) is None
-                    or readback != expected_value
+                    or readback != repaired_value
                 ):
                     raise StoreApplicationError("repaired cache value readback failed")
             elif cert.decision_kind in (
@@ -403,8 +621,11 @@ class RedisStoreAdapter(SmplCacheStore):
                 DecisionKind.UNSUPPORTED,
             ):
                 self.delete(key)
+                key_modified = True
                 if self._raw_get(key) is not None:
                     raise StoreApplicationError("cache key remains after eviction")
+
+            # 5. Persist receipt
             payload = asdict(cert)
             payload.update(
                 decision=cert.decision_kind.value,
@@ -418,13 +639,95 @@ class RedisStoreAdapter(SmplCacheStore):
                     )
             else:
                 self._mock_memory[cert_key] = cert_json
+            cert_written = True
+
+            # 6. Monotonic watermark advance
+            if watermark_lsn is not None:
+                self.advance_watermark(str(watermark_lsn))
+                wm_modified = True
+
+            # 7. Record epoch
+            if epoch is not None:
+                epoch_raw = json.dumps(epoch)
+                if self.redis is not None:
+                    self.redis.set(epoch_key, epoch_raw)
+                else:
+                    self._mock_memory[epoch_key] = epoch_raw
+                epoch_modified = True
+
+        except StoreApplicationError:
+            if key_modified:
+                _raw_set_or_del(key, prev_raw_value)
+            if cert_written:
+                _raw_set_or_del(cert_key, prev_cert_raw)
+            if wm_modified:
+                _raw_set_or_del(wm_key, prev_wm_raw)
+            if epoch_modified:
+                _raw_set_or_del(epoch_key, prev_epoch_raw)
+            raise
+        except Exception as exc:
+            if key_modified:
+                _raw_set_or_del(key, prev_raw_value)
+            if cert_written:
+                _raw_set_or_del(cert_key, prev_cert_raw)
+            if wm_modified:
+                _raw_set_or_del(wm_key, prev_wm_raw)
+            if epoch_modified:
+                _raw_set_or_del(epoch_key, prev_epoch_raw)
+            raise StoreApplicationError(
+                "cache application or receipt persistence failed"
+            ) from exc
+
+        return _clone_certificate(cert)
+
+    def _apply_transaction(
+        self, key: str, decision: Decision, repaired_value: Any
+    ) -> Certificate:
+        """Publish one watched generation; never compensate over another writer.
+
+        Redis clients use WATCH/MULTI/EXEC. The dictionary implementation above
+        is the deterministic staging model, not a distributed transaction.
+        An EXEC transport failure is an unknown outcome: callers must recover
+        from the receipt/store rather than assume rollback or blindly replay.
+        """
+        if key.startswith("smpl:"):
+            raise StoreApplicationError("cache key uses reserved metadata namespace")
+        cert = _effective_certificate(
+            decision, has_repaired_value=repaired_value is not _UNSET
+        )
+        keys = [
+            key,
+            f"smpl:cert:{key}:{cert.event_id}",
+            f"smpl:epoch:{key}",
+            "smpl:watermark:default",
+        ]
+        try:
+            with self.redis.pipeline() as pipe:
+                pipe.watch(*keys)
+                staged = RedisStoreAdapter()
+                for name in keys:
+                    raw = pipe.get(name)
+                    if raw is not None:
+                        staged._mock_memory[name] = (
+                            raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                        )
+                result = staged.apply_certified_decision(
+                    key, decision, repaired_value=repaired_value
+                )
+                pipe.multi()
+                for name in keys:
+                    if name in staged._mock_memory:
+                        pipe.set(name, staged._mock_memory[name])
+                    else:
+                        pipe.delete(name)
+                pipe.execute()
+                return result
         except StoreApplicationError:
             raise
         except Exception as exc:
             raise StoreApplicationError(
-                "cache application or receipt persistence failed"
+                "atomic publication failed or outcome unknown; recover from store"
             ) from exc
-        return _clone_certificate(cert)
 
 
 class RegisteredShapesRegistry:
@@ -663,40 +966,70 @@ class RegisteredShapesRegistry:
 
                 runtime_state = self.runtime_states.get(shape.name)
                 if runtime_state is not None:
-                    if isinstance(runtime_state, JoinCacheManager):
-                        dec = runtime_state.process_event(event)
-                    elif isinstance(runtime_state, SortedMultisetExtremumCache):
-                        dec = runtime_state.process(event)
+                    staged_runtime = deepcopy(runtime_state)
+                    current_aux = self.aux_states.get(shape.name)
+                    staged_aux = (
+                        deepcopy(current_aux) if current_aux is not None else None
+                    )
+
+                    if isinstance(staged_runtime, JoinCacheManager):
+                        dec = staged_runtime.process_event(event)
+                    elif isinstance(staged_runtime, SortedMultisetExtremumCache):
+                        dec = staged_runtime.process(event)
                     elif isinstance(shape, MultiTableJoinShape):
                         dec = process_join_event(
                             shape,
-                            runtime_state,
+                            staged_runtime,
                             event,
-                            self.aux_states.get(shape.name),
+                            staged_aux,
                         )
                     else:
-                        dec = process_event(shape, runtime_state, event)
+                        dec = process_event(shape, staged_runtime, event)
 
-                    if dec.kind == DecisionKind.REPAIR:
-                        repaired_payload = _extract_runtime_values(runtime_state)
-                        cert = self.store.apply_certified_decision(
-                            shape.name, dec, repaired_value=repaired_payload
+                    try:
+                        if dec.kind == DecisionKind.REPAIR:
+                            repaired_payload = _extract_runtime_values(staged_runtime)
+                            cert = self.store.apply_certified_decision(
+                                shape.name,
+                                dec,
+                                repaired_value=repaired_payload,
+                            )
+                        else:
+                            cert = self.store.apply_certified_decision(
+                                shape.name,
+                                dec,
+                            )
+                    except StoreApplicationError:
+                        self._invalidate_runtime_state(
+                            runtime_state, self.aux_states.get(shape.name)
                         )
-                    else:
-                        cert = self.store.apply_certified_decision(shape.name, dec)
-                        if cert.decision_kind in (
-                            DecisionKind.INVALIDATE,
-                            DecisionKind.UNSUPPORTED,
-                        ):
-                            substrate = self.substrates.get(shape.name)
-                            if substrate is not None:
-                                self._rebuild_from_substrate(
-                                    shape, runtime_state, substrate
-                                )
-                            else:
-                                self._invalidate_runtime_state(
-                                    runtime_state, self.aux_states.get(shape.name)
-                                )
+                        raise
+                    except Exception as exc:
+                        self._invalidate_runtime_state(
+                            runtime_state, self.aux_states.get(shape.name)
+                        )
+                        raise StoreApplicationError("store application error") from exc
+
+                    runtime_state.__dict__.update(staged_runtime.__dict__)
+                    self.runtime_states[shape.name] = runtime_state
+                    if current_aux is not None and staged_aux is not None:
+                        current_aux.__dict__.update(staged_aux.__dict__)
+                        self.aux_states[shape.name] = current_aux
+
+                    if cert.decision_kind in (
+                        DecisionKind.INVALIDATE,
+                        DecisionKind.UNSUPPORTED,
+                    ):
+                        substrate = self.substrates.get(shape.name)
+                        if substrate is not None:
+                            self._rebuild_from_substrate(
+                                shape, runtime_state, substrate
+                            )
+                        else:
+                            self._invalidate_runtime_state(
+                                runtime_state,
+                                current_aux,
+                            )
                 else:
                     if isinstance(shape, MultiTableJoinShape):
                         dec = certify_join_event(shape, event, None)

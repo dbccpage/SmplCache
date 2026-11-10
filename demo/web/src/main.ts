@@ -33,6 +33,7 @@ interface AppState {
   normDialect: "postgres" | "mssql";
   normResult: NormalizeResponse | null;
   normLoading: boolean;
+  normError: string | null;
   loading: boolean;
   error: string | null;
   copiedReplayNotice: boolean;
@@ -53,11 +54,17 @@ const state: AppState = {
   normDialect: "postgres",
   normResult: null,
   normLoading: false,
+  normError: null,
   loading: true,
   error: null,
   copiedReplayNotice: false,
   copiedRecordNotice: false,
 };
+
+let runGeneration = 0;
+let runAbortController: AbortController | null = null;
+let normGeneration = 0;
+let normAbortController: AbortController | null = null;
 
 let playbackTimer: number | null = null;
 const STEP_INTERVAL_MS = 7200; // ~50 seconds across 7 steps for the 60-second demo
@@ -153,13 +160,21 @@ function startPlayback(): void {
 
 async function fetchInitialAndRun(preserveStep = false): Promise<void> {
   stopPlayback();
+  const thisGen = ++runGeneration;
+  if (runAbortController) {
+    runAbortController.abort();
+  }
+  runAbortController = new AbortController();
+  const signal = runAbortController.signal;
+
+  state.run = null;
   state.loading = true;
   state.error = null;
   renderApp();
 
   try {
     if (!state.metadata) {
-      const metaResp = await fetch("/api/scenarios");
+      const metaResp = await fetch("/api/scenarios", { signal });
       if (!metaResp.ok) {
         throw new Error(`Failed to load /api/scenarios (${metaResp.status})`);
       }
@@ -178,6 +193,7 @@ async function fetchInitialAndRun(preserveStep = false): Promise<void> {
             ? state.auxMaxTotalRows
             : null,
       }),
+      signal,
     });
 
     if (!runResp.ok) {
@@ -188,6 +204,8 @@ async function fetchInitialAndRun(preserveStep = false): Promise<void> {
     }
 
     const trace = (await runResp.json()) as RunTraceResponse;
+    if (thisGen !== runGeneration) return;
+
     state.run = trace;
     if (!preserveStep) {
       state.currentStepIndex = 1;
@@ -204,6 +222,7 @@ async function fetchInitialAndRun(preserveStep = false): Promise<void> {
     syncUrlParams();
     renderApp();
   } catch (err) {
+    if (signal.aborted || thisGen !== runGeneration) return;
     state.loading = false;
     state.error = err instanceof Error ? err.message : String(err);
     renderApp();
@@ -211,8 +230,17 @@ async function fetchInitialAndRun(preserveStep = false): Promise<void> {
 }
 
 async function fetchNormalize(): Promise<void> {
+  const thisNormGen = ++normGeneration;
+  if (normAbortController) {
+    normAbortController.abort();
+  }
+  normAbortController = new AbortController();
+  const signal = normAbortController.signal;
+
   state.normLoading = true;
+  state.normError = null;
   renderApp();
+
   try {
     const resp = await fetch("/api/normalize", {
       method: "POST",
@@ -221,15 +249,29 @@ async function fetchNormalize(): Promise<void> {
         preset_id: state.normPresetId,
         dialect: state.normDialect,
       }),
+      signal,
     });
-    if (resp.ok) {
+
+    if (thisNormGen !== normGeneration) return;
+
+    if (!resp.ok) {
+      const errBody = await resp.json().catch(() => ({}));
+      state.normResult = null;
+      state.normError =
+        errBody.detail || `Normalization request failed with HTTP ${resp.status}`;
+    } else {
       state.normResult = (await resp.json()) as NormalizeResponse;
+      state.normError = null;
     }
-  } catch {
-    // non-fatal
+  } catch (err) {
+    if (signal.aborted || thisNormGen !== normGeneration) return;
+    state.normResult = null;
+    state.normError = err instanceof Error ? err.message : String(err);
   } finally {
-    state.normLoading = false;
-    renderApp();
+    if (thisNormGen === normGeneration) {
+      state.normLoading = false;
+      renderApp();
+    }
   }
 }
 
@@ -262,8 +304,8 @@ function getActiveCounters(): CumulativeCounters {
     repair_count: 0,
     invalidate_count: 0,
     unsupported_count: 0,
-    oracle_checks: 1,
-    oracle_queries: 1,
+    oracle_checks: 0,
+    oracle_queries: 0,
     mismatch_count: 0,
   };
 }
@@ -332,15 +374,22 @@ function getActiveRecordText(): string {
   return formatPlainTextRecord(input);
 }
 
-function copyCurrentRecord(): void {
+async function copyCurrentRecord(): Promise<void> {
   const text = getActiveRecordText();
-  navigator.clipboard?.writeText(text).catch(() => {});
-  state.copiedRecordNotice = true;
-  renderApp();
-  window.setTimeout(() => {
-    state.copiedRecordNotice = false;
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) {
+      throw new Error("Clipboard API unavailable");
+    }
+    await navigator.clipboard.writeText(text);
+    state.copiedRecordNotice = true;
     renderApp();
-  }, 2200);
+    window.setTimeout(() => {
+      state.copiedRecordNotice = false;
+      renderApp();
+    }, 2200);
+  } catch {
+    // Clipboard write access rejected
+  }
 }
 
 function renderGroupBars(
@@ -428,15 +477,22 @@ function downloadRunReport(): void {
   URL.revokeObjectURL(url);
 }
 
-function copyReplayLink(): void {
+async function copyReplayLink(): Promise<void> {
   syncUrlParams();
-  navigator.clipboard?.writeText(window.location.href).catch(() => {});
-  state.copiedReplayNotice = true;
-  renderApp();
-  window.setTimeout(() => {
-    state.copiedReplayNotice = false;
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) {
+      throw new Error("Clipboard API unavailable");
+    }
+    await navigator.clipboard.writeText(window.location.href);
+    state.copiedReplayNotice = true;
     renderApp();
-  }, 2200);
+    window.setTimeout(() => {
+      state.copiedReplayNotice = false;
+      renderApp();
+    }, 2200);
+  } catch {
+    // Clipboard write access rejected
+  }
 }
 
 function jumpToRemoveEvidence(): void {
@@ -481,22 +537,42 @@ function renderApp(): void {
     ? boundary.aux_telemetry
     : run?.initial_state.aux_telemetry ?? null;
 
+  const isNeutral = state.loading || !run || Boolean(state.error);
   const isMismatch =
-    (boundary && !boundary.oracle_match) ||
-    run?.summary.status === "mismatch";
-  const isWithheld = boundary?.freshness_state === "invalidated_withheld";
+    !isNeutral &&
+    ((boundary && !boundary.oracle_match) ||
+      run?.summary.status === "mismatch");
+  const isWithheld =
+    !isNeutral && boundary?.freshness_state === "invalidated_withheld";
 
-  const statusCardClass = isMismatch
-    ? "status-mismatch"
-    : isWithheld
-      ? "status-withheld"
-      : "status-verified";
+  let statusCardClass = "status-neutral";
+  let statusHeadline = "Loading verification…";
+  let statusSub =
+    "Awaiting server verification trace · 0 checks · 0 verification queries";
 
-  const statusHeadline = isMismatch
-    ? `✕ Mismatch detected at boundary ${run?.summary.first_failing_boundary}`
-    : isWithheld
-      ? `↻ Cache invalidated — stale answer withheld`
-      : `✓ 0 mismatches in ${counters.oracle_checks} checked boundaries`;
+  if (state.error) {
+    statusCardClass = "status-neutral";
+    statusHeadline = "No verification result available for this selection";
+    statusSub =
+      "We couldn't load a verified run. Retry or explore the illustrated example.";
+  } else if (isNeutral) {
+    statusCardClass = "status-neutral";
+    statusHeadline = "Loading verification…";
+    statusSub =
+      "Awaiting server verification trace · 0 checks · 0 verification queries";
+  } else if (isMismatch) {
+    statusCardClass = "status-mismatch";
+    statusHeadline = `✕ Mismatch detected at boundary ${run?.summary.first_failing_boundary}`;
+    statusSub = `Scoped to this seeded synthetic run · ${counters.oracle_queries} verification queries`;
+  } else if (isWithheld) {
+    statusCardClass = "status-withheld";
+    statusHeadline = `↻ Cache invalidated — stale answer withheld`;
+    statusSub = `Scoped to this seeded synthetic run · ${counters.oracle_queries} verification queries`;
+  } else {
+    statusCardClass = "status-verified";
+    statusHeadline = `✓ 0 mismatches in ${counters.oracle_checks} checked boundaries`;
+    statusSub = `Scoped to this seeded synthetic run · ${counters.oracle_queries} verification queries`;
+  }
 
   const recompPct =
     counters.full_result_recomputations_avoided_pct !== null
@@ -542,25 +618,25 @@ function renderApp(): void {
           </p>
         </div>
         <div class="hero-actions">
-          <button id="btn-run-demo" class="btn btn-primary" type="button">
+          <button id="btn-run-demo" class="btn btn-primary" type="button" ${state.loading || !run ? "disabled" : ""}>
             ${state.isPlaying ? "⏸ Pause 60s Demo" : "▶ Run the 60-second demo"}
           </button>
-          <button id="btn-step-next" class="btn" type="button" ${state.currentStepIndex >= maxSteps ? "disabled" : ""}>
+          <button id="btn-step-next" class="btn" type="button" ${state.loading || !run || state.currentStepIndex >= maxSteps ? "disabled" : ""}>
             Step through ▶
           </button>
-          <button id="btn-remove-evidence" class="btn btn-warning" type="button">
+          <button id="btn-remove-evidence" class="btn btn-warning" type="button" ${state.loading || !run ? "disabled" : ""}>
             Remove required evidence
           </button>
-          <button id="btn-copy-record" class="btn btn-sm" type="button" data-record="${escapeHtml(activeRecordText)}">
+          <button id="btn-copy-record" class="btn btn-sm" type="button" data-record="${escapeHtml(activeRecordText)}" ${state.loading || !run ? "disabled" : ""}>
             ${state.copiedRecordNotice ? "✓ Record Copied" : "Copy record"}
           </button>
           <button id="btn-inspect-sql" class="btn btn-sm" type="button">
             Inspect the SQL
           </button>
-          <button id="btn-download-json" class="btn btn-sm" type="button">
+          <button id="btn-download-json" class="btn btn-sm" type="button" ${state.loading || !run ? "disabled" : ""}>
             Download JSON Report
           </button>
-          <button id="btn-copy-replay" class="btn btn-sm" type="button">
+          <button id="btn-copy-replay" class="btn btn-sm" type="button" ${state.loading || !run ? "disabled" : ""}>
             ${state.copiedReplayNotice ? "✓ Replay Link Copied" : "Copy Replay URL"}
           </button>
         </div>
@@ -574,12 +650,22 @@ function renderApp(): void {
           : ""
       }
 
+      <!-- Onboarding Callout: Explaining SQLite Oracle & Cache Correctness -->
+      <aside class="an-callout sc-onboarding" aria-label="How to use this lab">
+        <p>
+          Start with <strong>Step through</strong> for one committed change at a time,
+          then try <strong>Remove required evidence</strong>. The SQLite counter records
+          independent verification queries, including initialization. Those reads are excluded
+          from the two policies' query counts. Results apply to this seeded run.
+        </p>
+      </aside>
+
       <!-- Evidence & Correctness Strip -->
       <section class="evidence-strip" aria-label="Live verification and work counters">
         <div class="strip-card ${statusCardClass}">
           <span class="strip-label">Independent Native SQLite Check</span>
           <div class="strip-value">${escapeHtml(statusHeadline)}</div>
-          <div class="strip-sub">Scoped to this seeded synthetic run · ${counters.oracle_queries} verification queries</div>
+          <div class="strip-sub">${escapeHtml(statusSub)}</div>
         </div>
         <div class="strip-card">
           <span class="strip-label">Full Recomputations Avoided</span>
@@ -623,13 +709,13 @@ function renderApp(): void {
           </div>
 
           <div class="playback-group">
-            <button id="btn-prev" class="btn btn-sm" type="button" ${state.currentStepIndex <= 0 ? "disabled" : ""}>
+            <button id="btn-prev" class="btn btn-sm" type="button" ${state.loading || !run || state.currentStepIndex <= 0 ? "disabled" : ""}>
               ◀ Prev
             </button>
-            <button id="btn-next" class="btn btn-sm" type="button" ${state.currentStepIndex >= maxSteps ? "disabled" : ""}>
+            <button id="btn-next" class="btn btn-sm" type="button" ${state.loading || !run || state.currentStepIndex >= maxSteps ? "disabled" : ""}>
               Next ▶
             </button>
-            <button id="btn-reset" class="btn btn-sm" type="button">
+            <button id="btn-reset" class="btn btn-sm" type="button" ${state.loading || !run ? "disabled" : ""}>
               ↺ Reset
             </button>
           </div>
@@ -1009,9 +1095,16 @@ function renderApp(): void {
                   }
                 </div>
                 ${
-                  state.normLoading || !state.normResult
+                  state.normLoading
                     ? `<div class="code-block">Evaluating functional dependency closure, Bernstein 3NF synthesis, Tsou-Fischer BCNF decomposition, and Tableau Chase...</div>`
-                    : `<div class="inspector-grid">
+                    : state.normError
+                      ? `<div class="panel-card" style="border-color: var(--accent-red); color: var(--an-bad); padding: 1rem;">
+                          <strong>Normalization Error:</strong> ${escapeHtml(state.normError)}
+                          <div style="margin-top:0.6rem;"><button class="btn btn-sm" id="btn-retry-norm" type="button">Retry Normalization</button></div>
+                        </div>`
+                      : !state.normResult
+                        ? `<div class="code-block">Evaluating functional dependency closure, Bernstein 3NF synthesis, Tsou-Fischer BCNF decomposition, and Tableau Chase...</div>`
+                        : `<div class="inspector-grid">
                         <div>
                           <h3 class="panel-title" style="margin-bottom:0.45rem;">Candidate Keys, Minimal Cover &amp; 3NF/BCNF Decomposition</h3>
                           <pre class="code-block">${escapeHtml(
@@ -1096,59 +1189,63 @@ ${escapeHtml(run?.claim_hygiene.next_test_needed ?? "")}
                 </div>
               </div>
               <div style="margin-top:0.9rem;">
-                <h3 class="panel-title" style="margin-bottom:0.45rem;">Architectural Comparison: SmplCache vs. Look-Aside Caches, SQL Proxies &amp; Streaming IVM</h3>
-                <div class="orders-table-wrap">
+                <h3 class="panel-title" style="margin-bottom:0.45rem;">Architecture Choices for a Repeated SQL Result</h3>
+                <p style="font-size:0.82rem; color:var(--text-secondary); margin:0.2rem 0 0.5rem;">
+                  These are architectural patterns, not measured vendor benchmarks. Product behavior varies by query, configuration and deployment.
+                </p>
+                <div class="orders-table-wrap" tabindex="0" role="region" aria-label="Architecture comparison, scroll horizontally">
                   <table class="orders-table" aria-label="Architectural comparison matrix">
                     <thead>
                       <tr>
-                        <th>Capability / Boundary</th>
-                        <th>Look-Aside TTL (Redis / Valkey)</th>
-                        <th>SQL Query Proxies (ProxySQL / PolyScale)</th>
-                        <th>Native DB Views (Indexed / MatViews)</th>
-                        <th>Streaming IVM (Materialize / ReadySet)</th>
-                        <th>SmplCache + Simplex Normal Forms</th>
+                        <th>Question</th>
+                        <th>Application-Managed Cache-Aside</th>
+                        <th>Native Materialized/Indexed Views</th>
+                        <th>Streaming/Incremental Query Systems</th>
+                        <th>SmplCache Today</th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr>
-                        <td><strong>Disjoint-Column Write</strong></td>
-                        <td>Drops key or serves stale TTL</td>
-                        <td>Flushes table query cache</td>
-                        <td>Locks index or awaits REFRESH</td>
-                        <td>Propagates through dataflow</td>
-                        <td><strong>KEEP (preserve)</strong> in O(1) — 0 DB queries</td>
+                        <td><strong>Who decides when a result changes?</strong></td>
+                        <td>Application invalidation and/or TTL policy</td>
+                        <td>Database refresh/maintenance mechanism</td>
+                        <td>Supported query dataflow/replication mechanism</td>
+                        <td>Dependency/evidence checks for admitted shapes</td>
                       </tr>
                       <tr>
-                        <td><strong>Aggregate Value Delta</strong></td>
-                        <td>Drops key → full SQL rerun</td>
-                        <td>Drops query → full SQL rerun</td>
-                        <td>OLTP write lock or full REFRESH</td>
-                        <td>Incremental (requires cluster)</td>
-                        <td><strong>FIX IN PLACE (repair)</strong> in O(1) — exact delta</td>
+                        <td><strong>Can this result change incrementally?</strong></td>
+                        <td>Possible with application-specific logic</td>
+                        <td>Depends on database and view type</td>
+                        <td>Yes for supported queries/configurations</td>
+                        <td>Yes for supported aggregates/joins when evidence and state suffice</td>
                       </tr>
                       <tr>
-                        <td><strong>Multi-Table Join State</strong></td>
-                        <td>Output-only (no join repair)</td>
-                        <td>Output-only (no join repair)</td>
-                        <td>Full index in OLTP engine</td>
-                        <td>Unbounded base-table state</td>
-                        <td><strong>Bounded W-TinyLFU SharedJoinAuxPool</strong></td>
+                        <td><strong>What state is retained?</strong></td>
+                        <td>Keys/values and application metadata</td>
+                        <td>Database-managed structures</td>
+                        <td>System-managed state; limits/eviction depend on product</td>
+                        <td>Output groups plus auxiliary rows, indexes, tombstones and frequency metadata; auxiliary row cap is not a total RAM cap</td>
                       </tr>
                       <tr>
-                        <td><strong>Incomplete CDC Log</strong></td>
-                        <td>Silent stale cache risk</td>
-                        <td>Coarse table flush</td>
-                        <td>Internal to DB engine</td>
-                        <td>Requires full replica identity</td>
-                        <td><strong>REREAD (invalidate)</strong> certificate + DuckDB/SQL rebuild</td>
+                        <td><strong>What happens if required change evidence is missing?</strong></td>
+                        <td>Integration must define its policy</td>
+                        <td>Database-specific</td>
+                        <td>Source/product-specific</td>
+                        <td>Refuse repair and invalidate; integration must withhold/rebuild at a consistent boundary</td>
                       </tr>
                       <tr>
-                        <td><strong>Un-Cacheable Schema Repair</strong></td>
-                        <td>None</td>
-                        <td>None</td>
-                        <td>None</td>
-                        <td>None</td>
-                        <td><strong>3NF/BCNF Synthesis + Tableau Chase + Postgres/MSSQL DDL</strong></td>
+                        <td><strong>Schema advice</strong></td>
+                        <td>Separate tools or application work</td>
+                        <td>Database tooling</td>
+                        <td>Product-specific tooling</td>
+                        <td>Declared-FD normalization, chase checks and advisory DDL</td>
+                      </tr>
+                      <tr>
+                        <td><strong>Best evaluation</strong></td>
+                        <td>Measure your app policy</td>
+                        <td>Measure write/refresh cost and SQL coverage</td>
+                        <td>Measure supported-query freshness/resource behavior</td>
+                        <td>Replay the real workload, compare with source SQL, test refusal/recovery and memory</td>
                       </tr>
                     </tbody>
                   </table>
@@ -1230,7 +1327,11 @@ function bindEvents(): void {
     });
 
   document.getElementById("btn-copy-record")?.addEventListener("click", () => {
-    copyCurrentRecord();
+    void copyCurrentRecord();
+  });
+
+  document.getElementById("btn-retry-norm")?.addEventListener("click", () => {
+    void fetchNormalize();
   });
 
   document.getElementById("btn-inspect-sql")?.addEventListener("click", () => {
@@ -1248,7 +1349,7 @@ function bindEvents(): void {
     });
 
   document.getElementById("btn-copy-replay")?.addEventListener("click", () => {
-    copyReplayLink();
+    void copyReplayLink();
   });
 
   document.querySelectorAll<HTMLElement>("[data-scenario]").forEach((btn) => {

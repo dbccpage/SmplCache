@@ -797,9 +797,154 @@ def test_normal_forms_ddl_foreign_keys_and_live_lab_tuning_endpoints() -> None:
             "ddl_sql": custom_ddl,
         },
     )
-    assert tune_resp.status_code == 200
-    tune_data = tune_resp.json()
+    assert tune_resp.status_code == 503
+    assert (
+        tune_resp.json()["detail"]
+        == "Public tuning is temporarily disabled; run smplcache tune locally."
+    )
+
+    from demo.api.app import TuningRequestPayload, _execute_tuning
+
+    tune_data = _execute_tuning(
+        TuningRequestPayload(
+            seed=2,
+            writes=80,
+            sections=["baselines", "e4", "e5"],
+            min_max_window_k=12,
+            ddl_sql=custom_ddl,
+        )
+    )
     assert tune_data["total_oracle_mismatches"] == 0
     assert tune_data["all_receipt_chains_intact"] is True
     assert tune_data["ddl_metadata"]["primary_keys"]["orders"] == "ord_id"
     assert len(tune_data["ddl_metadata"]["foreign_keys"]) == 1
+
+
+def test_containment_rate_limiter_memory_cap() -> None:
+    from demo.api.app import _ProcessRateLimiter
+
+    limiter = _ProcessRateLimiter(60.0, 30)
+    for i in range(5000):
+        limiter.allow(str(i))
+    assert len(limiter._hits) == 4096
+    assert not limiter.allow("new-client")
+
+
+def test_containment_security_headers() -> None:
+    test_client = TestClient(create_app(trust_render_edge=False))
+    for path in ("/", "/api/not-found"):
+        response = test_client.get(path)
+        for header in (
+            "content-security-policy",
+            "strict-transport-security",
+            "permissions-policy",
+            "cross-origin-opener-policy",
+            "referrer-policy",
+            "x-content-type-options",
+            "x-frame-options",
+        ):
+            assert header in response.headers, f"Missing header {header} on {path}"
+
+
+def test_containment_normalizer_preset_restriction() -> None:
+    from demo.api.app import NORMALIZE_PRESETS
+
+    test_client = TestClient(create_app(trust_render_edge=False))
+    # Custom preset must be rejected with 422
+    res_custom = test_client.post(
+        "/api/normalize", json={"preset_id": "custom", "attributes": ["a", "b"]}
+    )
+    assert res_custom.status_code == 422
+    assert (
+        "Public normalizer currently accepts preset_id and dialect only"
+        in res_custom.json()["detail"]
+    )
+
+    # Extra/caller-defined fields must be rejected with 422
+    res_extra = test_client.post(
+        "/api/normalize",
+        json={"preset_id": "orders_2nf_lift", "query_sql": "SELECT 1"},
+    )
+    assert res_extra.status_code == 422
+
+    # Standard presets and dialects must succeed
+    for preset in NORMALIZE_PRESETS:
+        for dialect in ("postgres", "mysql", "mssql"):
+            res = test_client.post(
+                "/api/normalize", json={"preset_id": preset, "dialect": dialect}
+            )
+            assert res.status_code == 200, res.text
+
+
+def test_containment_worker_slot_saturation() -> None:
+    import sys
+    import threading
+
+    app_module: Any = sys.modules["demo.api.app"]
+
+    started = threading.Barrier(3)
+    release = threading.Event()
+
+    def fake_run(cfg: Any) -> dict[str, Any]:
+        started.wait(timeout=5)
+        assert release.wait(timeout=5)
+        return {}
+
+    orig_run = app_module.execute_scenario_run
+    app_module.execute_scenario_run = fake_run
+    try:
+        app = app_module.create_app(trust_render_edge=False)
+        results: list[int] = []
+
+        def worker_request() -> None:
+            with TestClient(app) as c:
+                results.append(c.post("/api/runs", json={}).status_code)
+
+        threads = [threading.Thread(target=worker_request) for _ in range(2)]
+        for t in threads:
+            t.start()
+        started.wait(timeout=5)
+        with TestClient(app) as c:
+            assert c.post("/api/runs", json={}).status_code == 503
+        release.set()
+        for t in threads:
+            t.join(timeout=5)
+        assert results == [200, 200], results
+    finally:
+        app_module.execute_scenario_run = orig_run
+
+
+def test_containment_slow_body_timeout() -> None:
+    import asyncio
+    import sys
+
+    app_module: Any = sys.modules["demo.api.app"]
+
+    async def probe() -> None:
+        messages: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            await asyncio.sleep(10)
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, Any]) -> None:
+            messages.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/runs",
+            "raw_path": b"/api/runs",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 1234),
+            "server": ("test", 80),
+        }
+        app = app_module.create_app(trust_render_edge=False)
+        await asyncio.wait_for(app(scope, receive, send), timeout=7.0)
+        assert any(message.get("status") == 408 for message in messages)
+
+    asyncio.run(probe())

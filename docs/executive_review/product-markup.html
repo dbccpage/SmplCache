@@ -1,0 +1,43 @@
+<!-- Review fragments, not a standalone page. Insert into existing root main.wrap
+     or lab app-shell. Load product-upgrades.css AFTER the page's existing CSS.
+     This current copy does not assume a published package or wider license. -->
+<section class="sc-install" aria-labelledby="sc-install-heading">
+  <h2 id="sc-install-heading">Explore the source and request a CLI evaluation.</h2>
+  <p>SmplCache is available for inspection under a restricted proprietary license.
+    Request written permission for your evaluation before using the CLI on business workloads.</p>
+  <pre><code># In a licensed evaluation checkout, from the repository root:
+python -m pip install -e .
+smplcache doctor examples/workload.common.json
+smplcache normalize examples/ecommerce_before.json --dialect postgres --format markdown</code></pre>
+  <p class="sc-disclosure">These commands inspect supplied files and emit advice.
+    Declared dependencies and generated DDL need review; this is not an automatic production migration.</p>
+  <a class="an-btn an-btn--primary" href="https://anomalon.com/contact/">Request a licensed evaluation</a>
+</section>
+
+<!-- Place before the /lab/ evidence strip. Keep this explanatory node stable
+     if renderApp is later refactored to preserve focus and live-region nodes. -->
+<aside class="an-callout sc-onboarding" aria-label="How to use this lab">
+  <p>Start with <strong>Step through</strong> for one committed change at a time,
+    then try <strong>Remove required evidence</strong>. The SQLite counter records
+    independent verification queries, including initialization. Those reads are excluded
+    from the two policies' query counts. Results apply to this seeded run.</p>
+</aside>
+
+<!-- Place before the existing page footer. This is a normal flow section,
+     so it does not obscure controls or require sticky-footer compensation. -->
+<section class="sc-cta" aria-labelledby="sc-cta-heading">
+  <div class="sc-cta__copy">
+    <h2 id="sc-cta-heading">Have one expensive query and a representative change sample?</h2>
+    <p>Start with a bounded workload assessment. Agree on query coverage,
+      source semantics, verification and recovery criteria before a production pilot.</p>
+  </div>
+  <div class="sc-cta__actions">
+    <a class="an-btn an-btn--primary" href="https://anomalon.com/contact/">Request a licensed evaluation</a>
+    <a href="https://github.com/dbccpage/smplcache">Inspect the source and tests</a>
+  </div>
+</section>
+
+<!-- Add focusability/label to EXISTING matrix containers; do not duplicate
+     or nest the original table. Example opening-tag replacement:
+<div class="card cmp-box" tabindex="0" role="region" aria-label="Architecture comparison, scroll horizontally">
+-->

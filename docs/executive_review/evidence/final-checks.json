@@ -1,0 +1,18 @@
+{
+  "baseline": "2b8e97ae48a277488c37d71cac59d198bed0e5a0",
+  "required_artifacts": 24,
+  "source_inventory_entries_verified": 86,
+  "explicit_full_path_citations_bounds_checked": 73,
+  "relative_links_checked": 66,
+  "financial_scenario_rows_checked": 12,
+  "financial_model_json_parity": true,
+  "patch_apply_check": "passed",
+  "patch_sha256": "333ec53a8c5e50e70e88296055d36d75fb77ad4cd29f3b8623b99bf08107187b",
+  "tracked_sources_unchanged": true,
+  "five_exact_head_ci_jobs": "passed",
+  "errors": [],
+  "limits": [
+    "Citation bounds/link checks do not establish semantic support; specialist and adversarial source review supply that evidence",
+    "This audits report delivery, not closure of production findings"
+  ]
+}

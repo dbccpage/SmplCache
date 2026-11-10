@@ -16,3 +16,7 @@ node_modules/
 .hypothesis/
 .coverage
 htmlcov/
+.agents/
+# Local review-only dependency installation and mutation outputs.
+.review-deps/
+.review-results/

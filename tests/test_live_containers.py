@@ -3757,6 +3757,89 @@ def test_live_cte_membership_and_set_streams(dialect: str) -> None:
             conn.close()
 
 
+def test_live_redis_certificate_export_and_cli_verification(tmp_path) -> None:
+    import io
+    import subprocess
+    import sys
+    from smplcache.audit import export_certificates, verify_certificates
+
+    redis_url = os.environ.get("SMPL_TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
+    parsed = urlparse(redis_url)
+    if not _check_tcp(parsed.hostname or "127.0.0.1", parsed.port or 6379):
+        _skip_or_fail("Redis required for native certificate export")
+    import redis
+
+    client = redis.from_url(redis_url)
+    adapter = RedisStoreAdapter(client)
+    key = f"phase6_audit_{os.getpid()}"
+    try:
+        for index in range(3):
+            cert = Certificate(
+                key,
+                f"audit-{index}",
+                "orders",
+                DecisionKind.PRESERVE,
+                "unrelated_relation",
+                boundary_clock=f"0/{index+1:X}",
+            )
+            adapter.apply_certified_decision(
+                key, Decision.preserve(cert.reason_code, cert)
+            )
+        own = [r for r in adapter.iter_receipts() if r["cache_key"] == key]
+        assert len(own) == 3 and all(r["recorded_at"] for r in own)
+        output = io.StringIO()
+        summary = export_certificates(own, output, since="0/2", source_kind="redis")
+        assert summary["records"] == 2
+        assert verify_certificates(
+            io.StringIO(output.getvalue()), expected_head=summary["head"]
+        )["anchored"]
+        for format in ("jsonl", "csv"):
+            target = tmp_path / ("redis-receipts." + format)
+            exported = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "smplcache",
+                    "certs",
+                    "export",
+                    "--store",
+                    redis_url,
+                    "--format",
+                    format,
+                    "--output",
+                    str(target),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            assert exported.returncode == 0, exported.stderr
+            metadata = json.loads(exported.stderr)
+            assert metadata["records"] >= 3
+            checked = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "smplcache",
+                    "certs",
+                    "verify",
+                    str(target),
+                    "--expected-head",
+                    metadata["head"],
+                    "--expected-count",
+                    str(metadata["records"]),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            assert checked.returncode == 0, checked.stderr
+            assert json.loads(checked.stdout)["anchored"] is True
+    finally:
+        client.delete(
+            key, f"smpl:epoch:{key}", *(f"smpl:cert:{key}:audit-{i}" for i in range(3))
+        )
+        client.close()
+
+
 @pytest.mark.parametrize("dialect", ["postgres", "tsql"])
 def test_live_window_partition_invalidation_and_recursive_reread(dialect: str) -> None:
     from collections import Counter

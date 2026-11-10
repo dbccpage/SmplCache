@@ -84,3 +84,9 @@ The 9,000 generated window examples check retained partitions against original
 SQL. They introduce no repair rule. The ordinary aggregate extractor keeps its
 window rejection; the original SQL is also retained verbatim as a positive fixture
 for the explicitly separate window extractor.
+
+Phase 6 adds [receipt export/verification](certificate_exports.md) and the
+[terminal vocabulary](terminal_vocabulary.md), with no new SQL admission or
+REPAIR claim. `tests/test_audit_export.py::test_audit_transport_roundtrip_property`
+checks 1,000 cases per JSONL/CSV format. Hash-chain consistency, source evidence
+and the mathematical correctness of a maintenance decision remain distinct claims.

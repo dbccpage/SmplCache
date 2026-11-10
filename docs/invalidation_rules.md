@@ -224,3 +224,24 @@ in `windows_and_recursion.md`. `window_partition_arity` and
 `window_partition_type_mismatch` refuse invalid caller keys. Existing
 `ambiguous_relation`, `invalid_event_payload` and `security_column_changed` also
 apply. Application/admission exceptions are not extra DecisionKind values.
+
+## Phase 6: audit refusals
+
+Audit failures are export/verification errors, not additional cache decisions.
+`audit_hash_mismatch`, `audit_sequence_mismatch`, `audit_footer_mismatch`,
+`audit_missing_footer` and `audit_trailing_records` reject damaged/incomplete
+chains. `audit_anchor_mismatch` and `audit_count_mismatch` reject disagreement
+with the caller's external references. Schema, selection and typed-receipt
+validation have named `audit_*_invalid`, `audit_*_required` and
+`audit_*_mismatch` refusals. Duplicate JSON fields and non-finite JSON numbers
+are refused explicitly.
+
+`audit_lsn_unavailable` and `audit_time_unavailable` refuse unknown filtering
+evidence. `audit_receipt_disappeared_during_scan` and `audit_receipt_key_mismatch`
+refuse inconsistent source custody. `audit_store_uri_not_admitted`,
+`audit_file_uri_not_local`, `audit_absolute_file_uri_required`,
+`audit_redis_dependency_unavailable` and `audit_source_unavailable` reject
+unsupported/unavailable sources without echoing connection credentials.
+`audit_output_would_replace_source` protects the input; `audit_io_or_format_error`
+reports transport errors. `audit_temporary_cleanup_failed` reports an unsuccessful
+temporary-file cleanup. See `certificate_exports.md` for exact scope and limits.

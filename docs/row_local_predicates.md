@@ -96,3 +96,24 @@ Six previously rejected examples are retained verbatim in
 Their old rejection slots now contain unsupported neighboring expressions;
 the existing rejection assertions remain active. This is a deliberate admission
 change, not removal of failing cases without replacement evidence.
+
+
+## Cold reconstruction boundary
+
+Extended row-local predicates and aggregate-local CASE/FILTER read source rows
+and apply the admitted type-strict contribution evaluator, for both aggregates
+and extrema.
+They do not delegate predicate coercion or exact Decimal literals to a backend
+SQL expression. This adds an O(source-row-count) scan to these cold rebuilds.
+Legacy comparison conjunctions retain their SQL fast paths only when retained
+seed/write type evidence is compatible and numeric literals survive the backend
+storage profile exactly; otherwise they refuse or use the exact row fallback.
+Unfiltered grouped aggregation and extrema keep their SQL fast paths.
+The SQLite Decimal sum accumulator uses the kernel's context-independent addition.
+
+The adapter refuses `substrate_decimal_not_exactly_representable` before seeding
+or applying a Decimal row that would be rounded by SQLite NUMERIC or DuckDB
+DECIMAL(38,10) storage. This is a conservative source-storage admission boundary,
+not recovery of precision already lost in an external database. The regression
+suite covers high-precision conditional literals, mixed-type and float predicate
+refusals, source-storage rounding, and sums beyond the active Decimal context.

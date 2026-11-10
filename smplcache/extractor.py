@@ -161,7 +161,7 @@ def _extract_literal_value(node: Any) -> tuple[bool, Any, str]:
         raw_num = str(inner.this)
         try:
             if "." in raw_num or "e" in raw_num.lower():
-                return True, -Decimal(raw_num), ""
+                return True, Decimal(raw_num).copy_negate(), ""
             return True, -int(raw_num), ""
         except (ValueError, InvalidOperation):
             return False, None, "Literal"

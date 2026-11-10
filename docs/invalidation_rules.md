@@ -128,6 +128,14 @@ Use `sql_coverage.md` and `row_local_predicates.md` for tested admission scope.
 Other pre-existing parser/node rejection reasons remain in force. Source schema,
 collation and coercion contracts must be established separately from AST admission.
 
+Review corrections to the phase-1 boundary:
+
+- `substrate_decimal_not_exactly_representable`: cold-source seeding or a write
+  is refused before a Decimal is rounded by the configured backend storage type.
+  This is an adapter exception, not a new SQL DecisionKind.
+- Failed filtered-extremum reconstruction clears readable state and latches
+  `is_invalidated`; it cannot expose a partially rebuilt cache as valid.
+
 ## Phase 2: context boundaries
 
 | Reason / exception | Boundary |

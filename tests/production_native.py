@@ -380,6 +380,184 @@ def test_production_concurrent_control_sessions_and_owner_election():
             s["publisher"].recover()
 
 
+def _percentile(samples, fraction):
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
+
+
+def _distribution_ms(samples):
+    return {
+        "count": len(samples),
+        "p50_ms": _percentile(samples, 0.50),
+        "p95_ms": _percentile(samples, 0.95),
+        "p99_ms": _percentile(samples, 0.99),
+        "max_ms": max(samples) if samples else None,
+    }
+
+
+def _source_activity(conn):
+    conn.execute("SELECT pg_stat_clear_snapshot()")
+    row = conn.execute(
+        "SELECT xact_commit + xact_rollback, sessions FROM pg_stat_database WHERE datname = current_database()"
+    ).fetchone()
+    return int(row[0]), int(row[1])
+
+
+def test_production_read_contention_during_publication():
+    """Measure cache reads while the worker publishes, then origin at equal load.
+
+    Correctness is asserted: every hit equals an origin value committed by the
+    writer and each reader observes non-decreasing generations. Latency, hit
+    rate, lag and source cost are recorded as evidence, not asserted as targets.
+    """
+    import threading
+
+    import psycopg
+
+    readers = int(os.environ.get("SMPL_CONTENTION_READERS", "8"))
+    seconds = float(os.environ.get("SMPL_CONTENTION_SECONDS", "15"))
+    write_interval = 0.05
+    with native() as s:
+        table = f'"{s["schema"]}".items'
+        token = grant(s, 1, ttl_seconds=300)
+        stop = threading.Event()
+        commits: list[tuple[int, float]] = []
+        worker_errors: list[str] = []
+
+        def write():
+            with psycopg.connect(s["dsn"], autocommit=True) as conn:
+                k = 0
+                while not stop.is_set():
+                    k += 1
+                    conn.execute(f"UPDATE {table} SET amount = amount + 1 WHERE id = 1")
+                    commits.append((k, time.monotonic()))
+                    time.sleep(write_interval)
+
+        def work():
+            while not stop.is_set():
+                try:
+                    if not s["worker"].poll():
+                        time.sleep(0.01)
+                except ProductionError as exc:
+                    worker_errors.append(str(exc))
+                    return
+
+        def read(_):
+            latencies, reasons, observed = [], {}, []
+            last_generation = -1
+            while not stop.is_set():
+                started = time.monotonic()
+                result = s["reader"].read("tenant-1", token)
+                finished = time.monotonic()
+                latencies.append((finished - started) * 1000)
+                key = "hit" if result.hit else result.reason
+                reasons[key] = reasons.get(key, 0) + 1
+                if result.hit:
+                    assert result.generation >= last_generation
+                    last_generation = result.generation
+                    observed.append((result.value[()], finished))
+            return latencies, reasons, observed
+
+        before = _source_activity(s["conn"])
+        threads = [threading.Thread(target=write), threading.Thread(target=work)]
+        for thread in threads:
+            thread.start()
+        with ThreadPoolExecutor(max_workers=readers) as pool:
+            futures = [pool.submit(read, i) for i in range(readers)]
+            time.sleep(seconds)
+            stop.set()
+            results = [future.result() for future in futures]
+        for thread in threads:
+            thread.join(timeout=30)
+        after = _source_activity(s["conn"])
+
+        latencies = [ms for result in results for ms in result[0]]
+        reasons: dict[str, int] = {}
+        for result in results:
+            for key, count in result[1].items():
+                reasons[key] = reasons.get(key, 0) + count
+        committed = {Decimal(10 + k): at for k, at in commits}
+        first_seen: dict[Decimal, float] = {}
+        for result in results:
+            for value, at in result[2]:
+                # A hit must be a value the origin actually committed.
+                assert value == Decimal(10) or value in committed, value
+                first_seen[value] = min(at, first_seen.get(value, at))
+        visible_lag = [
+            (first_seen[value] - at) * 1000
+            for value, at in committed.items()
+            if value in first_seen
+        ]
+        reads = len(latencies)
+        hits = reasons.get("hit", 0)
+
+        # Origin at equal concurrency: each reader holds one pooled connection.
+        origin_stop = threading.Event()
+
+        def origin(_):
+            samples = []
+            with psycopg.connect(s["dsn"], autocommit=True) as conn:
+                while not origin_stop.is_set():
+                    started = time.monotonic()
+                    conn.execute(
+                        f"SELECT SUM(amount) FROM {table} WHERE tenant_id = %s", (1,)
+                    ).fetchone()
+                    samples.append((time.monotonic() - started) * 1000)
+            return samples
+
+        origin_before = _source_activity(s["conn"])
+        with ThreadPoolExecutor(max_workers=readers) as pool:
+            futures = [pool.submit(origin, i) for i in range(readers)]
+            time.sleep(seconds)
+            origin_stop.set()
+            origin_samples = [ms for f in futures for ms in f.result()]
+        origin_after = _source_activity(s["conn"])
+
+        evidence = {
+            "version": 1,
+            "readers": readers,
+            "seconds": seconds,
+            "write_interval_s": write_interval,
+            "cache": {
+                "reads": reads,
+                "hits": hits,
+                "hit_rate": hits / reads if reads else None,
+                "reasons": dict(sorted(reasons.items())),
+                "latency": _distribution_ms(latencies),
+                "source_transactions_per_read": (
+                    (after[0] - before[0]) / reads if reads else None
+                ),
+                "source_sessions_per_read": (
+                    (after[1] - before[1]) / reads if reads else None
+                ),
+                "commits": len(commits),
+                "commits_seen_by_a_hit": len(visible_lag),
+                "commit_to_visible": _distribution_ms(visible_lag),
+                "worker_errors": worker_errors,
+            },
+            "origin": {
+                "reads": len(origin_samples),
+                "latency": _distribution_ms(origin_samples),
+                "source_transactions_per_read": (
+                    (origin_after[0] - origin_before[0]) / len(origin_samples)
+                    if origin_samples
+                    else None
+                ),
+            },
+        }
+        directory = Path(".review-results/production-native")
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "read-contention.json").write_text(
+            json.dumps(evidence, indent=2), encoding="utf-8"
+        )
+        print(json.dumps(evidence, indent=2))
+        assert reads > 0 and origin_samples
+        catch_up(s)
+        assert_oracle(s)
+
+
 @pytest.mark.parametrize(
     "point",
     ["before_commit", "after_commit", "after_mirror", "before_ack", "after_ack"],

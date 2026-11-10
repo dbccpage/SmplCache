@@ -682,6 +682,8 @@ class ColdRebuildSubstrate:
                 raise ValueError("stateful_auxiliary_rows_required")
         sum_fn = "SMPL_DEC_SUM" if self.backend == "sqlite" else "SUM"
         if isinstance(shape, MultiTableJoinShape):
+            if shape.membership is not None:
+                raise ValueError("membership_requires_source_snapshot_rebuild")
             base_rel = normalize_relation(shape.base_relation)
             base_qual = shape.effective_base_qualifier
             qual_to_rel: dict[str, str] = {base_qual.lower(): base_rel}
@@ -1059,9 +1061,26 @@ class ColdRebuildSubstrate:
 
     def rebuild_join_manager(self, manager: JoinCacheManager) -> AggregateCache:
         self.cold_rebuild_count += 1
+        membership = manager.shape.membership is not None
+        if membership:
+            manager.aux_state.is_invalidated = True
+            manager.cache.values.clear()
+            manager.cache._group_state.clear()
+            manager.cache._from_rows = False
         with self.consistent_snapshot():
             tables = {
-                rel: self.fetch_table_rows(rel) for rel in manager.shape.relations()
+                rel: (
+                    self.fetch_table_rows(
+                        rel,
+                        preserve_types=True,
+                        typed_columns=manager.shape.table_required_evidence(
+                            rel, manager.aux_state.pk_col_for(rel)
+                        ),
+                    )
+                    if membership
+                    else self.fetch_table_rows(rel)
+                )
+                for rel in manager.shape.relations()
             }
         manager.rebuild(tables)
         return manager.cache

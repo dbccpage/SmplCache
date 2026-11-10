@@ -433,6 +433,26 @@ def execute_native_sqlite_oracle(
 # ---------------------------------------------------------------------------
 
 
+def execute_native_relational_oracle(
+    tables: Mapping[str, Sequence[Mapping[str, Any]]],
+    sql: str,
+    schemas: Mapping[str, Mapping[str, str]],
+) -> list[tuple[Any, ...]]:
+    """Original multi-table SQL, native SQLite operators, explicit bounded types."""
+    with sqlite3.connect(":memory:") as db:
+        db.execute("PRAGMA case_sensitive_like=ON")
+        for relation, columns in schemas.items():
+            _attach_namespace(db, relation)
+            db.execute(
+                f"CREATE TABLE {relation} ({', '.join(f'{c} {t}' for c, t in columns.items())})"
+            )
+            db.executemany(
+                f"INSERT INTO {relation} VALUES ({', '.join('?' for _ in columns)})",
+                [tuple(row[c] for c in columns) for row in tables[relation]],
+            )
+        return db.execute(sql).fetchall()
+
+
 def join_shape_to_sql(
     shape: MultiTableJoinShape,
     *,

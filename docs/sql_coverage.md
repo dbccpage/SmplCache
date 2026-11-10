@@ -31,7 +31,10 @@ and the bounded SQLite oracle are different evidence.
 | HAVING over selected SUM/COUNT/COUNT(*) | yes | yes | yes | no | no other aggregate, grouping-column predicate, alias, AVG rounding or extrema HAVING | `tests/test_stateful_aggregates.py::test_stateful_aggregate_stream_oracle` (1,000 examples per variant) |
 | COUNT(DISTINCT column) | yes | yes | exact refcounts | no | NULL ignored; exact numeric or explicit bounded binary text profile; no sketches | `tests/test_stateful_aggregates.py::test_stateful_aggregate_stream_oracle` (1,000 examples per variant) |
 | Ordered top-k / T-SQL TOP(k) | declared unique total order | yes | k+B prefix and frontier | buffer exhaustion reread | no OFFSET/ties/percent/aliases/aggregate top-k; separate TopKCache required | `tests/test_topk.py::test_topk_stream_oracle` (1,000 examples per each of 8 variants) |
-| CTEs / subqueries / set operations | no | no | no | no | rejected at extraction | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
+| Single-use pure CTE pipelines | bounded rewrite | yes | underlying aggregate | no | no repeated references, inner aggregation/materialization/nested scopes | `tests/test_cte_rewrites.py::test_cte_stream_oracle` (3 × 1,000) |
+| IN/EXISTS and NOT IN/NOT EXISTS subqueries | separate join extractor | yes | exact witness counts | missing anti-state reread | one membership conjunct; complete unshared state; no context/composite correlation | `tests/test_membership.py::test_membership_stream_oracle` (9 × 1,000) |
+| UNION ALL / UNION / INTERSECT / EXCEPT | separate set extractor | yes | signed branch counts | missing evidence reread | two projection/filter branches; declared common types; no nested operators or ALL intersection/difference | `tests/test_setops.py::test_setop_stream_oracle` (8 × 1,000); `tests/test_setops.py::test_setop_near_cancellation_oracle` (4 × 1,000) |
+| Other subqueries / relational compositions | no | no | no | no | rejected at extraction | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
 | Windows / recursive CTEs | no | no | no | no | rejected at extraction | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
 | INSERT/UPDATE/DELETE CDC | event adapters | yes | admitted query fragment | incomplete evidence reread | not arbitrary DML/trigger/transaction compatibility | `tests/test_oracle_props.py::test_evidence_necessity` |
 | TRUNCATE/schema change/unknown operation | event adapters | unrelated relations only | no | affected result reread | no repair claim | `tests/test_cdc_store_integration.py` |
@@ -69,3 +72,8 @@ The new oracle campaigns comprise 18,000 examples. SQLite/DuckDB cold rebuild,
 WAL transaction/rollback and checkpoint, registry receipt and mutation tests are
 separate evidence. Native PostgreSQL/SQL Server execution and final suite totals
 are reported in the phase PR.
+
+Phase 4: [relational profiles, arithmetic and recovery limits](relational_rewrites.md).
+The operator campaigns total 24,000 generated examples, plus deterministic
+admission, recovery, owner and mutation cases. The ordinary single-table API
+still refuses membership/set SQL; use the explicitly typed runtimes above.

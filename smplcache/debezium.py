@@ -23,6 +23,7 @@ from smplcache.join import (
 )
 from smplcache.normal_forms import SortedMultisetExtremumCache
 from smplcache.topk import TopKCache
+from smplcache.setops import SetCache, SetOperationShape, certify_set_event
 from smplcache.smplcache import (
     AggregateCache,
     Certificate,
@@ -842,10 +843,19 @@ def adapt_wal_payload(
 
 
 CacheTarget = (
-    AggregateCache | SortedMultisetExtremumCache | JoinCacheManager | TopKCache
+    AggregateCache
+    | SortedMultisetExtremumCache
+    | JoinCacheManager
+    | TopKCache
+    | SetCache
 )
 _CacheT = TypeVar(
-    "_CacheT", AggregateCache, SortedMultisetExtremumCache, JoinCacheManager, TopKCache
+    "_CacheT",
+    AggregateCache,
+    SortedMultisetExtremumCache,
+    JoinCacheManager,
+    TopKCache,
+    SetCache,
 )
 InvalidateCallback = Callable[[], Any]
 
@@ -962,8 +972,15 @@ def _serialize_join_aux_state(aux: JoinAuxState) -> dict[str, Any]:
 
 
 def _serialize_join_cache_manager(m: JoinCacheManager) -> dict[str, Any]:
+    from smplcache.membership import membership_identity
+
     return {
         "type": "JoinCacheManager",
+        **(
+            {"membership_identity": membership_identity(m.shape)}
+            if m.shape.membership is not None
+            else {}
+        ),
         "cache": _serialize_aggregate_cache(m.cache),
         "aux_state": _serialize_join_aux_state(m.aux_state),
     }
@@ -981,7 +998,7 @@ class WalStreamProcessor:
     `MultiTableJoinShape` (`AggregateCache` + `JoinAuxState` or `JoinCacheManager`).
     """
 
-    shape: QueryShape | MultiTableJoinShape
+    shape: QueryShape | MultiTableJoinShape | SetOperationShape
     aux_state: JoinAuxState | None = None
     toast_placeholder: str = DEBEZIUM_UNAVAILABLE_VALUE
     numeric_cols: frozenset[str] = field(default_factory=frozenset)
@@ -1077,9 +1094,11 @@ class WalStreamProcessor:
                 cache_state = _serialize_aggregate_cache(target)
             elif isinstance(target, SortedMultisetExtremumCache):
                 cache_state = _serialize_extremum_cache(target)
-            elif isinstance(target, TopKCache):
+            elif isinstance(target, (TopKCache, SetCache)):
                 cache_state = target.checkpoint_state()
             elif isinstance(target, JoinAuxState):
+                if target.shape.membership is not None:
+                    raise ValueError("membership_checkpoint_requires_manager")
                 cache_state = _serialize_join_aux_state(target)
 
         return {
@@ -1102,6 +1121,35 @@ class WalStreamProcessor:
         self, state: Mapping[str, Any], target_cache: Any = None
     ) -> Any:
         """Decode privately; foreign identity or a failed decode publishes nothing."""
+        if isinstance(self.shape, SetOperationShape):
+            if (
+                not isinstance(target_cache, SetCache)
+                or target_cache.shape != self.shape
+            ):
+                raise ValueError("set_checkpoint_requires_matching_runtime")
+            if not isinstance(state.get("cache_state"), Mapping):
+                raise ValueError("set_checkpoint_incomplete_state")
+        if (
+            isinstance(self.shape, MultiTableJoinShape)
+            and self.shape.membership is not None
+        ):
+            if (
+                not isinstance(target_cache, JoinCacheManager)
+                or target_cache.shape != self.shape
+            ):
+                raise ValueError("membership_checkpoint_requires_matching_manager")
+            if not isinstance(state.get("cache_state"), Mapping):
+                raise ValueError("membership_checkpoint_incomplete_state")
+        raw_cache = state.get("cache_state")
+        if isinstance(raw_cache, Mapping) and raw_cache.get("type") == "SetCache":
+            if not isinstance(target_cache, SetCache):
+                raise ValueError("set_checkpoint_requires_matching_runtime")
+        if isinstance(raw_cache, Mapping) and "membership_identity" in raw_cache:
+            if (
+                not isinstance(target_cache, JoinCacheManager)
+                or target_cache.shape.membership is None
+            ):
+                raise ValueError("membership_checkpoint_identity_mismatch")
         if state.get("stream_id", self.stream_id) != self.stream_id:
             raise ValueError("checkpoint stream identity mismatch")
         staged = copy(self)
@@ -1166,7 +1214,7 @@ class WalStreamProcessor:
                     target_cache._group_counts.clear()
                     target_cache.is_invalidated = True
                     target_cache._from_rows = False
-                elif isinstance(target_cache, TopKCache):
+                elif isinstance(target_cache, (TopKCache, SetCache)):
                     target_cache.invalidate()
                 elif isinstance(target_cache, AggregateCache):
                     target_cache.values.clear()
@@ -1239,7 +1287,11 @@ class WalStreamProcessor:
                 _deserialize_cache_values,
             )
 
-            if isinstance(target_cache, TopKCache):
+            if isinstance(target_cache, SetCache):
+                if target_cache.shape != self.shape:
+                    raise ValueError("set_checkpoint_requires_matching_runtime")
+                target_cache.restore_checkpoint(cache_state)
+            elif isinstance(target_cache, TopKCache):
                 from smplcache.context import semantic_identity
 
                 if (
@@ -1463,6 +1515,12 @@ class WalStreamProcessor:
                 self.aux_state = target_cache
 
             elif isinstance(target_cache, JoinCacheManager):
+                if target_cache.shape.membership is not None:
+                    from smplcache.membership import restore_membership_manager
+
+                    restore_membership_manager(target_cache, cache_state)
+                    self.aux_state = target_cache.aux_state
+                    cache_state = _serialize_join_cache_manager(target_cache)
                 if "cache" in cache_state:
                     inner_cache = target_cache.cache
                     c_st = cache_state["cache"]
@@ -1573,7 +1631,7 @@ class WalStreamProcessor:
             self.aux_state = cache.aux_state
         elif isinstance(cache, SortedMultisetExtremumCache):
             cache.is_invalidated = True
-        elif isinstance(cache, TopKCache):
+        elif isinstance(cache, (TopKCache, SetCache)):
             cache.invalidate()
         if self.aux_state is not None:
             self.aux_state.is_invalidated = True
@@ -1621,6 +1679,17 @@ class WalStreamProcessor:
                 self.is_invalidated = False
             return cache
 
+        if isinstance(cache, SetCache):
+            if isinstance(rebuilt, SetCache):
+                if rebuilt.shape != self.shape:
+                    raise ValueError("set_shape_mismatch")
+                self.is_invalidated = rebuilt.is_invalidated
+                return rebuilt  # type: ignore[return-value]
+            if isinstance(rebuilt, Mapping):
+                cache.rebuild(rebuilt)
+            self.is_invalidated = cache.is_invalidated
+            return cache
+
         if isinstance(cache, (SortedMultisetExtremumCache, TopKCache)):
             expected_type = (
                 TopKCache
@@ -1655,12 +1724,30 @@ class WalStreamProcessor:
         return rebuilt_cache  # type: ignore[return-value]
 
     def _certify_only(self, evt: WriteEvent) -> Decision:
+        if isinstance(self.shape, SetOperationShape):
+            return certify_set_event(self.shape, evt)
         if isinstance(self.shape, MultiTableJoinShape):
             return certify_join_event(self.shape, evt, self.aux_state)
         return certify_event(self.shape, evt)
 
     def _process_only(self, cache: CacheTarget, evt: WriteEvent) -> Decision:
+        if isinstance(cache, SetCache):
+            if cache.shape != self.shape:
+                cache.invalidate()
+                raise ValueError("set_shape_mismatch")
+            return cache.process(evt)
+        if isinstance(self.shape, SetOperationShape):
+            raise ValueError("set_matching_runtime_required")
         if isinstance(cache, JoinCacheManager):
+            if (
+                cache.shape.membership is not None
+                or (
+                    isinstance(self.shape, MultiTableJoinShape)
+                    and self.shape.membership is not None
+                )
+            ) and cache.shape != self.shape:
+                cache.aux_state.is_invalidated = True
+                raise ValueError("membership_shape_mismatch")
             dec = cache.process(evt)
             self.aux_state = cache.aux_state
             return dec

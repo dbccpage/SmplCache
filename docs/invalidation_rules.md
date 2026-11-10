@@ -1,5 +1,31 @@
 # smplcache: Invalidation Rules & Incremental Aggregation
 
+## Relational operator additions (phase 4)
+
+See [relational profiles](relational_rewrites.md) for the source-schema contract.
+
+| Reason / exception family | Boundary |
+| --- | --- |
+| `cte_requires_single_reference`, `cte_self_or_forward_reference`, `cte_nested_scope_not_admitted` | Refuse unsafe scope/reference rewrites |
+| `cte_definition_not_pure_projection`, `cte_projection_must_be_column`, `cte_duplicate_source_projection`, `cte_materialization_or_modifier_not_admitted` | Refuse moving cardinality/evaluation boundaries |
+| Other `cte_*` / `recursive_cte_not_admitted` | Named missing/ambiguous column, source, star, alias or unsupported recursive profile |
+| `antijoin_nonmonotone`, `membership_counts_missing` | INVALIDATE without exact witness counts |
+| `membership_shape_mismatch`, `membership_incomplete_state`, `membership_matching_runtime_required` | Refuse mismatched ownership or INVALIDATE foreign, evicted or invalid auxiliary state |
+| `membership_primary_key_missing`, `membership_key_profile_mismatch`, `membership_negative_count` | Source identity/type/count evidence cannot certify maintenance |
+| `membership_requires_complete_unshared_state`, `membership_requires_source_snapshot_rebuild` | Refuse shared/evicting or totals-only paths |
+| `membership_context_requires_scoped_owner`, other `membership_*_not_admitted`, `membership_left:*`, `membership_right:*` | Explicit bounded extractor/profile refusal |
+| `membership_checkpoint_*` | Refuse incomplete, foreign or internally inconsistent recovery material before publication |
+| `membership_runtime_requires_snapshot`, `set_runtime_requires_snapshot` | Registration refuses invalid/unseeded counted runtimes before publishing a value |
+| `set_signed_delta`, `set_output_unchanged` | REPAIR/PRESERVE after applying exact branch count changes |
+| `set_multiplicity_state_required`, `set_state_invalidated`, `set_shape_mismatch` | INVALIDATE missing, invalid or foreign runtime state |
+| `set_incomplete_evidence`, `set_old_image_disagrees`, `set_duplicate_primary_key`, `set_primary_key_missing`, `set_negative_multiplicity` | Seed refusal or INVALIDATE; retained source custody disagrees |
+| `set_column_type_profile_mismatch`, `stateful_value_type_or_collation_unverified` | Refuse values outside the declared common comparison profile |
+| `set_*_not_admitted`, `set_projection_arity_mismatch`, `set_primary_key_disagreement`, `set_branch:*` | Explicit bounded set extractor/profile refusal |
+| `set_matching_runtime_required`, `set_complete_snapshot_required`, `set_checkpoint_*`, `set_invalid_checkpoint_retains_state` | Refuse mismatched runtime, incomplete snapshot or inconsistent staged recovery |
+
+Existing schema/TRUNCATE, security, evidence and stale-join reasons remain in
+force. Admission/application exceptions are not additional DecisionKind values.
+
 ## Stateful operator additions (phase 3)
 
 The bounded [stateful admission contract](stateful_aggregates.md) extends the

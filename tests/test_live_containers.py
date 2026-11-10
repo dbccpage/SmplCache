@@ -3595,3 +3595,163 @@ def test_live_stateful_aggregate_and_topk_streams(dialect: str) -> None:
                 cur.execute(f"DROP TABLE IF EXISTS {table}")
         finally:
             conn.close()
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "tsql"])
+def test_live_cte_membership_and_set_streams(dialect: str) -> None:
+    from collections import Counter
+    from smplcache import (
+        JoinCacheManager,
+        SetCache,
+        NULL_GROUP_KEY,
+        parse_join_sql,
+        parse_set_sql,
+    )
+
+    if dialect == "postgres":
+        host, port = os.environ.get("PGHOST", "127.0.0.1"), int(
+            os.environ.get("PGPORT", "5432")
+        )
+        if not _check_tcp(host, port):
+            _skip_or_fail("PostgreSQL unavailable for relational native oracle")
+        import psycopg
+
+        conn: Any = psycopg.connect(
+            host=host,
+            port=port,
+            user=os.environ.get("PGUSER", "postgres"),
+            password=os.environ.get("PGPASSWORD", "postgres"),
+            dbname=os.environ.get("PGDATABASE", "postgres"),
+            autocommit=True,
+        )
+    else:
+        host, port = os.environ.get("MSSQL_HOST", "127.0.0.1"), int(
+            os.environ.get("MSSQL_PORT", "1433")
+        )
+        if not _check_tcp(host, port):
+            _skip_or_fail("SQL Server unavailable for relational native oracle")
+        import pymssql
+
+        conn = pymssql.connect(
+            server=host,
+            port=str(port),
+            user=os.environ.get("MSSQL_USER", "sa"),
+            password=os.environ.get("MSSQL_SA_PASSWORD", "SmplCache!StrongPass2026"),
+            database="tempdb",
+            autocommit=True,
+        )
+    a, b = "smpl_phase4_left", "smpl_phase4_right"
+    columns = ("id", "k", "g", "amount", "active")
+
+    def row(pk, key, active=1):
+        return dict(id=pk, k=key, g=pk % 2, amount=Decimal("7.1250"), active=active)
+
+    rows = {
+        a: {1: row(1, None), 2: row(2, 2), 3: row(3, 2)},
+        b: {1: row(1, 2), 2: row(2, 2)},
+    }
+    snapshot = lambda: {rel: list(table.values()) for rel, table in rows.items()}
+    conditions = [
+        f"o.k IN (SELECT w.k FROM {b} w WHERE w.active=1)",
+        f"o.k NOT IN (SELECT w.k FROM {b} w WHERE w.active=1)",
+        f"EXISTS (SELECT 1 FROM {b} w WHERE w.k=o.k AND w.active=1)",
+        f"NOT EXISTS (SELECT 1 FROM {b} w WHERE w.k=o.k AND w.active=1)",
+        f"EXISTS (SELECT 1 FROM {b} w WHERE w.active=1)",
+        f"NOT EXISTS (SELECT 1 FROM {b} w WHERE w.active=1)",
+    ]
+    queries: list[tuple[str, Any, Any, str]] = []
+    cte_sql = f"WITH paid AS (SELECT g, amount FROM {a} WHERE active=1) SELECT g, SUM(amount) FROM paid GROUP BY g"
+    cte_shape = parse_sql(cte_sql, dialect=dialect).shape
+    assert cte_shape is not None
+    queries.append(
+        (
+            cte_sql,
+            cte_shape,
+            AggregateCache.from_rows(cte_shape, list(rows[a].values())),
+            "aggregate",
+        )
+    )
+    for condition in conditions:
+        sql = f"SELECT o.g, SUM(o.amount) FROM {a} o WHERE {condition} GROUP BY o.g"
+        shape = parse_join_sql(sql, dialect=dialect).shape
+        assert shape is not None
+        queries.append((sql, shape, JoinCacheManager(shape, snapshot()), "membership"))
+    for operator in ("UNION ALL", "UNION", "INTERSECT", "EXCEPT"):
+        sql = f"SELECT k, amount FROM {a} {operator} SELECT k, amount FROM {b}"
+        set_shape = parse_set_sql(sql, dialect=dialect).shape
+        assert set_shape is not None
+        queries.append(
+            (sql, set_shape, SetCache.from_tables(set_shape, snapshot()), "set")
+        )
+    try:
+        with conn.cursor() as cur:
+            for rel in (a, b):
+                cur.execute(f"DROP TABLE IF EXISTS {rel}")
+                cur.execute(
+                    f"CREATE TABLE {rel} (id INT PRIMARY KEY, k INT, g INT, amount DECIMAL(18,4), active INT)"
+                )
+                for value in rows[rel].values():
+                    cur.execute(
+                        f"INSERT INTO {rel} VALUES (%s,%s,%s,%s,%s)",
+                        tuple(value[c] for c in columns),
+                    )
+
+            def check():
+                for sql, shape, cache, kind in queries:
+                    cur.execute(sql)
+                    result = cur.fetchall()
+                    expected = (
+                        dict(Counter(tuple(r) for r in result))
+                        if kind == "set"
+                        else {
+                            (NULL_GROUP_KEY if g is None else g): value
+                            for g, value in result
+                        }
+                    )
+                    actual = (
+                        cache.cache.values if kind == "membership" else cache.values
+                    )
+                    assert actual == expected, sql
+
+            check()
+            stream = [
+                (b, 1, None),
+                (b, 2, None),
+                (b, 4, row(4, None)),
+                (a, 2, row(2, 5)),
+                (b, 4, row(4, 5)),
+                (b, 5, row(5, 5)),
+                (b, 4, None),
+                (b, 5, row(5, 5, 0)),
+                (a, 1, None),
+            ]
+            for index, (rel, pk, new) in enumerate(stream):
+                old = rows[rel].pop(pk, {})
+                cur.execute(f"DELETE FROM {rel} WHERE id=%s", (pk,))
+                if new is not None:
+                    rows[rel][pk] = new
+                    cur.execute(
+                        f"INSERT INTO {rel} VALUES (%s,%s,%s,%s,%s)",
+                        tuple(new[c] for c in columns),
+                    )
+                event = WriteEvent(
+                    rel, old=old, new=new or {}, event_id=f"phase4-{index}"
+                )
+                for _, shape, cache, kind in queries:
+                    decision = (
+                        process_event(shape, cache, event)
+                        if kind == "aggregate"
+                        else cache.process(event)
+                    )
+                    assert decision.kind in (
+                        DecisionKind.PRESERVE,
+                        DecisionKind.REPAIR,
+                    ), decision.reason
+                check()
+    finally:
+        try:
+            with conn.cursor() as cur:
+                for rel in (a, b):
+                    cur.execute(f"DROP TABLE IF EXISTS {rel}")
+        finally:
+            conn.close()

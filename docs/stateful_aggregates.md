@@ -116,3 +116,11 @@ execution are recorded in the phase PR; none of these are exhaustive claims.
 
 Database ordering references: [PostgreSQL ORDER BY](https://www.postgresql.org/docs/current/queries-order.html)
 and [SQL Server ORDER BY](https://learn.microsoft.com/en-us/sql/t-sql/queries/select-order-by-clause-transact-sql?view=sql-server-ver17).
+
+### Reviewed cold-rebuild boundary
+
+Cold DISTINCT and top-k rebuilds preserve source logical types before applying
+exact-value admission. Floats and ambiguous mixed source types are refused rather
+than converted into admitted Decimal or text values. Retained Boolean type evidence
+supports typed row predicates on SQLite as well as DuckDB. A top-k rebuild clears
+its old result before source fetching, so a failed preflight leaves it invalidated.

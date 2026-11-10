@@ -60,9 +60,13 @@ invent row effects for missing WAL. A dedicated replication origin excludes
 SmplCache control transactions from its own feed, preventing a publication
 feedback loop. Only the control connection may use that origin.
 
-The admitted source tables are persistent ordinary tables with primary keys,
+The admitted source tables are persistent ordinary tables with nondeferrable primary keys,
 `REPLICA IDENTITY FULL`, no inheritance, RLS or generated columns, and the checked integer,
-finite NUMERIC, Boolean, or binary-collated text/varchar types. Relation names
+finite NUMERIC, Boolean, or binary-collated text/varchar types. Text columns
+use the built-in `pg_catalog."C"`/`"POSIX"` collation identities, not an arbitrary
+collation with the same name. PostgreSQL `AVG` stays at origin because its NUMERIC
+division/rounding contract is not reproduced by ambient Python Decimal division.
+This restriction also applies to join averages. Relation names
 must be explicitly schema-qualified. The existing SQL/operator refusal
 boundaries still apply. Context parameters are bound before any cache seed.
 
@@ -144,7 +148,10 @@ HTTP authentication service or automatically proxy origin queries.
 The default limits are 8 MiB encoded control state, 100,000 wire nodes, depth 40,
 128 outputs, 10,000 incoming row events and 128 retained transaction receipts.
 The exact typed codec rejects unsupported/nonfinite values, duplicate keys and
-corrupt digests. Limits include outputs **and** auxiliary/snapshot/receipt state.
+corrupt digests. Decimal values, including aggregate outputs and auxiliary sums,
+must fit PostgreSQL NUMERIC's 131,072 integer digits and 16,383 fractional digits;
+an overflow refuses publication without acknowledging its transaction.
+Limits include outputs **and** auxiliary/snapshot/receipt state.
 Redis retains one generation per namespace, with an expiry; configure a bounded
 Redis `maxmemory` and a bounded number of namespaces. Run workers with an OS or
 container memory limit; a worker death is a recovery event, never permission to
@@ -156,6 +163,14 @@ publishing old transactions from a backlog never refreshes it. Expired ownership
 `max_lag_ms`, backpressure, schema drift and unknown source effects force origin.
 Large transactions are refused before transfer/decoding when their encoded WAL
 payload exceeds the byte limit. Disk-full/commit failures produce no ack.
+
+Each native peek is bounded by a captured flushed WAL frontier. After an empty
+peek, an idle generation can durably advance unchanged outputs and snapshots to
+that verified frontier before source acknowledgement. This prevents filtered
+control traffic from pinning a slot forever; transactions still open at the
+frontier remain eligible when they later commit. Idle publication/heartbeats are
+batched (at most five seconds apart by default), and lease renewal runs every ten
+seconds, avoiding a publication loop on the worker's own control writes.
 
 `Authority.incident()` emits bounded identity hashes, counters, status, reason,
 lag, lease state and encoded size without source rows, user claims or credentials.

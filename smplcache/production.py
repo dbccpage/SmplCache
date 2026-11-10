@@ -94,6 +94,15 @@ def postgres_incarnation(conn: Any) -> str:
     return ":".join(row)
 
 
+def _postgres_decimal(value: Decimal) -> None:
+    require(value.is_finite(), "nonfinite_decimal")
+    require(
+        (value.is_zero() or value.adjusted() < 131072)
+        and int(value.as_tuple().exponent) >= -16383,
+        "postgres_numeric_range_exceeded",
+    )
+
+
 def encode(value: Any, limits: Limits = Limits()) -> str:
     """Exact bounded wire codec, with no pickle, coercion or repr fallback."""
     count = 0
@@ -107,7 +116,7 @@ def encode(value: Any, limits: Limits = Limits()) -> str:
         if item is None or type(item) in (bool, int, str):
             return [type(item).__name__, item]
         if isinstance(item, Decimal):
-            require(item.is_finite(), "nonfinite_decimal")
+            _postgres_decimal(item)
             return ["decimal", str(item)]
         if isinstance(item, (tuple, list)):
             return [
@@ -162,7 +171,7 @@ def decode(blob: str, limits: Limits = Limits()) -> Any:
                 result = Decimal(value)
             except Exception as exc:
                 raise ProductionError("invalid_decimal") from exc
-            require(result.is_finite(), "nonfinite_decimal")
+            _postgres_decimal(result)
             return result
         require(type(value) is list, "invalid_sequence")
         if tag in ("list", "tuple"):

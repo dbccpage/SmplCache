@@ -273,6 +273,7 @@ def test_production_native_dml_effects(operation):
         "truncate",
         "schema_change",
         "drop_readd_column",
+        "deferred_primary_key",
         "partition",
         "inheritance",
         "rls",
@@ -290,6 +291,10 @@ def test_production_unobserved_effects_gate_reads(operation):
             with s["conn"].transaction():
                 s["conn"].execute(f"ALTER TABLE {table} DROP COLUMN amount")
                 s["conn"].execute(f"ALTER TABLE {table} ADD COLUMN amount NUMERIC")
+        elif operation == "deferred_primary_key":
+            s["conn"].execute(
+                f"ALTER TABLE {table} DROP CONSTRAINT items_pkey, ADD PRIMARY KEY(id) DEFERRABLE INITIALLY DEFERRED"
+            )
         elif operation == "partition":
             s["conn"].execute(
                 f'CREATE TABLE "{s["schema"]}".parent (LIKE {table} INCLUDING ALL) PARTITION BY RANGE(id)'
@@ -541,6 +546,117 @@ def test_production_native_external_slot_advance_gates_reads():
         with pytest.raises(ProductionError, match="source_offset_gap"):
             s["worker"].poll()
         assert s["authority"].view()[0]["status"] == "blocked"
+
+
+def test_production_native_idle_wal_advances_without_losing_open_transaction():
+    import psycopg
+    from smplcache.debezium import parse_postgres_lsn
+
+    with native(limits=replace(Limits(), max_lag_ms=3000)) as s:
+        initial = s["authority"].view()[0]["manifest"]
+        with psycopg.connect(s["dsn"]) as pending:
+            pending.execute(f'UPDATE "{s["schema"]}".items SET amount=amount+29')
+            # The row transaction is still uncommitted. Only control WAL and
+            # earlier eligible commits may be acknowledged by these idle peeks.
+            for _ in range(2):
+                before = s["authority"].view()[0]["manifest"]["offset"]
+                time.sleep(1.05)
+                s["authority"].renew(s["publisher"].lease)
+                assert not s["worker"].poll()
+                current = s["authority"].view()[0]["manifest"]
+                assert current["offset"] > before
+                assert current["outputs"] == initial["outputs"]
+                confirmed = (
+                    s["conn"]
+                    .execute(
+                        "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=%s",
+                        (s["slot"],),
+                    )
+                    .fetchone()[0]
+                )
+                assert parse_postgres_lsn(confirmed) == current["offset"]
+            pending.commit()
+        catch_up(s)
+        assert_oracle(s)
+        assert s["authority"].view()[0]["manifest"]["outputs"]["tenant-1"]["value"] == {
+            (): Decimal(39)
+        }
+
+
+def test_production_native_builtin_collation_identity_required():
+    with native() as s:
+        s["conn"].execute(
+            f'CREATE COLLATION "{s["schema"]}"."C" (provider=icu, locale=\'und-u-ks-level2\', deterministic=false)'
+        )
+        assert (
+            s["conn"]
+            .execute(f'SELECT \'a\' COLLATE "{s["schema"]}"."C" = \'A\'')
+            .fetchone()[0]
+        )
+        s["conn"].execute(
+            f'ALTER TABLE "{s["schema"]}".items ADD COLUMN label TEXT COLLATE "{s["schema"]}"."C"'
+        )
+        with pytest.raises(ProductionError, match="source_collation_unverified"):
+            s["source"].inspect()
+        assert not s["reader"].read("tenant-1", grant(s)).hit
+        s["conn"].execute(
+            f'ALTER TABLE "{s["schema"]}".items ALTER COLUMN label TYPE TEXT COLLATE pg_catalog."C"'
+        )
+        # The actual built-in binary collation remains admitted.
+        s["source"].inspect()
+
+
+def test_production_native_avg_origin_required():
+    from decimal import localcontext
+
+    with native() as s:
+        origin = (
+            s["conn"]
+            .execute("SELECT AVG(n) FROM (VALUES(1::numeric),(0),(0)) x(n)")
+            .fetchone()[0]
+        )
+        with localcontext() as context:
+            context.prec = 28
+            assert origin != Decimal(1) / Decimal(3)
+        parsed = parse_sql(f'SELECT AVG(amount) FROM {s["schema"]}.items')
+        assert parsed.is_supported
+        with pytest.raises(
+            ProductionError, match="postgres_avg_rounding_profile_unverified"
+        ):
+            Binding("average", parsed.shape, s["contexts"][0])
+
+
+def test_production_native_numeric_sum_overflow_refuses_without_ack():
+    import psycopg
+
+    with native() as s:
+        before = s["authority"].view()[0]["manifest"]
+        s["conn"].execute(
+            f'UPDATE "{s["schema"]}".items SET tenant_id=1, amount=(\'9\' || repeat(\'0\',131071) || \'.1\')::numeric'
+        )
+        with pytest.raises(psycopg.errors.NumericValueOutOfRange):
+            s["conn"].execute(f'SELECT SUM(amount) FROM "{s["schema"]}".items')
+        confirmed_before = (
+            s["conn"]
+            .execute(
+                "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=%s",
+                (s["slot"],),
+            )
+            .fetchone()[0]
+        )
+        with pytest.raises(ProductionError, match="postgres_numeric_range_exceeded"):
+            s["worker"].poll()
+        assert s["authority"].view()[0]["manifest"] == before
+        assert (
+            s["conn"]
+            .execute(
+                "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=%s",
+                (s["slot"],),
+            )
+            .fetchone()[0]
+            == confirmed_before
+        )
+        assert not s["reader"].read("tenant-1", grant(s)).hit
 
 
 def test_production_redis_cluster_failover_and_stale_copy():

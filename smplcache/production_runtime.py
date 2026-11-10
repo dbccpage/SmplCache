@@ -51,6 +51,11 @@ class Binding:
             type(self.key) is str and 0 < len(self.key) <= 256, "invalid_binding_key"
         )
         require(isinstance(self.context, ReadContext), "trusted_context_required")
+        require(
+            not isinstance(self.shape, (QueryShape, MultiTableJoinShape))
+            or self.shape.agg_fn != "avg",
+            "postgres_avg_rounding_profile_unverified",
+        )
         if isinstance(self.shape, QueryShape):
             require(
                 self.shape.is_supported
@@ -295,6 +300,37 @@ class RuntimeCatalog:
             snapshot=snapshots,
             receipts=[{"reason": "aligned_snapshot", "offset": offset}],
             bootstrap=True,
+        )
+
+    def advance_idle(
+        self,
+        publisher: Publisher,
+        offset: int,
+        previous_offset: int,
+        acknowledge: Callable[[int], None],
+    ) -> dict[str, Any]:
+        """Publish unchanged state at a source-verified empty-WAL frontier."""
+        require(
+            publisher.identity.queries == self.fingerprint, "query_catalog_mismatch"
+        )
+        require(
+            publisher.identity.binary == binary_fingerprint(), "binary_version_mismatch"
+        )
+        doc, _ = publisher.authority.view()
+        current = doc["manifest"]
+        require(current is not None, "aligned_snapshot_required")
+        return publisher.publish(
+            acknowledge=acknowledge,
+            expected_generation=doc["generation"],
+            previous_offset=previous_offset,
+            offset=offset,
+            transaction_id=f"idle:{offset}",
+            payload_hash=digest(
+                ["verified_empty_native_peek", previous_offset, offset]
+            ),
+            outputs=current["outputs"],
+            snapshot=current["snapshot"],
+            receipts=[{"reason": "verified_empty_native_peek", "offset": offset}],
         )
 
     def apply(

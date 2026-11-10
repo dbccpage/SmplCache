@@ -40,6 +40,22 @@ def catalog():
     )
 
 
+@pytest.mark.parametrize("joined", [False, True])
+def test_postgres_average_requires_an_explicit_division_profile(joined):
+    parsed = (
+        parse_join_sql(
+            "SELECT AVG(o.amount) FROM public.items o JOIN public.labels l ON o.tenant_id=l.id"
+        )
+        if joined
+        else parse_sql("SELECT AVG(amount) FROM public.items")
+    )
+    assert parsed.is_supported
+    with pytest.raises(
+        ProductionError, match="postgres_avg_rounding_profile_unverified"
+    ):
+        Binding("average", parsed.shape, ReadContext({}, source_id="pg"))
+
+
 def setup(path, cat=None):
     cat = cat or catalog()
     identity = Identity(
@@ -105,6 +121,33 @@ def test_multi_context_transaction_and_reconstruction(tmp_path):
         lambda _: None,
     )
     assert values(restarted) == {"tenant-1": {(): None}, "tenant-2": {(): None}}
+
+
+def test_idle_frontier_preserves_state_and_publishes_before_ack(tmp_path):
+    cat, p = setup(tmp_path / "idle.db")
+    cat.bootstrap(p, {"public.items": []}, 10, lambda _: None)
+    old = p.recover()
+
+    def ack(offset):
+        durable = p.recover()
+        assert durable["offset"] == offset
+        assert durable["outputs"] == old["outputs"]
+        assert durable["snapshot"] == old["snapshot"]
+
+    cat.advance_idle(p, 20, 10, ack)
+    with pytest.raises(ProductionError, match="source_gap_or_reorder"):
+        cat.advance_idle(p, 30, 10, lambda _: pytest.fail("gap acknowledged"))
+    cat.apply(
+        p,
+        {
+            "xid": 30,
+            "change": [change("insert", new={"id": 1, "tenant_id": 1, "amount": 7})],
+        },
+        30,
+        20,
+        lambda _: None,
+    )
+    assert values(p)["tenant-1"] == {(): 7}
 
 
 def test_second_output_failure_leaves_first_output_unpublished(tmp_path, monkeypatch):

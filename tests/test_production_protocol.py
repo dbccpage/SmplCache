@@ -100,6 +100,16 @@ def test_exact_bounded_codec_and_rejection():
         encode("x" * 100, replace(Limits(), max_bytes=10))
 
 
+@pytest.mark.parametrize("value", ["1e131072", "-1e131072", "1e-16384"])
+def test_postgres_numeric_wire_range_is_enforced_in_both_directions(value):
+    with pytest.raises(ProductionError, match="postgres_numeric_range_exceeded"):
+        encode(Decimal(value))
+    with pytest.raises(ProductionError, match="postgres_numeric_range_exceeded"):
+        decode(json.dumps(["decimal", value]))
+    for admitted in (Decimal("9e131071"), Decimal("1e-16383")):
+        assert decode(encode(admitted)) == admitted
+
+
 def test_complete_generation_and_read_isolation(stack):
     authority, _, _, _, _, publisher = stack
     acks = []

@@ -10,6 +10,7 @@ No hand-built fallback CDC is substituted for a missing native change stream.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from decimal import Decimal
 import json
 import re
@@ -31,6 +32,13 @@ from smplcache.production import (
     require,
 )
 from smplcache.production_runtime import RuntimeCatalog, lsn_text
+
+
+@dataclass(frozen=True)
+class IdleBoundary:
+    """No admitted transactions were found through this flushed native LSN."""
+
+    offset: int
 
 
 class PostgresSource:
@@ -113,11 +121,23 @@ class PostgresSource:
                 "inherited_table_origin_required",
             )
             cols = conn.execute(
-                "SELECT a.attname, t.typname, a.atttypmod, a.attnotnull, a.attgenerated, coalesce(c.collname, ''), a.attnum, t.oid::bigint FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid LEFT JOIN pg_collation c ON c.oid=a.attcollation WHERE a.attrelid=%s AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum",
+                "SELECT a.attname, t.typname, a.atttypmod, a.attnotnull, a.attgenerated, coalesce(c.collname, ''), a.attnum, t.oid::bigint, a.attcollation::bigint, coalesce(c.oid IN ('pg_catalog.\"C\"'::regcollation, 'pg_catalog.\"POSIX\"'::regcollation), false), c.collversion FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid LEFT JOIN pg_collation c ON c.oid=a.attcollation WHERE a.attrelid=%s AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum",
                 (row[0],),
             ).fetchall()
             require(bool(cols), "source_columns_required")
-            for name, typ, _, _, generated, collation, _, type_oid in cols:
+            for (
+                name,
+                typ,
+                _,
+                _,
+                generated,
+                _,
+                _,
+                type_oid,
+                _,
+                binary_collation,
+                _,
+            ) in cols:
                 require(
                     bool(re.fullmatch(r"[a-z_][a-z0-9_]*", name)),
                     "source_column_identifier_unverified",
@@ -133,16 +153,20 @@ class PostgresSource:
                     "source_type_unverified",
                 )
                 require(
-                    typ not in ("text", "varchar") or collation in ("C", "POSIX"),
+                    typ not in ("text", "varchar") or binary_collation,
                     "source_collation_unverified",
                 )
             constraints = conn.execute(
-                "SELECT contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=%s ORDER BY contype, oid",
+                "SELECT contype, pg_get_constraintdef(oid), condeferrable FROM pg_constraint WHERE conrelid=%s ORDER BY contype, oid",
                 (row[0],),
             ).fetchall()
             require(
-                any(kind == "p" for kind, _ in constraints),
+                any(kind == "p" for kind, _, _ in constraints),
                 "source_primary_key_required",
+            )
+            require(
+                all(not deferred for kind, _, deferred in constraints if kind == "p"),
+                "deferred_primary_key_origin_required",
             )
             primary_key = conn.execute(
                 "SELECT a.attname FROM pg_index i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum, ord) JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum WHERE i.indrelid=%s AND i.indisprimary ORDER BY k.ord",
@@ -295,9 +319,12 @@ class PostgresSource:
 
     def peek(
         self, identity: Identity, durable_offset: int
-    ) -> tuple[dict[str, Any], int] | None:
+    ) -> tuple[dict[str, Any], int] | IdleBoundary:
         self.health(identity, durable_offset)
         with self.connection(autocommit=True) as conn:
+            frontier = conn.execute(
+                "SELECT pg_current_wal_flush_lsn()::text"
+            ).fetchone()[0]
             origin = conn.execute(
                 "SELECT roident::text FROM pg_replication_origin WHERE roname='smplcache_control_v1_' || (SELECT oid::text FROM pg_database WHERE datname=current_database())"
             ).fetchone()
@@ -305,16 +332,20 @@ class PostgresSource:
             # Server-side byte cap prevents an oversized transaction from being
             # transferred/decoded in the worker. It is refused without an ack.
             row = conn.execute(
-                "SELECT lsn::text, CASE WHEN octet_length(data) <= %s THEN data ELSE NULL END, octet_length(data) FROM pg_logical_slot_peek_changes(%s, NULL, 1, 'format-version', '1', 'include-lsn', 'true', 'include-xids', 'true', 'include-types', 'true', 'filter-origins', %s, 'add-tables', %s) LIMIT 1",
+                "SELECT lsn::text, CASE WHEN octet_length(data) <= %s THEN data ELSE NULL END, octet_length(data) FROM pg_logical_slot_peek_changes(%s, %s::pg_lsn, 1, 'format-version', '1', 'include-lsn', 'true', 'include-xids', 'true', 'include-types', 'true', 'filter-origins', %s, 'add-tables', %s) LIMIT 1",
                 (
                     self.limits.max_bytes,
                     self.slot,
+                    frontier,
                     origin[0],
                     ",".join(sorted(self.relations)),
                 ),
             ).fetchone()
             if row is None:
-                return None
+                boundary = parse_postgres_lsn(frontier)
+                if boundary is None:
+                    raise ProductionError("native_idle_lsn_required")
+                return IdleBoundary(boundary)
             require(row[1] is not None, "transaction_bytes_limit")
             payload = json.loads(
                 row[1],
@@ -439,9 +470,34 @@ class PostgresWorker:
         previous = doc["manifest"]["offset"]
         try:
             batch = self.source.peek(p.identity, previous)
-            if batch is None:
-                p.authority.caught_up(p.lease, doc["generation"], previous, observed_at)
-                p.mirror.put(doc["manifest"])
+            if isinstance(batch, IdleBoundary):
+                # Batch idle metadata writes so the worker does not continuously
+                # chase its own control WAL. Every acknowledged frontier was
+                # verified by a bounded, exhausted native peek first.
+                interval = max(
+                    1,
+                    min(
+                        5000,
+                        p.authority.limits.max_lag_ms // 3,
+                        p.mirror.ttl * 1000 // 3,
+                    ),
+                )
+                if observed_at - doc["updated"] >= interval:
+                    if batch.offset > previous:
+                        self.catalog.advance_idle(
+                            p,
+                            batch.offset,
+                            previous,
+                            lambda lsn: self.source.acknowledge(
+                                p.authority, p.identity, lsn
+                            ),
+                        )
+                        doc, _ = p.authority.view()
+                        previous = batch.offset
+                    p.authority.caught_up(
+                        p.lease, doc["generation"], previous, observed_at
+                    )
+                    p.mirror.put(doc["manifest"])
                 return False
             payload, offset = batch
             # Crash/restart can return the last committed transaction again.
@@ -466,7 +522,10 @@ class PostgresWorker:
 
     def run(self, stop: Callable[[], bool], *, poll_seconds: float = 0.1) -> None:
         require(0.01 <= poll_seconds <= 5, "invalid_poll_interval")
+        renew_at = 0.0
         while not stop():
-            self.publisher.authority.renew(self.publisher.lease)
+            if time.monotonic() >= renew_at:
+                self.publisher.authority.renew(self.publisher.lease)
+                renew_at = time.monotonic() + 10
             if not self.poll():
                 time.sleep(poll_seconds)

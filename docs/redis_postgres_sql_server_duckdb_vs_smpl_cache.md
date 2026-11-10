@@ -1,5 +1,10 @@
 # Redis, PostgreSQL, SQL Server, Caching Proxies, and DuckDB vs. SmplCache: Certified Boundary Repair, Topological Auditing, and the 30–180 Day Roadmap to $350K ARR (2027)
 
+> Historical architecture/commercial proposal retained for provenance. Its
+> superiority, performance and roadmap language is not validated current behavior.
+> Use the [current sourced comparison](current_comparison.md),
+> [executable SQL matrix](sql_coverage.md) and [open release gates](production_release_gates.md).
+
 > **Status:** Architecture Comparison, Codebase Audit, and 30–180 Day Commercial Execution Plan
 > **Reference Baseline:** [`sql_server_vs_smpl_cache.md`](file:///C:/Users/a343o/source/repos/anomalon/_ooutwire/product_backlog/simplex_cosmos/smplx_000_simplex_cosmos/sql_server_vs_smpl_cache.md)
 > **Active Repository:** [`c:/Users/a343o/source/repos/smplcache/smplcache`](file:///c:/Users/a343o/source/repos/smplcache/smplcache) (`v0.1.0`, Proprietary (All Rights Reserved))

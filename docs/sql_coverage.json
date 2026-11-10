@@ -1,0 +1,1366 @@
+{
+  "version": 1,
+  "evidence": {
+    "additive": {
+      "nodeid": "tests/test_oracle_props.py::test_oracle_soundness",
+      "kind": "property",
+      "examples": 10000,
+      "variants": 1,
+      "scope": "Original single-table comparison/conjunction aggregate streams against SQLite; bounded generated values."
+    },
+    "dependencies": {
+      "nodeid": "tests/test_oracle_props.py::test_extractor_soundness",
+      "kind": "property",
+      "examples": 10000,
+      "variants": 1,
+      "scope": "Referenced-column dependency soundness, including projection-only SELECT."
+    },
+    "evidence": {
+      "nodeid": "tests/test_oracle_props.py::test_evidence_necessity",
+      "kind": "property",
+      "examples": 10000,
+      "variants": 1,
+      "scope": "Missing before/after evidence for row INSERT/UPDATE/DELETE."
+    },
+    "join": {
+      "nodeid": "tests/test_join_oracle_props.py::test_join_stream_soundness_against_multi_table_oracle",
+      "kind": "property",
+      "examples": 1000,
+      "variants": 1,
+      "scope": "Declared-key INNER/LEFT JOIN streams, not arbitrary joins."
+    },
+    "extrema": {
+      "nodeid": "tests/test_substrate_cold_rebuild.py::test_substrate_hypothesis_shared_join_pool_savepoints_and_extremum_window_exhaustion",
+      "kind": "property",
+      "examples": 25,
+      "variants": 2,
+      "scope": "Existing SQLite/DuckDB extremum-window exhaustion and reconstruction campaign; not a new 1,000-example operator campaign."
+    },
+    "predicates": {
+      "nodeid": "tests/test_predicate_expansion.py::test_operator_stream_oracle",
+      "kind": "property",
+      "examples": 1000,
+      "variants": 24,
+      "scope": "17 predicate and 7 conditional/FILTER variants over bounded integer/NULL streams; no all-Decimal-backend proof."
+    },
+    "native_predicates": {
+      "nodeid": "tests/test_live_containers.py::test_live_row_local_predicates_and_conditional_aggregates",
+      "kind": "native",
+      "examples": 0,
+      "variants": 2,
+      "scope": "Selected native PostgreSQL C and SQL Server NVARCHAR BIN2 cases; executed only by the strict live-service gate."
+    },
+    "context": {
+      "nodeid": "tests/test_tenant_context.py::test_context_partition_stream_oracle",
+      "kind": "property",
+      "examples": 1000,
+      "variants": 13,
+      "scope": "Supplied policy/session/JWT context variants, interleaved tenant moves and duplicate replay, bounded SQLite oracle."
+    },
+    "native_context": {
+      "nodeid": "tests/test_live_containers.py::test_live_context_partitions_and_session_values",
+      "kind": "native",
+      "examples": 0,
+      "variants": 2,
+      "scope": "Selected PostgreSQL RLS and PostgreSQL/SQL Server session values, not automatic policy discovery."
+    },
+    "stateful": {
+      "nodeid": "tests/test_stateful_aggregates.py::test_stateful_aggregate_stream_oracle",
+      "kind": "property",
+      "examples": 1000,
+      "variants": 10,
+      "scope": "HAVING and COUNT DISTINCT variants with bounded integer/NULL/text SQLite profiles and checkpoints."
+    },
+    "topk": {
+      "nodeid": "tests/test_topk.py::test_topk_stream_oracle",
+      "kind": "property",
+      "examples": 1000,
+      "variants": 8,
+      "scope": "Total-order/null-order variants, bounded retained prefix and refill refusal."
+    },
+    "native_stateful": {
+      "nodeid": "tests/test_live_containers.py::test_live_stateful_aggregate_and_topk_streams",
+      "kind": "native",
+      "examples": 0,
+      "variants": 2,
+      "scope": "Selected native stateful aggregate and top-k transitions."
+    },
+    "cte": {
+      "nodeid": "tests/test_cte_rewrites.py::test_cte_stream_oracle",
+      "kind": "property",
+      "examples": 1000,
+      "variants": 3,
+      "scope": "Original single-use CTE pipeline SQL versus incremental result."
+    },
+    "membership": {
+      "nodeid": "tests/test_membership.py::test_membership_stream_oracle",
+      "kind": "property",
+      "examples": 1000,
+      "variants": 9,
+      "scope": "Two-table interleaved membership/witness counts, NULL poison, anti-joins and projected bags."
+    },
+    "sets": {
+      "nodeid": "tests/test_setops.py::test_setop_stream_oracle",
+      "kind": "property",
+      "examples": 1000,
+      "variants": 8,
+      "scope": "Four set operators with same-table and separate-table branches."
+    },
+    "set_cancellation": {
+      "nodeid": "tests/test_setops.py::test_setop_near_cancellation_oracle",
+      "kind": "property",
+      "examples": 1000,
+      "variants": 4,
+      "scope": "Duplicate-heavy branch cancellation and zero crossings."
+    },
+    "native_relational": {
+      "nodeid": "tests/test_live_containers.py::test_live_cte_membership_and_set_streams",
+      "kind": "native",
+      "examples": 0,
+      "variants": 2,
+      "scope": "Selected native CTE, membership, Decimal and set transitions."
+    },
+    "windows": {
+      "nodeid": "tests/test_windows_recursion.py::test_window_partition_stream_oracle",
+      "kind": "property",
+      "examples": 1000,
+      "variants": 9,
+      "scope": "Original SQLite window SQL; unaffected-partition preservation and affected-partition invalidation only."
+    },
+    "recursive": {
+      "nodeid": "tests/test_windows_recursion.py::test_recursive_admission_always_rereads",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 3,
+      "scope": "Bounded syntax in PostgreSQL/T-SQL/SQLite and unconditional recursive_cte_reread decisions."
+    },
+    "recursive_oracle": {
+      "nodeid": "tests/test_windows_recursion.py::test_recursive_original_sql_reread_oracle",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 1,
+      "scope": "Original bounded recursive SQL in SQLite; no recursion repair or termination proof."
+    },
+    "native_windows": {
+      "nodeid": "tests/test_live_containers.py::test_live_window_partition_invalidation_and_recursive_reread",
+      "kind": "native",
+      "examples": 0,
+      "variants": 2,
+      "scope": "Selected native window invalidation and recursive reread cases."
+    },
+    "cdc_fallback": {
+      "nodeid": "tests/test_cdc_store_integration.py::test_hypothesis_join_and_extremum_completeness_and_deep_json_guards",
+      "kind": "property",
+      "examples": 80,
+      "variants": 1,
+      "scope": "Completeness/NULL/type guards and same/unrelated-relation TRUNCATE, not a general native DML compatibility campaign."
+    },
+    "refusal_corpus": {
+      "nodeid": "tests/regressions/test_fail_open_rows.py::test_must_reject_corpus",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 1,
+      "scope": "Must-reject SQL corpus through extraction and CDC evidence admission; bounded negative fixtures, not exhaustive SQL classification."
+    },
+    "cold_literal": {
+      "nodeid": "tests/regressions/test_phase1_rebuild_boundaries.py::test_sqlite_conditional_literal_rebuild_preserves_exact_decimal",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 1,
+      "scope": "High-precision conditional literal survives SQLite cold reconstruction exactly."
+    },
+    "cold_predicates": {
+      "nodeid": "tests/regressions/test_phase1_rebuild_boundaries.py::test_cold_rebuild_refuses_implicit_predicate_coercion",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 5,
+      "scope": "Typed cold-rebuild refusal for IN, BETWEEN, NOT and OR; SQLite plus the declared DuckDB IN case."
+    },
+    "cold_storage": {
+      "nodeid": "tests/regressions/test_phase1_rebuild_boundaries.py::test_substrate_refuses_decimal_source_rounding_before_seed",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 2,
+      "scope": "SQLite/DuckDB seeding refuses Decimal values outside the backend storage profile before rounding."
+    },
+    "cold_sum": {
+      "nodeid": "tests/regressions/test_phase1_rebuild_boundaries.py::test_sqlite_group_sum_does_not_round_at_active_decimal_precision",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 1,
+      "scope": "SQLite custom sum preserves a small contribution beyond the active Decimal precision."
+    },
+    "cold_extrema": {
+      "nodeid": "tests/regressions/test_phase1_rebuild_boundaries.py::test_filtered_extremum_rebuild_refuses_mixed_predicate_types",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 4,
+      "scope": "SQLite/DuckDB MIN/MAX cold reconstruction refuses mixed predicate types and leaves invalid state."
+    },
+    "cold_boolean": {
+      "nodeid": "tests/regressions/test_cold_boolean_reconstruction.py::test_cold_reconstruction_preserves_boolean_predicate_evidence",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 4,
+      "scope": "SQLite/DuckDB boolean IN and CASE reconstruction retains verified boolean identity."
+    },
+    "cold_boolean_refusal": {
+      "nodeid": "tests/regressions/test_cold_boolean_reconstruction.py::test_boolean_reconstruction_does_not_coerce_integer_evidence",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 4,
+      "scope": "Numeric and mixed boolean/integer seed evidence cannot be relabeled as boolean."
+    },
+    "context_key_guard": {
+      "nodeid": "tests/regressions/test_phase2_context_guards.py::test_contextless_shape_cannot_alias_a_scoped_key",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 2,
+      "scope": "In-memory and Redis adapters reject unscoped query names impersonating scoped cache keys."
+    },
+    "context_cast_guard": {
+      "nodeid": "tests/regressions/test_phase2_context_guards.py::test_jwt_cast_modifiers_are_not_discarded",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 2,
+      "scope": "JSON/JSONB type modifiers cannot disappear into trusted JWT context rewriting."
+    },
+    "cold_context_guard": {
+      "nodeid": "tests/regressions/test_phase2_context_guards.py::test_cold_context_requires_binding_before_reading_rows",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 1,
+      "scope": "Unbound context fails before the cold aggregate row read."
+    },
+    "cold_stateful_refusal": {
+      "nodeid": "tests/regressions/test_stateful_cold_types.py::test_cold_stateful_rebuild_refuses_float_evidence",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 4,
+      "scope": "DISTINCT/top-k cold reconstruction refuses unsupported floats on SQLite and DuckDB."
+    },
+    "cold_stateful_boolean": {
+      "nodeid": "tests/regressions/test_stateful_cold_types.py::test_cold_stateful_rebuild_retains_boolean_predicate",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 4,
+      "scope": "DISTINCT/top-k retain verified boolean predicate types through both substrates."
+    },
+    "cold_topk_invalidation": {
+      "nodeid": "tests/regressions/test_stateful_cold_types.py::test_topk_type_preflight_failure_clears_existing_result",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 2,
+      "scope": "A failed top-k type preflight clears stale cached results on both substrates."
+    },
+    "cold_relational_refusal": {
+      "nodeid": "tests/regressions/test_relational_cold_types.py::test_relational_cold_refuses_float_source_evidence",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 4,
+      "scope": "Membership/set cold snapshots refuse floats and invalidate stale results on both substrates."
+    },
+    "cold_relational_boolean": {
+      "nodeid": "tests/regressions/test_relational_cold_types.py::test_relational_cold_retains_boolean_predicates",
+      "kind": "unit",
+      "examples": 0,
+      "variants": 4,
+      "scope": "Membership/set cold snapshots preserve verified boolean predicates on both substrates."
+    }
+  },
+  "features": [
+    {
+      "id": "additive",
+      "feature": "SUM / COUNT / COUNT(*) / AVG / GROUP BY",
+      "phase": 0,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "One aggregate; typed column/literal comparisons and AND.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Complete row images and group statistics required. AVG division uses Decimal context. Numeric/backend limits remain part of the contract.",
+      "contract": "docs/row_local_predicates.md",
+      "evidence": [
+        "additive",
+        "evidence",
+        "cold_sum",
+        "cold_storage"
+      ],
+      "reasons": [
+        {
+          "code": "missing_evidence_for_repair",
+          "source": "smplcache/smplcache.py"
+        },
+        {
+          "code": "substrate_decimal_not_exactly_representable",
+          "source": "smplcache/substrate.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT g, SUM(amount) FROM orders WHERE x >= 1 GROUP BY g",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT g, SUM(amount) FROM orders WHERE x >= 1 GROUP BY g",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(amount), COUNT(*) FROM orders",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "MultipleAggregates"
+        }
+      ]
+    },
+    {
+      "id": "projection",
+      "feature": "Projection-only SELECT",
+      "phase": 0,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Single-table column projection.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": false,
+      "invalidate": true,
+      "limits": "Affected results require a source reread; no in-place row-bag repair through AggregateCache.",
+      "contract": "docs/row_local_predicates.md",
+      "evidence": [
+        "dependencies"
+      ],
+      "reasons": [
+        {
+          "code": "shape_intersected",
+          "source": "smplcache/smplcache.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT id, amount FROM orders WHERE x = 1",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT id, amount FROM orders WHERE x = 1",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT amount * 2 FROM orders",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "Mul"
+        }
+      ]
+    },
+    {
+      "id": "fk_join",
+      "feature": "Foreign-key INNER/LEFT JOIN aggregates",
+      "phase": 0,
+      "api": "parse_join_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Qualified equijoin; declared right primary key and retained auxiliary rows.",
+      "extract": "separate API",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "No arbitrary many-to-many join claim; evicted or incomplete evidence refuses repair.",
+      "contract": "docs/wiki/Bounded-Join-Maintenance-and-W-TinyLFU.md",
+      "evidence": [
+        "join"
+      ],
+      "reasons": [
+        {
+          "code": "missing_evidence_for_repair",
+          "source": "smplcache/join.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT c.region, SUM(o.amount) FROM orders o JOIN customers c ON o.customer_id=c.id GROUP BY c.region",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT c.region, SUM(o.amount) FROM orders o JOIN customers c ON o.customer_id=c.id GROUP BY c.region",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(o.amount) FROM orders o FULL JOIN customers c ON o.customer_id=c.id",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "UnsupportedJoin:FULL_"
+        }
+      ]
+    },
+    {
+      "id": "extrema",
+      "feature": "MIN/MAX retained window",
+      "phase": 0,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Opt-in extraction and SortedMultisetExtremumCache.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Ordinary AggregateCache refuses extrema; window exhaustion needs a reread. Existing property budget is 25 per backend.",
+      "contract": "docs/stateful_aggregates.md",
+      "evidence": [
+        "extrema",
+        "cold_extrema"
+      ],
+      "reasons": [
+        {
+          "code": "min_max_requires_auxiliary_state",
+          "source": "smplcache/extractor.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT MAX(amount) FROM orders",
+          "dialect": "postgres",
+          "options": {
+            "allow_extremum": true
+          },
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT MAX(amount) FROM orders",
+          "dialect": "tsql",
+          "options": {
+            "allow_extremum": true
+          },
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT MAX(amount) FROM orders",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "min_max_requires_auxiliary_state"
+        }
+      ]
+    },
+    {
+      "id": "predicates",
+      "feature": "OR / NOT / IN / NOT IN / BETWEEN / NULL predicates",
+      "phase": 1,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Typed row-local boolean tree, SQL UNKNOWN, literal IN lists.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Unknown functions, implicit coercion and unsupported casts are refused. Numeric oracle domains are bounded; native semantics are separately tested.",
+      "contract": "docs/row_local_predicates.md",
+      "evidence": [
+        "predicates",
+        "native_predicates",
+        "cold_predicates",
+        "cold_boolean",
+        "cold_boolean_refusal"
+      ],
+      "reasons": [
+        {
+          "code": "old_image_incomplete",
+          "source": "smplcache/smplcache.py"
+        },
+        {
+          "code": "between_symmetric_not_admitted",
+          "source": "smplcache/extractor.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT SUM(amount) FROM orders WHERE NOT (x IN (1, NULL)) OR y BETWEEN 2 AND 4 OR x IS NULL",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(amount) FROM orders WHERE NOT (x IN (1, NULL)) OR y BETWEEN 2 AND 4 OR x IS NULL",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(amount) FROM orders WHERE x BETWEEN y AND 4",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "Column"
+        }
+      ]
+    },
+    {
+      "id": "like",
+      "feature": "LIKE / NOT LIKE",
+      "phase": 1,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Explicit ASCII binary or ASCII case-insensitive matching profile.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Caller establishes source collation/type; escape rules differ by dialect; no bracket classes, NUL or non-ASCII data.",
+      "contract": "docs/row_local_predicates.md",
+      "evidence": [
+        "predicates",
+        "native_predicates"
+      ],
+      "reasons": [
+        {
+          "code": "text_collation_unverified",
+          "source": "smplcache/extractor.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT SUM(amount) FROM orders WHERE txt LIKE 'a!_%' ESCAPE '!'",
+          "dialect": "postgres",
+          "options": {
+            "text_profile": "ascii_binary"
+          },
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(amount) FROM orders WHERE txt LIKE 'a!_%' ESCAPE '!'",
+          "dialect": "tsql",
+          "options": {
+            "text_profile": "ascii_binary"
+          },
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(amount) FROM orders WHERE txt LIKE 'a%'",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "text_collation_unverified"
+        }
+      ]
+    },
+    {
+      "id": "ilike",
+      "feature": "PostgreSQL ILIKE",
+      "phase": 1,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres"
+      ],
+      "profile": "Explicit ASCII text profile, ASCII case folding.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Not native T-SQL. No locale-dependent or non-ASCII matching claim.",
+      "contract": "docs/row_local_predicates.md",
+      "evidence": [
+        "predicates",
+        "native_predicates"
+      ],
+      "reasons": [
+        {
+          "code": "ilike_not_native_tsql",
+          "source": "smplcache/extractor.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT SUM(amount) FROM orders WHERE txt ILIKE 'A%'",
+          "dialect": "postgres",
+          "options": {
+            "text_profile": "ascii_binary"
+          },
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(amount) FROM orders WHERE txt ILIKE txt",
+          "dialect": "postgres",
+          "options": {
+            "text_profile": "ascii_binary"
+          },
+          "supported": false,
+          "reason": "Column"
+        }
+      ]
+    },
+    {
+      "id": "conditional",
+      "feature": "Conditional SUM/COUNT",
+      "phase": 1,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "SUM CASE WHEN ... THEN column/exact literal ELSE 0; COUNT CASE THEN 1 ELSE NULL.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Aggregate filter is separate from WHERE/group existence. No arbitrary CASE. Cold rebuild folds admitted rows exactly; source-storage rounding is refused before seed/write.",
+      "contract": "docs/row_local_predicates.md",
+      "evidence": [
+        "predicates",
+        "native_predicates",
+        "cold_literal",
+        "cold_storage",
+        "cold_boolean",
+        "cold_boolean_refusal"
+      ],
+      "reasons": [
+        {
+          "code": "sum_case_requires_else_zero",
+          "source": "smplcache/extractor.py"
+        },
+        {
+          "code": "substrate_decimal_not_exactly_representable",
+          "source": "smplcache/substrate.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT g, SUM(CASE WHEN x=1 THEN amount ELSE 0 END) FROM orders GROUP BY g",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT g, SUM(CASE WHEN x=1 THEN amount ELSE 0 END) FROM orders GROUP BY g",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(CASE WHEN x=1 THEN amount ELSE 2 END) FROM orders",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "sum_case_requires_else_zero"
+        }
+      ]
+    },
+    {
+      "id": "filter",
+      "feature": "PostgreSQL aggregate FILTER",
+      "phase": 1,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres"
+      ],
+      "profile": "Single SUM/COUNT/COUNT(*)/AVG with an aggregate-local row predicate.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "No outer-WHERE lowering; retains zero-contribution groups. Not native T-SQL; AVG retains its rounding boundary.",
+      "contract": "docs/row_local_predicates.md",
+      "evidence": [
+        "predicates",
+        "native_predicates"
+      ],
+      "reasons": [
+        {
+          "code": "filter_not_native_tsql",
+          "source": "smplcache/extractor.py"
+        },
+        {
+          "code": "filter_aggregate_not_admitted",
+          "source": "smplcache/extractor.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT g, COUNT(*) FILTER (WHERE x IS NULL) FROM orders GROUP BY g",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT MAX(amount) FILTER (WHERE x=1) FROM orders",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "filter_aggregate_not_admitted"
+        }
+      ]
+    },
+    {
+      "id": "context",
+      "feature": "Supplied tenant/role/session/JWT context",
+      "phase": 2,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Immutable typed context plus trusted explicit policy binding; per-context additive aggregates.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Hashing does not authenticate or enforce policy. Missing context refuses reads; restart needs a fresh aligned snapshot. No automatic RLS discovery.",
+      "contract": "docs/tenant_context.md",
+      "evidence": [
+        "context",
+        "native_context",
+        "context_key_guard",
+        "context_cast_guard",
+        "cold_context_guard"
+      ],
+      "reasons": [
+        {
+          "code": "context_column_changed",
+          "source": "smplcache/smplcache.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT COUNT(*) FROM orders WHERE tenant_id = current_setting('app.tenant_id')::int",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT COUNT(*) FROM orders WHERE tenant_id = SESSION_CONTEXT(N'tenant')",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT COUNT(*) FROM orders WHERE tenant_id = unknown_session_function()",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "Anonymous"
+        }
+      ]
+    },
+    {
+      "id": "having",
+      "feature": "HAVING on maintained aggregates",
+      "phase": 3,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Single selected SUM/COUNT/COUNT(*) expression, including bounded CASE/FILTER.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Keeps hidden group state; no different aggregate, alias, AVG rounding or extrema HAVING.",
+      "contract": "docs/stateful_aggregates.md",
+      "evidence": [
+        "stateful",
+        "native_stateful"
+      ],
+      "reasons": [
+        {
+          "code": "having_aggregate_not_maintained",
+          "source": "smplcache/extractor.py"
+        },
+        {
+          "code": "having_avg_rounding_profile_unverified",
+          "source": "smplcache/extractor.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT g, SUM(amount) FROM orders GROUP BY g HAVING SUM(amount)>1",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT g, SUM(amount) FROM orders GROUP BY g HAVING SUM(amount)>1",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT g, AVG(amount) FROM orders GROUP BY g HAVING AVG(amount)>1",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "having_avg_rounding_profile_unverified"
+        }
+      ]
+    },
+    {
+      "id": "distinct",
+      "feature": "COUNT(DISTINCT column)",
+      "phase": 3,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Exact positive multiplicities; NULL excluded; numeric or declared ASCII binary text domain.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "No sketches. State grows with distinct values. Group totals alone cannot rebuild refcounts; source collation/type remains a caller obligation.",
+      "contract": "docs/stateful_aggregates.md",
+      "evidence": [
+        "stateful",
+        "native_stateful",
+        "cold_stateful_refusal",
+        "cold_stateful_boolean"
+      ],
+      "reasons": [
+        {
+          "code": "distinct_refcounts_required",
+          "source": "smplcache/smplcache.py"
+        },
+        {
+          "code": "distinct_aggregate_not_admitted",
+          "source": "smplcache/extractor.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT g, COUNT(DISTINCT x) FROM orders GROUP BY g",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT g, COUNT(DISTINCT x) FROM orders GROUP BY g",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(DISTINCT amount) FROM orders",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "distinct_aggregate_not_admitted"
+        }
+      ]
+    },
+    {
+      "id": "topk",
+      "feature": "Ordered top-k / T-SQL TOP(k)",
+      "phase": 3,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Declared source-enforced unique key in a total order; dedicated TopKCache.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "k+B prefix plus frontier; buffer exhaustion invalidates. No OFFSET, WITH TIES, PERCENT or aggregate top-k.",
+      "contract": "docs/stateful_aggregates.md",
+      "evidence": [
+        "topk",
+        "native_stateful",
+        "cold_stateful_refusal",
+        "cold_stateful_boolean",
+        "cold_topk_invalidation"
+      ],
+      "reasons": [
+        {
+          "code": "topk_buffer_exhausted",
+          "source": "smplcache/topk.py"
+        },
+        {
+          "code": "topk_delta",
+          "source": "smplcache/topk.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT id, amount FROM orders ORDER BY amount DESC, id ASC LIMIT 2",
+          "dialect": "postgres",
+          "options": {
+            "unique_key": [
+              "id"
+            ],
+            "topk_buffer": 2
+          },
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT TOP(2) id, amount FROM orders ORDER BY amount DESC, id ASC",
+          "dialect": "tsql",
+          "options": {
+            "unique_key": [
+              "id"
+            ],
+            "topk_buffer": 2
+          },
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT id FROM orders ORDER BY id LIMIT 2 OFFSET 1",
+          "dialect": "postgres",
+          "options": {
+            "unique_key": [
+              "id"
+            ]
+          },
+          "supported": false,
+          "reason": "Offset"
+        }
+      ]
+    },
+    {
+      "id": "cte",
+      "feature": "Single-use non-recursive CTE pipelines",
+      "phase": 4,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Pure single-table column projections/filters followed by admitted aggregate.",
+      "extract": "admitted",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "No multiple references, inner aggregates, materialization, nested scopes or volatile functions.",
+      "contract": "docs/relational_rewrites.md",
+      "evidence": [
+        "cte",
+        "native_relational"
+      ],
+      "reasons": [
+        {
+          "code": "missing_evidence_for_repair",
+          "source": "smplcache/smplcache.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "WITH a AS (SELECT g, amount FROM orders WHERE x=1) SELECT g, SUM(amount) FROM a GROUP BY g",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "WITH a AS (SELECT g, amount FROM orders WHERE x=1) SELECT g, SUM(amount) FROM a GROUP BY g",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "WITH a AS (SELECT g, SUM(amount) AS n FROM orders GROUP BY g) SELECT SUM(n) FROM a",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "cte_definition_not_pure_projection"
+        }
+      ]
+    },
+    {
+      "id": "membership",
+      "feature": "Semijoins and counted anti-joins",
+      "phase": 4,
+      "api": "parse_join_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "One IN/NOT IN/EXISTS/NOT EXISTS conjunct with bounded equality correlation.",
+      "extract": "separate API",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Separate NULL/witness counts; NOT IN and NOT EXISTS differ. Complete unshared state only; no composite/context correlation.",
+      "contract": "docs/relational_rewrites.md",
+      "evidence": [
+        "membership",
+        "native_relational",
+        "cold_relational_refusal",
+        "cold_relational_boolean"
+      ],
+      "reasons": [
+        {
+          "code": "antijoin_nonmonotone",
+          "source": "smplcache/join.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT SUM(o.amount) FROM orders o WHERE o.k NOT IN (SELECT w.k FROM witnesses w)",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(o.amount) FROM orders o WHERE o.k NOT IN (SELECT w.k FROM witnesses w)",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT SUM(o.amount) FROM orders o WHERE EXISTS (SELECT 1 FROM witnesses w WHERE w.k > o.k)",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "membership_right:Column"
+        }
+      ]
+    },
+    {
+      "id": "sets",
+      "feature": "UNION ALL / UNION / INTERSECT / EXCEPT",
+      "phase": 4,
+      "api": "parse_set_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Two projection/filter branches; independent exact signed branch counts and SQL NULL bag semantics.",
+      "extract": "separate API",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Declared compatible column types; no nested set trees, aggregate branches, INTERSECT ALL or EXCEPT ALL. State grows with source rows.",
+      "contract": "docs/relational_rewrites.md",
+      "evidence": [
+        "sets",
+        "set_cancellation",
+        "native_relational",
+        "cold_relational_refusal",
+        "cold_relational_boolean"
+      ],
+      "reasons": [
+        {
+          "code": "set_signed_delta",
+          "source": "smplcache/setops.py"
+        },
+        {
+          "code": "set_multiplicity_state_required",
+          "source": "smplcache/setops.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT k FROM orders EXCEPT SELECT k FROM witnesses",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT k FROM orders EXCEPT SELECT k FROM witnesses",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT k FROM orders UNION ALL SELECT k FROM witnesses",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT k FROM orders INTERSECT ALL SELECT k FROM witnesses",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "set_all_variant_not_admitted"
+        }
+      ]
+    },
+    {
+      "id": "windows",
+      "feature": "Partitioned window results",
+      "phase": 5,
+      "api": "parse_window_sql",
+      "dialects": [
+        "postgres",
+        "tsql",
+        "sqlite"
+      ],
+      "profile": "Single table; every window shares projected partition columns; dedicated owner.",
+      "extract": "separate API",
+      "preserve": true,
+      "repair": false,
+      "invalidate": true,
+      "limits": "Only unaffected partitions are preserved. Changed/unknown partitions require source reread; no in-place ranking or window repair.",
+      "contract": "docs/windows_and_recursion.md",
+      "evidence": [
+        "windows",
+        "native_windows"
+      ],
+      "reasons": [
+        {
+          "code": "window_partition_changed",
+          "source": "smplcache/windows.py"
+        },
+        {
+          "code": "window_partition_evidence_missing",
+          "source": "smplcache/windows.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT g, id, SUM(amount) OVER (PARTITION BY g) FROM orders",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT g, id, SUM(amount) OVER (PARTITION BY g) FROM orders",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT g, id, SUM(amount) OVER (PARTITION BY g) FROM orders",
+          "dialect": "sqlite",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "SELECT id, SUM(amount) OVER () FROM orders",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "window_partition_columns_required"
+        }
+      ]
+    },
+    {
+      "id": "recursion",
+      "feature": "Recursive CTE reread",
+      "phase": 5,
+      "api": "parse_recursive_sql",
+      "dialects": [
+        "postgres",
+        "tsql",
+        "sqlite"
+      ],
+      "profile": "One read-only anchor/recursive UNION ALL and one self-reference.",
+      "extract": "separate API",
+      "preserve": false,
+      "repair": false,
+      "invalidate": true,
+      "limits": "Always INVALIDATE/recursive_cte_reread, including unrelated events. Caller executes bounded rereads; no repair or termination claim.",
+      "contract": "docs/windows_and_recursion.md",
+      "evidence": [
+        "recursive",
+        "recursive_oracle",
+        "native_windows"
+      ],
+      "reasons": [
+        {
+          "code": "recursive_cte_reread",
+          "source": "smplcache/recursion.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "WITH RECURSIVE walk(id) AS (SELECT id FROM nodes WHERE parent IS NULL UNION ALL SELECT n.id FROM nodes n JOIN walk w ON n.parent=w.id) SELECT id FROM walk",
+          "dialect": "postgres",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "WITH walk(id) AS (SELECT id FROM nodes WHERE parent IS NULL UNION ALL SELECT n.id FROM nodes n JOIN walk w ON n.parent=w.id) SELECT id FROM walk",
+          "dialect": "tsql",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "WITH RECURSIVE walk(id) AS (SELECT id FROM nodes WHERE parent IS NULL UNION ALL SELECT n.id FROM nodes n JOIN walk w ON n.parent=w.id) SELECT id FROM walk",
+          "dialect": "sqlite",
+          "options": {},
+          "supported": true,
+          "reason": ""
+        },
+        {
+          "sql": "WITH RECURSIVE walk(id) AS (SELECT id FROM nodes WHERE parent IS NULL UNION SELECT n.id FROM nodes n JOIN walk w ON n.parent=w.id) SELECT id FROM walk",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "recursive_anchor_union_all_required"
+        }
+      ]
+    },
+    {
+      "id": "other_sql",
+      "feature": "Other SQL compositions/functions",
+      "phase": 0,
+      "api": "parse_sql",
+      "dialects": [
+        "postgres",
+        "tsql"
+      ],
+      "profile": "Default-deny single-table extractor.",
+      "extract": "rejected",
+      "preserve": false,
+      "repair": false,
+      "invalidate": false,
+      "limits": "Not every SQL program is supported. Specialized APIs admit only their separately documented profiles.",
+      "contract": "docs/row_local_predicates.md",
+      "evidence": [
+        "refusal_corpus"
+      ],
+      "reasons": [
+        {
+          "code": "MultipleAggregates",
+          "source": "smplcache/extractor.py"
+        }
+      ],
+      "cases": [
+        {
+          "sql": "SELECT SUM(amount), COUNT(*) FROM orders",
+          "dialect": "postgres",
+          "options": {},
+          "supported": false,
+          "reason": "MultipleAggregates"
+        },
+        {
+          "sql": "SELECT SUM(amount), COUNT(*) FROM orders",
+          "dialect": "tsql",
+          "options": {},
+          "supported": false,
+          "reason": "MultipleAggregates"
+        }
+      ]
+    },
+    {
+      "id": "cdc",
+      "feature": "INSERT/UPDATE/DELETE decoded CDC",
+      "phase": 0,
+      "api": null,
+      "dialects": [
+        "decoded CDC"
+      ],
+      "profile": "Complete committed row images and declared source/relation identity.",
+      "extract": "event adapter",
+      "preserve": true,
+      "repair": true,
+      "invalidate": true,
+      "limits": "Not parsing raw DML or certifying triggers, bulk, rollback, schema changes or transaction-wide durable publication.",
+      "contract": "docs/cdc_evidence_and_store_contracts.md",
+      "evidence": [
+        "additive",
+        "evidence"
+      ],
+      "reasons": [
+        {
+          "code": "missing_evidence_for_repair",
+          "source": "smplcache/smplcache.py"
+        },
+        {
+          "code": "security_column_changed",
+          "source": "smplcache/smplcache.py"
+        }
+      ],
+      "cases": []
+    },
+    {
+      "id": "cdc_fallback",
+      "feature": "TRUNCATE / unknown or incomplete changes",
+      "phase": 0,
+      "api": null,
+      "dialects": [
+        "decoded CDC"
+      ],
+      "profile": "Conservative dependent-result invalidation when the event reaches the owner.",
+      "extract": "event adapter",
+      "preserve": true,
+      "repair": false,
+      "invalidate": true,
+      "limits": "Unobserved writes cannot be gated by an absent event. The full native DML/source compatibility matrix remains a release blocker.",
+      "contract": "docs/cdc_evidence_and_store_contracts.md",
+      "evidence": [
+        "cdc_fallback"
+      ],
+      "reasons": [
+        {
+          "code": "truncate_event",
+          "source": "smplcache/smplcache.py"
+        },
+        {
+          "code": "unknown_operation",
+          "source": "smplcache/smplcache.py"
+        }
+      ],
+      "cases": []
+    }
+  ]
+}

@@ -30,8 +30,11 @@ jobs:
       run: |
         black --check .
 
-    - name: Check package types
-      run: python -m mypy smplcache demo
+    - name: Check Python types
+      run: python -m mypy smplcache demo scripts/check_sql_coverage.py
+
+    - name: Check SQL coverage claims
+      run: python scripts/check_sql_coverage.py
 
     - name: Test with pytest
       run: |

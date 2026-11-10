@@ -1,0 +1,76 @@
+# Production release gates and evaluation protocol
+
+The seven SQL phases of [issue #28](https://github.com/dbccpage/smplcache/issues/28)
+extend a bounded maintenance library. They do not complete a general cache
+service. All obligations below remain **open release blockers** until the named
+end-to-end evidence exists. Passing a local fixture establishes only that fixture.
+The [PR 27 review](reviews/pr27-publication-and-testing.md) remains the baseline
+publication/recovery contract; the [SQL matrix](sql_coverage.md) describes the
+implemented operator profiles.
+
+| Gate | Existing bounded behavior | Evidence still required before closing |
+| --- | --- | --- |
+| Identity and durable ownership | Explicit relation identities, context keys and serialized-owner assumption | Versioned source/query/schema/security/codec/binary identities; durable fencing lease tested against stale or competing writers |
+| Transaction publication and acknowledgement | A watched standalone-Redis transaction can publish one value and its receipt/epoch/default watermark | One atomic transaction generation for every affected output, auxiliary-state/snapshot reference, receipts and source offset; upstream acknowledgement only after publication; multi-output crash tests |
+| Aligned reconstruction and replay | SQLite/DuckDB substrate and WAL/recovery fixtures within declared profiles | Snapshot-to-log alignment, replay deduplication, unknown EXEC outcome recovery, retention gaps, incompatible versions and source/store restart on real services |
+| Reader freshness and authorization | Supplied trusted context/policy binding and partitioned maintenance | Read-your-writes token or origin fallback, isolation contract, privilege/policy revocation, authenticated context custody and no cross-tenant reuse through restart/failover |
+| Native DML contract | Decoded row INSERT/UPDATE/DELETE and selected native examples | Complete effects matrix for UPSERT/MERGE, COPY/bulk, TRUNCATE, large/multi-statement transactions, savepoints/rollback, triggers/cascades, partitions and schema changes; unobserved effects must gate dependent reads |
+| Operational recovery and limits | Deterministic refusal, rollback and mutation fixtures | Faults at every publication/ack boundary; duplicate/reordered/gapped CDC; failover, disk-full, corrupt snapshots, bounded total memory, lag/backpressure, recovery duration and reproducible incident bundles |
+| Redis Cluster | Standalone watched Redis publication only | Hash-slot/manifest design and multi-node tests for the complete transaction-generation protocol |
+
+The native suite and historical successful CI runs do not close these gates as a
+group. Operator tests also do not establish unrestricted precision or implicit
+type coercion: retain the refusal boundaries and exact admitted profiles in each
+phase contract. Every repaired regression must be rerun on the eventual review
+head, followed by Black, mypy, the full non-container suite, required native CI
+and applicable browser/mutation checks. A test definition alone is not a receipt.
+
+## Reproducible competitive comparison
+
+No competitive result is claimed by Phase 7. Use the current
+[primary-source comparison](current_comparison.md) to choose comparable modes:
+PgCache, Readyset deep/shallow separately, tuned origin SQL, an explicit
+application/Redis policy, and an appropriate maintained-view/IVM baseline.
+Do not label a hand-written “Redis-style” illustration a benchmark of Redis.
+
+Before measuring, publish a run manifest containing exact software versions,
+container digests, hardware, source schema/indexes, configuration, source data
+and random seeds. Match freshness, transaction isolation and tenant-policy
+requirements. Record unsupported queries separately from the supported-query
+intersection; exclude stale or unauthorized answers from “successful” throughput.
+
+Run cold/warm workloads, varied read/write mixes, deletion-heavy streams, skew
+and phase shifts, large joins, memory pressure, restarts and failover. Check every
+retained result against origin SQL at the declared committed boundary. Retain
+failures, minimized streams and raw traces, including losses against a baseline.
+
+Report distributions of p50/p95/p99 read latency, sustained throughput, origin
+CPU/reads, maintenance lag, commit-to-visible latency, total cache **and auxiliary**
+memory/peak RSS, network bytes, recovery time and cost per correct fresh query.
+Use repeated independent runs and confidence intervals. The proposed launch
+target is a material improvement on at least three representative workloads at
+equivalent correctness/freshness, without unexplained held-out regressions. It is
+a target, not a result or a universal market ranking.
+
+## Optimization and research boundaries
+
+The operator contracts state their delta/state invariants; the independent SQL
+oracle tests establish bounded executable evidence. A mathematical model, native
+database check and Python implementation remain separate verification subjects.
+
+Delta consolidation, shared/factorized state, columnar/dictionary/run-end formats,
+compressed indexes, cold-snapshot dictionaries, per-group publication and
+cost-based admission remain candidates from issue #28. None is shipped or shown
+to improve performance by this documentation phase. Each experiment must include
+exact round-trip/differential tests, delete-heavy/high-entropy counterexamples,
+metadata/loading/reconstruction costs, peak RSS, CPU, network and recovery costs.
+The suggested 2× state-size reduction with at most 5% p99 latency regression is
+a threshold for a named experiment, not a promise.
+
+Quantum-inspired sampling or low-rank representations belong only in planning
+research until measured against ordinary randomized linear algebra and simple
+admission/cost policies. Include encoding, preparation, updates, memory/access
+assumptions, readout, precision, failure/repetition costs and hardware in that
+evaluation. No quantum advantage or exact SQL codec is established here. Stop
+candidates whose assumptions or total cost fail the workload; do not introduce
+approximation or floating arithmetic into an exact REPAIR claim.

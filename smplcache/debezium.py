@@ -1086,10 +1086,6 @@ class WalStreamProcessor:
         """Decode privately; a malformed or foreign checkpoint publishes nothing."""
         if state.get("stream_id", self.stream_id) != self.stream_id:
             raise ValueError("checkpoint stream identity mismatch")
-        cache_state = state.get("cache_state")
-        if target_cache is not None and isinstance(cache_state, Mapping):
-            if cache_state.get("type") != type(target_cache).__name__:
-                raise ValueError("checkpoint cache type mismatch")
         staged = copy(self)
         for name, value in self.__dict__.items():
             if isinstance(value, (dict, list, set)) or name == "aux_state":
@@ -1162,6 +1158,10 @@ class WalStreamProcessor:
                     target_cache.fk_index.clear()
             return target_cache
 
+        cache_state = state.get("cache_state")
+        if target_cache is not None and isinstance(cache_state, Mapping):
+            if cache_state.get("type") != type(target_cache).__name__:
+                raise ValueError("checkpoint cache type mismatch")
         if "stream_id" in state and state["stream_id"] is not None:
             self.stream_id = str(state["stream_id"])
         wm = state.get("watermark_lsn")

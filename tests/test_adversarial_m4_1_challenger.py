@@ -624,9 +624,7 @@ class TestTypedOutputCodecAdversarial:
         }
         wire = _serialize_cache_values(payload)
         out = _deserialize_cache_values(wire)
-        assert (
-            out["empty_dict_val"] == "{}"
-        )  # Nested dict falls back to string representation
+        assert out["empty_dict_val"] == {}  # Nested dictionaries retain their type.
         assert out["empty_list"] == []
         assert out["empty_tuple"] == ()
         assert out["empty_str"] == ""

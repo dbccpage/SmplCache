@@ -1,0 +1,17 @@
+{
+  "namespace": "orders-production-v1",
+  "source_id": "orders-primary",
+  "slot": "smpl_orders_v1",
+  "policy_version": "orders-policy-v1",
+  "postgres_dsn_env": "SMPL_PG_DSN",
+  "redis_url_env": "SMPL_REDIS_URL",
+  "redis_cluster": true,
+  "bindings": [
+    {
+      "key": "tenant-7-total",
+      "sql": "SELECT SUM(amount) FROM public.orders WHERE tenant_id = current_setting('app.tenant_id')::int",
+      "context": {"app.tenant_id": 7}
+    }
+  ],
+  "limits": {}
+}

@@ -1,0 +1,921 @@
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
+# Copyright: Copyright 2026 Jeremy Carroll
+"""Durable transaction generations and authenticated, fail-closed cache reads.
+
+The SQL authority is the commit point. Redis is a disposable copy, never a lease
+allocator or the authority for a source acknowledgement. A production authority
+must use a fenced, durable database primary; SQLite is the local reference backend.
+"""
+
+from __future__ import annotations
+
+import base64
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from decimal import Decimal
+import hashlib
+import hmac
+import json
+import re
+import sqlite3
+import time
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Callable, Iterator, Mapping
+
+from smplcache.smplcache import NULL_GROUP_KEY
+
+
+class ProductionError(RuntimeError):
+    """The production boundary cannot establish safe publication or service."""
+
+
+def require(condition: Any, reason: str) -> None:
+    if not condition:
+        raise ProductionError(reason)
+
+
+@dataclass(frozen=True)
+class Limits:
+    max_bytes: int = 8 * 1024 * 1024
+    max_nodes: int = 100_000
+    max_depth: int = 40
+    max_outputs: int = 128
+    max_events: int = 10_000
+    receipt_window: int = 128
+    max_lag_ms: int = 30_000
+
+    def __post_init__(self) -> None:
+        require(
+            all(type(v) is int and v > 0 for v in asdict(self).values()),
+            "invalid_limits",
+        )
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        require(key not in out, "duplicate_json_key")
+        out[key] = value
+    return out
+
+
+def canonical(value: Any) -> str:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def binary_fingerprint() -> str:
+    """Bind recovery to installed package sources (immutable deployment required)."""
+    root = Path(__file__).resolve().parent
+    return digest(
+        [
+            [
+                path.relative_to(root).as_posix(),
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+            ]
+            for path in sorted(root.rglob("*.py"))
+        ]
+    )
+
+
+def postgres_incarnation(conn: Any) -> str:
+    row = conn.execute(
+        "SELECT s.system_identifier::text, c.timeline_id::text, d.oid::text "
+        "FROM pg_control_system() s CROSS JOIN pg_control_checkpoint() c "
+        "JOIN pg_database d ON d.datname = current_database()"
+    ).fetchone()
+    return ":".join(row)
+
+
+def _postgres_decimal(value: Decimal) -> None:
+    require(value.is_finite(), "nonfinite_decimal")
+    require(
+        (value.is_zero() or value.adjusted() < 131072)
+        and int(value.as_tuple().exponent) >= -16383,
+        "postgres_numeric_range_exceeded",
+    )
+
+
+def encode(value: Any, limits: Limits = Limits()) -> str:
+    """Exact bounded wire codec, with no pickle, coercion or repr fallback."""
+    count = 0
+
+    def visit(item: Any, depth: int) -> Any:
+        nonlocal count
+        count += 1
+        require(count <= limits.max_nodes and depth <= limits.max_depth, "state_limit")
+        if item is NULL_GROUP_KEY:
+            return ["sql_null_group", None]
+        if item is None or type(item) in (bool, int, str):
+            return [type(item).__name__, item]
+        if isinstance(item, Decimal):
+            _postgres_decimal(item)
+            return ["decimal", str(item)]
+        if isinstance(item, (tuple, list)):
+            return [
+                "tuple" if isinstance(item, tuple) else "list",
+                [visit(v, depth + 1) for v in item],
+            ]
+        if isinstance(item, Mapping):
+            pairs = [
+                [visit(k, depth + 1), visit(v, depth + 1)] for k, v in item.items()
+            ]
+            return ["dict", sorted(pairs, key=lambda pair: canonical(pair[0]))]
+        raise ProductionError(f"unsupported_wire_type:{type(item).__name__}")
+
+    blob = canonical(visit(value, 0))
+    require(len(blob.encode()) <= limits.max_bytes, "state_bytes_limit")
+    return blob
+
+
+def decode(blob: str, limits: Limits = Limits()) -> Any:
+    require(
+        type(blob) is str and len(blob.encode()) <= limits.max_bytes,
+        "state_bytes_limit",
+    )
+    try:
+        data = json.loads(
+            blob,
+            object_pairs_hook=_unique,
+            parse_constant=lambda _: require(False, "nonfinite_json"),
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ProductionError("invalid_state_json") from exc
+    count = 0
+
+    def visit(item: Any, depth: int) -> Any:
+        nonlocal count
+        count += 1
+        require(count <= limits.max_nodes and depth <= limits.max_depth, "state_limit")
+        require(type(item) is list and len(item) == 2, "invalid_wire_item")
+        tag, value = item
+        if tag == "NoneType":
+            require(value is None, "invalid_null")
+            return None
+        if tag == "sql_null_group":
+            require(value is None, "invalid_null_group")
+            return NULL_GROUP_KEY
+        if tag in ("bool", "int", "str"):
+            require(type(value).__name__ == tag, "invalid_scalar")
+            return value
+        if tag == "decimal":
+            require(type(value) is str, "invalid_decimal")
+            try:
+                result = Decimal(value)
+            except Exception as exc:
+                raise ProductionError("invalid_decimal") from exc
+            _postgres_decimal(result)
+            return result
+        require(type(value) is list, "invalid_sequence")
+        if tag in ("list", "tuple"):
+            items = [visit(v, depth + 1) for v in value]
+            return tuple(items) if tag == "tuple" else items
+        require(tag == "dict", "unknown_wire_tag")
+        out: dict[Any, Any] = {}
+        for pair in value:
+            require(type(pair) is list and len(pair) == 2, "invalid_mapping_pair")
+            key, val = visit(pair[0], depth + 1), visit(pair[1], depth + 1)
+            try:
+                require(key not in out, "duplicate_wire_key")
+                out[key] = val
+            except TypeError as exc:
+                raise ProductionError("unhashable_wire_key") from exc
+        return out
+
+    return visit(data, 0)
+
+
+@dataclass(frozen=True)
+class Identity:
+    source: str
+    incarnation: str
+    stream: str
+    queries: str
+    schema: str
+    security: str
+    binary: str
+    codec: str = "smpl-generation-v1"
+
+    def __post_init__(self) -> None:
+        require(
+            all(type(v) is str and 0 < len(v) <= 512 for v in asdict(self).values()),
+            "invalid_identity",
+        )
+        require(self.codec == "smpl-generation-v1", "incompatible_codec")
+
+    @property
+    def fingerprint(self) -> str:
+        return digest(asdict(self))
+
+
+@dataclass(frozen=True)
+class Lease:
+    owner: str
+    fence: int
+
+
+class Authority:
+    """One row-lock/CAS domain for identity, ownership and complete generations.
+
+    Connection factories must return fresh connections. PostgreSQL factories must
+    connect to the durable writer, never a read replica. All SQL identifiers here
+    are fixed; namespace and document contents are bound parameters.
+    """
+
+    def __init__(
+        self,
+        connect: Callable[[], Any],
+        namespace: str,
+        *,
+        postgres: bool = False,
+        limits: Limits = Limits(),
+    ) -> None:
+        require(
+            type(namespace) is str and 0 < len(namespace) <= 256, "invalid_namespace"
+        )
+        self.connect, self.namespace, self.postgres, self.limits = (
+            connect,
+            namespace,
+            postgres,
+            limits,
+        )
+        self.marker = "%s" if postgres else "?"
+        with self._connection() as conn:
+            if postgres:
+                origin = conn.execute(
+                    "SELECT 'smplcache_control_v1_' || oid::text FROM pg_database WHERE datname=current_database()"
+                ).fetchone()[0]
+                if not conn.execute(
+                    "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
+                ).fetchone():
+                    conn.execute("SELECT pg_replication_origin_create(%s)", (origin,))
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {'public.' if postgres else ''}smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
+            )
+            conn.commit()
+
+    @classmethod
+    def sqlite(
+        cls, path: str, namespace: str, *, limits: Limits = Limits()
+    ) -> Authority:
+        require(path != ":memory:", "durable_sqlite_path_required")
+
+        def connect() -> Any:
+            conn = sqlite3.connect(path, timeout=10)
+            conn.execute("PRAGMA synchronous=FULL")
+            return conn
+
+        return cls(connect, namespace, limits=limits)
+
+    @contextmanager
+    def _connection(self) -> Iterator[Any]:
+        conn = self.connect()
+        origin_selected = False
+        try:
+            if self.postgres:
+                # PostgreSQL 16 permits one active session per replication
+                # origin. Serialize control sessions per database before setup;
+                # the session lock survives commits and is released on close.
+                conn.execute("SET search_path = pg_catalog, public")
+                conn.execute("SET statement_timeout = '5s'")
+                conn.execute("SET lock_timeout = '5s'")
+                conn.execute("SELECT pg_advisory_lock(734981206)")
+                origin = conn.execute(
+                    "SELECT 'smplcache_control_v1_' || oid::text FROM pg_database WHERE datname=current_database()"
+                ).fetchone()[0]
+                exists = conn.execute(
+                    "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
+                ).fetchone()
+                if exists:
+                    conn.execute(
+                        "SELECT pg_replication_origin_session_setup(%s)", (origin,)
+                    )
+                    origin_selected = True
+                conn.commit()
+            yield conn
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            try:
+                if origin_selected:
+                    conn.rollback()
+                    conn.execute("SELECT pg_replication_origin_session_reset()")
+                    conn.commit()
+            finally:
+                conn.close()
+
+    @contextmanager
+    def _locked(
+        self, identity: Identity | None = None
+    ) -> Iterator[tuple[dict[str, Any], int]]:
+        with self._connection() as conn:
+            conn.execute("BEGIN" if self.postgres else "BEGIN IMMEDIATE")
+            if self.postgres:
+                conn.execute("SET LOCAL synchronous_commit = 'on'")
+                require(
+                    not conn.execute("SELECT pg_is_in_recovery()").fetchone()[0],
+                    "authority_is_replica",
+                )
+                now = int(
+                    conn.execute(
+                        "SELECT EXTRACT(EPOCH FROM clock_timestamp()) * 1000"
+                    ).fetchone()[0]
+                )
+            else:
+                now = int(
+                    conn.execute(
+                        "SELECT (julianday('now') - 2440587.5) * 86400000"
+                    ).fetchone()[0]
+                )
+            if identity is not None:
+                initial = {
+                    "version": 1,
+                    "identity": asdict(identity),
+                    "fence": 0,
+                    "owner": "",
+                    "expires": 0,
+                    "generation": 0,
+                    "policy_epoch": 1,
+                    "status": "uninitialized",
+                    "reason": "snapshot_required",
+                    "updated": now,
+                    "manifest": None,
+                    "history": [],
+                }
+                conn.execute(
+                    f"INSERT INTO smplcache_control(namespace, document) VALUES ({self.marker}, {self.marker}) ON CONFLICT(namespace) DO NOTHING",
+                    (self.namespace, encode(initial, self.limits)),
+                )
+            suffix = " FOR UPDATE" if self.postgres else ""
+            row = conn.execute(
+                f"SELECT document FROM smplcache_control WHERE namespace = {self.marker}{suffix}",
+                (self.namespace,),
+            ).fetchone()
+            require(row is not None, "authority_uninitialized")
+            if self.postgres:
+                # A competing transaction may have held the row lock. Lease
+                # validation must use server time AFTER that wait, not before it.
+                now = int(
+                    conn.execute(
+                        "SELECT EXTRACT(EPOCH FROM clock_timestamp()) * 1000"
+                    ).fetchone()[0]
+                )
+            doc = decode(row[0], self.limits)
+            require(
+                type(doc) is dict and doc.get("version") == 1, "incompatible_authority"
+            )
+            require(
+                set(doc)
+                == {
+                    "version",
+                    "identity",
+                    "fence",
+                    "owner",
+                    "expires",
+                    "generation",
+                    "policy_epoch",
+                    "status",
+                    "reason",
+                    "updated",
+                    "manifest",
+                    "history",
+                },
+                "invalid_authority_schema",
+            )
+            for field in ("fence", "expires", "generation", "policy_epoch", "updated"):
+                require(
+                    type(doc[field]) is int and doc[field] >= 0,
+                    "invalid_authority_counter",
+                )
+            require(
+                doc["status"] in ("uninitialized", "ready", "blocked"),
+                "invalid_authority_status",
+            )
+            if doc["manifest"] is not None:
+                manifest = doc["manifest"]
+                require(
+                    type(manifest) is dict
+                    and manifest.get("generation") == doc["generation"]
+                    and manifest.get("identity") == digest(doc["identity"]),
+                    "foreign_generation",
+                )
+                expected_digest = hashlib.sha256(
+                    encode(
+                        {k: v for k, v in manifest.items() if k != "digest"},
+                        self.limits,
+                    ).encode()
+                ).hexdigest()
+                require(manifest.get("digest") == expected_digest, "corrupt_generation")
+            if identity is not None:
+                require(
+                    doc["identity"] == asdict(identity),
+                    "identity_mismatch_requires_new_namespace",
+                )
+            if self.postgres:
+                require(
+                    postgres_incarnation(conn) == doc["identity"]["incarnation"],
+                    "source_failover_requires_new_snapshot",
+                )
+                require(
+                    conn.execute("SHOW fsync").fetchone()[0] == "on",
+                    "durable_authority_required",
+                )
+            before = encode(doc, self.limits)
+            yield doc, now
+            after = encode(doc, self.limits)
+            if before != after:
+                conn.execute(
+                    f"UPDATE smplcache_control SET document = {self.marker} WHERE namespace = {self.marker}",
+                    (after, self.namespace),
+                )
+            conn.commit()
+
+    @staticmethod
+    def _owns(doc: dict[str, Any], lease: Lease, now: int) -> None:
+        require(
+            doc["owner"] == lease.owner
+            and doc["fence"] == lease.fence
+            and doc["expires"] > now,
+            "stale_or_expired_owner",
+        )
+
+    def acquire(self, identity: Identity, owner: str, ttl_ms: int = 30_000) -> Lease:
+        require(type(owner) is str and 0 < len(owner) <= 256, "invalid_owner")
+        require(type(ttl_ms) is int and 100 <= ttl_ms <= 300_000, "invalid_lease_ttl")
+        with self._locked(identity) as (doc, now):
+            require(doc["expires"] <= now, "owner_already_active")
+            doc.update(owner=owner, fence=doc["fence"] + 1, expires=now + ttl_ms)
+            return Lease(owner, doc["fence"])
+
+    def renew(self, lease: Lease, ttl_ms: int = 30_000) -> None:
+        require(type(ttl_ms) is int and 100 <= ttl_ms <= 300_000, "invalid_lease_ttl")
+        with self._locked() as (doc, now):
+            self._owns(doc, lease, now)
+            doc["expires"] = now + ttl_ms
+
+    def release(self, lease: Lease) -> None:
+        with self._locked() as (doc, now):
+            self._owns(doc, lease, now)
+            doc["expires"] = 0
+
+    def view(self) -> tuple[dict[str, Any], int]:
+        with self._locked() as (doc, now):
+            return doc, now
+
+    def block(self, lease: Lease, reason: str) -> None:
+        require(type(reason) is str and 0 < len(reason) <= 256, "invalid_block_reason")
+        with self._locked() as (doc, now):
+            self._owns(doc, lease, now)
+            doc.update(status="blocked", reason=reason)
+
+    def revoke(self) -> int:
+        """Trusted administration boundary: invalidate all previously issued tokens."""
+        with self._locked() as (doc, _):
+            doc["policy_epoch"] += 1
+            doc.update(
+                status="blocked", reason="authorization_changed_requires_snapshot"
+            )
+            return doc["policy_epoch"]
+
+    def caught_up(
+        self, lease: Lease, generation: int, offset: int, observed_at: int
+    ) -> None:
+        """Worker-only heartbeat after a verified, exhausted native WAL peek."""
+        with self._locked() as (doc, now):
+            self._owns(doc, lease, now)
+            require(
+                doc["status"] == "ready"
+                and doc["generation"] == generation
+                and doc["manifest"]["offset"] == offset,
+                "heartbeat_generation_changed",
+            )
+            require(
+                type(observed_at) is int and 0 <= observed_at <= now,
+                "invalid_freshness_observation",
+            )
+            doc["updated"] = max(doc["updated"], observed_at)
+
+    def publish(
+        self,
+        lease: Lease,
+        identity: Identity,
+        *,
+        expected_generation: int,
+        previous_offset: int | None,
+        offset: int,
+        transaction_id: str,
+        payload_hash: str,
+        outputs: dict[str, Any],
+        snapshot: dict[str, Any],
+        receipts: list[Any],
+        bootstrap: bool = False,
+    ) -> dict[str, Any]:
+        require(type(offset) is int and offset >= 0, "invalid_source_offset")
+        require(
+            type(expected_generation) is int and expected_generation >= 0,
+            "invalid_generation",
+        )
+        require(
+            type(transaction_id) is str and 0 < len(transaction_id) <= 256,
+            "invalid_transaction_identity",
+        )
+        require(
+            type(payload_hash) is str
+            and bool(re.fullmatch(r"[a-f0-9]{64}", payload_hash)),
+            "invalid_payload_hash",
+        )
+        require(
+            type(outputs) is dict and len(outputs) <= self.limits.max_outputs,
+            "output_limit",
+        )
+        require(
+            type(snapshot) is dict
+            and type(receipts) is list
+            and len(receipts) <= self.limits.max_events * self.limits.max_outputs,
+            "invalid_generation_state",
+        )
+        candidate = decode(
+            encode(
+                {"outputs": outputs, "snapshot": snapshot, "receipts": receipts},
+                self.limits,
+            ),
+            self.limits,
+        )
+        require(set(outputs) == set(snapshot), "incomplete_output_snapshot_generation")
+        for key, output in candidate["outputs"].items():
+            require(
+                type(key) is str
+                and bool(key)
+                and type(output) is dict
+                and set(output) == {"context", "valid", "value"},
+                "invalid_output_schema",
+            )
+            require(
+                type(output["context"]) is str
+                and bool(output["context"])
+                and type(output["valid"]) is bool,
+                "invalid_output_identity",
+            )
+        with self._locked(identity) as (doc, now):
+            self._owns(doc, lease, now)
+            for old in doc["history"]:
+                if old["transaction_id"] == transaction_id:
+                    require(
+                        old["payload_hash"] == payload_hash and old["offset"] == offset,
+                        "conflicting_replay",
+                    )
+                    return {"duplicate": True, **old}
+            require(doc["generation"] == expected_generation, "generation_conflict")
+            current = doc["manifest"]
+            actual_offset = None if current is None else current["offset"]
+            require(previous_offset == actual_offset, "source_gap_or_reorder")
+            if not bootstrap:
+                require(
+                    doc["status"] == "ready" and actual_offset is not None,
+                    "aligned_snapshot_required",
+                )
+                require(
+                    set(outputs) == set(current["outputs"]),
+                    "incomplete_transaction_outputs",
+                )
+                require(
+                    isinstance(actual_offset, int) and offset > actual_offset,
+                    "old_or_reordered_source_offset",
+                )
+            else:
+                require(
+                    actual_offset is None or offset >= actual_offset,
+                    "snapshot_offset_regressed",
+                )
+            generation = doc["generation"] + 1
+            manifest = {
+                "version": 1,
+                "identity": identity.fingerprint,
+                "generation": generation,
+                "fence": lease.fence,
+                "policy_epoch": doc["policy_epoch"],
+                "offset": offset,
+                "transaction_id": transaction_id,
+                "payload_hash": payload_hash,
+                **candidate,
+            }
+            manifest["digest"] = hashlib.sha256(
+                encode(manifest, self.limits).encode()
+            ).hexdigest()
+            receipt = {
+                "generation": generation,
+                "offset": offset,
+                "transaction_id": transaction_id,
+                "payload_hash": payload_hash,
+                "digest": manifest["digest"],
+            }
+            doc.update(
+                generation=generation,
+                manifest=manifest,
+                status="ready",
+                reason="",
+            )
+            doc["history"] = (doc["history"] + [receipt])[-self.limits.receipt_window :]
+            return {"duplicate": False, **receipt}
+
+    def incident(self) -> dict[str, Any]:
+        """Bounded diagnostics without SQL results, credentials or tenant claims."""
+        doc, now = self.view()
+        return {
+            "version": 1,
+            "namespace_digest": digest(self.namespace),
+            "identity_digest": digest(doc["identity"]),
+            "generation": doc["generation"],
+            "fence": doc["fence"],
+            "status": doc["status"],
+            "reason": doc["reason"],
+            "lag_ms": max(0, now - doc["updated"]),
+            "lease_live": doc["expires"] > now,
+            "manifest_digest": (
+                None if doc["manifest"] is None else doc["manifest"]["digest"]
+            ),
+            "retained_receipts": len(doc["history"]),
+            "encoded_bytes": len(encode(doc, self.limits).encode()),
+            "limits": asdict(self.limits),
+        }
+
+
+class RedisMirror:
+    """One bounded, single-slot copy; the authority selects its complete digest.
+
+    A delayed SET can cause a cache miss, never a stale hit. Loss, rollback,
+    migration or ambiguous SET results cannot alter durable commits. Keeping one
+    expiring key per namespace bounds Redis payload memory independent of rate.
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        namespace: str,
+        *,
+        ttl_seconds: int = 120,
+        limits: Limits = Limits(),
+    ) -> None:
+        require(
+            type(ttl_seconds) is int and 1 <= ttl_seconds <= 3600, "invalid_mirror_ttl"
+        )
+        self.client, self.ttl, self.limits = client, ttl_seconds, limits
+        self.prefix = "smplgen:{" + digest(namespace) + "}:"
+
+    def key(self, manifest: dict[str, Any]) -> str:
+        return self.prefix + "current"
+
+    def put(self, manifest: dict[str, Any]) -> None:
+        blob = encode(manifest, self.limits)
+        self.client.set(self.key(manifest), blob, ex=self.ttl)
+        raw = self.client.get(self.key(manifest))
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        require(raw == blob, "mirror_publication_unconfirmed")
+
+    def get(self, manifest: dict[str, Any]) -> dict[str, Any] | None:
+        raw = self.client.get(self.key(manifest))
+        if raw is None:
+            return None
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        value = decode(raw, self.limits)
+        require(type(value) is dict and value == manifest, "mirror_corrupt_or_foreign")
+        return value
+
+
+class TokenAuthority:
+    """HMAC tokens for a trusted login/origin boundary, not a JWT parser.
+
+    The issuer validates credentials/authorization before minting a read grant.
+    Verification checks the current durable revocation epoch on every read.
+    """
+
+    def __init__(
+        self, key: bytes, audience: str, *, clock: Callable[[], float] = time.time
+    ) -> None:
+        require(type(key) is bytes and len(key) >= 32, "token_key_requires_256_bits")
+        require(type(audience) is str and bool(audience), "token_audience_required")
+        self.key, self.audience, self.clock = key, audience, clock
+
+    def issue(
+        self,
+        identity: Identity,
+        *,
+        subject: str,
+        context: str,
+        policy_epoch: int,
+        minimum_offset: int = 0,
+        ttl_seconds: int = 60,
+    ) -> str:
+        require(
+            type(subject) is str
+            and 0 < len(subject) <= 256
+            and type(context) is str
+            and 0 < len(context) <= 256,
+            "invalid_token_context",
+        )
+        require(
+            type(policy_epoch) is int
+            and policy_epoch > 0
+            and type(minimum_offset) is int
+            and minimum_offset >= 0,
+            "invalid_token_boundary",
+        )
+        require(
+            type(ttl_seconds) is int and 1 <= ttl_seconds <= 300, "invalid_token_ttl"
+        )
+        data = {
+            "v": 1,
+            "aud": self.audience,
+            "identity": identity.fingerprint,
+            "subject": subject,
+            "context": context,
+            "epoch": policy_epoch,
+            "minimum_offset": minimum_offset,
+            "expires": int(self.clock()) + ttl_seconds,
+        }
+        payload = base64.urlsafe_b64encode(canonical(data).encode()).rstrip(b"=")
+        signature = hmac.new(self.key, payload, hashlib.sha256).hexdigest().encode()
+        return (payload + b"." + signature).decode()
+
+    def verify(self, token: str, identity: Identity, epoch: int) -> dict[str, Any]:
+        require(type(token) is str and len(token) <= 4096, "invalid_token")
+        try:
+            payload, signature = token.encode("ascii").split(b".")
+            expected = hmac.new(self.key, payload, hashlib.sha256).hexdigest().encode()
+            require(hmac.compare_digest(signature, expected), "unauthenticated_token")
+            data = json.loads(
+                base64.b64decode(
+                    payload + b"=" * (-len(payload) % 4), altchars=b"-_", validate=True
+                ),
+                object_pairs_hook=_unique,
+            )
+        except (ValueError, UnicodeError) as exc:
+            raise ProductionError("invalid_token") from exc
+        require(
+            type(data) is dict
+            and set(data)
+            == {
+                "v",
+                "aud",
+                "identity",
+                "subject",
+                "context",
+                "epoch",
+                "minimum_offset",
+                "expires",
+            },
+            "invalid_token_schema",
+        )
+        require(
+            type(data["v"]) is int
+            and data["v"] == 1
+            and data["aud"] == self.audience
+            and data["identity"] == identity.fingerprint,
+            "foreign_token",
+        )
+        require(type(data["epoch"]) is int and data["epoch"] == epoch, "revoked_token")
+        require(
+            type(data["expires"]) is int and data["expires"] > self.clock(),
+            "expired_token",
+        )
+        require(
+            type(data["minimum_offset"]) is int and data["minimum_offset"] >= 0,
+            "invalid_token_boundary",
+        )
+        require(
+            type(data["subject"]) is str
+            and bool(data["subject"])
+            and type(data["context"]) is str
+            and bool(data["context"]),
+            "invalid_token_context",
+        )
+        return data
+
+
+@dataclass(frozen=True)
+class ReadResult:
+    hit: bool
+    value: Any = None
+    reason: str = ""
+    generation: int | None = None
+
+
+class Reader:
+    def __init__(
+        self,
+        authority: Authority,
+        identity: Identity,
+        tokens: TokenAuthority,
+        mirror: RedisMirror,
+        authorize: Callable[[str, str], bool],
+    ) -> None:
+        self.authority, self.identity, self.tokens, self.mirror, self.authorize = (
+            authority,
+            identity,
+            tokens,
+            mirror,
+            authorize,
+        )
+
+    def read(
+        self, key: str, token: str, *, isolation: str = "read_committed"
+    ) -> ReadResult:
+        """An unsuccessful read must execute origin under its own authorization.
+
+        No cached value is used for repeatable-read/serializable transactions.
+        The authority row read is the cache read's linearization point; an
+        already in-flight read can precede a concurrent revocation/commit.
+        """
+        try:
+            require(isolation == "read_committed", "origin_isolation_required")
+            require(
+                self.identity.binary == binary_fingerprint(), "binary_version_mismatch"
+            )
+            doc, now = self.authority.view()
+            require(doc["identity"] == asdict(self.identity), "identity_mismatch")
+            grant = self.tokens.verify(token, self.identity, doc["policy_epoch"])
+            require(
+                self.authorize(grant["subject"], grant["context"]),
+                "authorization_denied",
+            )
+            require(doc["status"] == "ready", "source_not_ready")
+            require(doc["expires"] > now, "owner_offline")
+            require(
+                0 <= now - doc["updated"] <= self.authority.limits.max_lag_ms,
+                "source_lag_limit",
+            )
+            manifest = doc["manifest"]
+            require(
+                manifest["offset"] >= grant["minimum_offset"],
+                "read_your_writes_origin_required",
+            )
+            require(self.mirror.get(manifest) is not None, "mirror_miss")
+            entry = manifest["outputs"].get(key)
+            require(
+                type(entry) is dict and entry.get("context") == grant["context"],
+                "context_miss",
+            )
+            require(entry.get("valid") is True, "output_invalidated")
+            return ReadResult(True, entry["value"], generation=doc["generation"])
+        except Exception as exc:
+            # Never include an external driver's exception text (DSNs/secrets).
+            reason = (
+                str(exc) if isinstance(exc, ProductionError) else "backend_unavailable"
+            )
+            return ReadResult(False, reason=reason)
+
+
+class Publisher:
+    """Commit all outputs, state and receipts before acknowledging the source."""
+
+    def __init__(
+        self,
+        authority: Authority,
+        identity: Identity,
+        lease: Lease,
+        mirror: RedisMirror,
+        *,
+        fault: Callable[[str], None] = lambda _: None,
+    ) -> None:
+        self.authority, self.identity, self.lease, self.mirror, self.fault = (
+            authority,
+            identity,
+            lease,
+            mirror,
+            fault,
+        )
+
+    def publish(
+        self, *, acknowledge: Callable[[int], None], **generation: Any
+    ) -> dict[str, Any]:
+        self.fault("before_commit")
+        receipt = self.authority.publish(self.lease, self.identity, **generation)
+        self.fault("after_commit")
+        doc, _ = self.authority.view()
+        # A replay of an old transaction must not overwrite the current output.
+        self.mirror.put(doc["manifest"])
+        self.fault("after_mirror")
+        self.fault("before_ack")
+        acknowledge(receipt["offset"])
+        self.fault("after_ack")
+        return receipt
+
+    def recover(self) -> dict[str, Any]:
+        """Resolve lost publication replies by re-reading durable state."""
+        require(self.identity.binary == binary_fingerprint(), "binary_version_mismatch")
+        doc, now = self.authority.view()
+        self.authority._owns(doc, self.lease, now)
+        require(doc["identity"] == asdict(self.identity), "identity_mismatch")
+        require(doc["manifest"] is not None, "aligned_snapshot_required")
+        self.mirror.put(doc["manifest"])
+        return doc["manifest"]

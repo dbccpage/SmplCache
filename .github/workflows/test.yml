@@ -5,6 +5,10 @@ on:
     branches: [ "main", "overnight/**" ]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -135,6 +139,7 @@ jobs:
         WAL_LEVEL=$(docker exec "$PG_CONTAINER" psql -U postgres -d postgres -tAc "SHOW wal_level;")
         echo "Verified PostgreSQL wal_level=${WAL_LEVEL}"
         test "$WAL_LEVEL" = "logical"
+        echo "SMPL_PRODUCTION_PG_CONTAINER=$PG_CONTAINER" >> "$GITHUB_ENV"
         docker exec "$PG_CONTAINER" psql -U postgres -d postgres -c "SELECT pg_create_logical_replication_slot('ci_wal2json_check', 'wal2json'); SELECT pg_drop_replication_slot('ci_wal2json_check');"
 
     - name: Start SQL Server 2022 container
@@ -202,6 +207,56 @@ jobs:
         MONGO_PORT: "27017"
       run: |
         REQUIRE_LIVE_DB_TESTS=1 pytest tests/test_live_containers.py -v
+
+    - name: Start disposable Redis 7 Cluster (three primaries and three replicas)
+      run: |
+        for port in $(seq 7000 7005); do
+          docker run -d --name "smpl-prod-redis-$port" --network host redis:7-alpine \
+            redis-server --port "$port" --cluster-enabled yes \
+            --cluster-config-file "nodes-$port.conf" --cluster-node-timeout 1000 \
+            --cluster-announce-ip 127.0.0.1 --cluster-announce-port "$port" \
+            --cluster-announce-bus-port "$((port + 10000))" \
+            --appendonly yes --maxmemory 64mb --maxmemory-policy noeviction
+        done
+        for port in $(seq 7000 7005); do
+          for attempt in $(seq 1 30); do
+            if docker exec "smpl-prod-redis-$port" redis-cli -p "$port" ping | grep -q PONG; then break; fi
+            sleep 1
+          done
+          docker exec "smpl-prod-redis-$port" redis-cli -p "$port" ping | grep -q PONG
+        done
+        docker exec smpl-prod-redis-7000 redis-cli --cluster create \
+          127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 \
+          127.0.0.1:7003 127.0.0.1:7004 127.0.0.1:7005 --cluster-replicas 1 --cluster-yes
+        for attempt in $(seq 1 30); do
+          if docker exec smpl-prod-redis-7000 redis-cli -p 7000 cluster info | grep -q cluster_state:ok; then break; fi
+          sleep 1
+        done
+        docker exec smpl-prod-redis-7000 redis-cli -p 7000 cluster info | grep -q cluster_state:ok
+
+    - name: Verify production publication, native DML, source restart and Cluster failover
+      env:
+        REQUIRE_PRODUCTION_NATIVE: "1"
+        SMPL_PRODUCTION_DISRUPTIVE: "1"
+        SMPL_TEST_PG_DSN: "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres"
+        SMPL_TEST_REDIS_URL: "redis://127.0.0.1:6379/0"
+      run: |
+        mkdir -p .review-results/production-native
+        git rev-parse HEAD > .review-results/production-native/commit.txt
+        python -m pip freeze > .review-results/production-native/dependencies.txt
+        docker image inspect postgres:16 redis:7-alpine --format '{{json .RepoDigests}}' > .review-results/production-native/images.jsonl
+        docker build -f Dockerfile.production -t smplcache-production:ci .
+        test "$(docker run --rm --entrypoint id smplcache-production:ci -u)" = "10001"
+        docker run --rm --memory 512m --cpus 1 smplcache-production:ci --help
+        python -m pytest tests/production_native.py -v --junitxml=.review-results/production-native/junit.xml
+
+    - name: Upload production release evidence
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: production-native-results
+        path: .review-results/production-native/
+        include-hidden-files: true
 
     - name: Build and validate hardened Dockerfile image
       run: |

@@ -25,6 +25,31 @@ phase contract. Every repaired regression must be rerun on the eventual review
 head, followed by Black, mypy, the full non-container suite, required native CI
 and applicable browser/mutation checks. A test definition alone is not a receipt.
 
+## First deployment profile under validation
+
+The requested first profile is [PostgreSQL 16 with Redis 7, including Redis
+Cluster](production_profile.md). It now has a dedicated generation protocol,
+native source worker, reader authorization boundary, bounded container and native
+release suite. The legacy diagnostic API retains the bounded behavior in the
+table above. The production implementation does not expand the SQL admission
+matrix or certify other databases.
+
+| Gate | Implementation and executable checks |
+| --- | --- |
+| Identity and ownership | `production.Authority`; identity mismatch, durable lease/fence, stale owner and concurrent native control-session tests |
+| Publication and ack | Whole-generation SQL transaction; five process-death boundaries, unknown commit reply and retained replay tests |
+| Reconstruction and replay | `PostgresSource.snapshot`; exported-snapshot alignment, native slot/retention checks, process restart and independent SQL oracle |
+| Readers and authorization | Signed grants, minimum LSN, bounded-lag clock, native SELECT/schema USAGE revocation, context isolation and epoch tests |
+| Native DML | `tests/production_native.py`; eleven committed/aborted DML scenarios plus explicit TRUNCATE/DDL/partition/inheritance/RLS/replica-identity refusal |
+| Recovery and limits | Fault and mutation campaigns, bounded codec/state, backpressure, disk-full/corruption, non-root 512 MiB container, redacted incident artifacts |
+| Redis Cluster | One generation key per namespace, six-node native cluster, failover recovery and stale-copy refusal |
+
+These implementations remain **pending release evidence** until the required
+checks pass on their review head. Native receipts are retained as the
+`production-native-results` Actions artifact; mutation evidence is separate.
+PostgreSQL primary promotion requires origin fallback and a new aligned
+namespace; transparent promotion is outside this first profile.
+
 ## Reproducible competitive comparison
 
 No competitive result is claimed by Phase 7. Use the current

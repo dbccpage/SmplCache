@@ -1,0 +1,912 @@
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
+# Copyright: Copyright 2026 Jeremy Carroll
+"""Explicit native release gate: pytest tests/production_native.py (not unit CI)."""
+
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import uuid
+
+import pytest
+
+from smplcache import ReadContext, parse_sql
+from smplcache.production import (
+    Identity,
+    Limits,
+    ProductionError,
+    Publisher,
+    Reader,
+    RedisMirror,
+    TokenAuthority,
+    binary_fingerprint,
+    encode,
+)
+from smplcache.production_postgres import PostgresSource, PostgresWorker
+from smplcache.production_runtime import Binding, RuntimeCatalog
+
+
+@contextmanager
+def native(*, cluster=False, limits=Limits(), prepare=None):
+    if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
+        pytest.skip("Explicit production native services are not enabled")
+    import psycopg
+    import redis
+
+    suffix = uuid.uuid4().hex[:12]
+    schema, slot, namespace = (
+        f"smplp_{suffix}",
+        f"smplp_{suffix}",
+        f"production-{suffix}",
+    )
+    dsn = os.environ["SMPL_TEST_PG_DSN"]
+    conn = psycopg.connect(dsn, autocommit=True)
+    client = (
+        redis.RedisCluster(host="127.0.0.1", port=7000, socket_timeout=3)
+        if cluster
+        else redis.Redis.from_url(os.environ["SMPL_TEST_REDIS_URL"], socket_timeout=3)
+    )
+    conn.execute(f'CREATE SCHEMA "{schema}"')
+    conn.execute(
+        f'CREATE TABLE "{schema}".items (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount NUMERIC)'
+    )
+    conn.execute(f'ALTER TABLE "{schema}".items REPLICA IDENTITY FULL')
+    conn.execute(f'INSERT INTO "{schema}".items VALUES (1,1,10), (2,2,20)')
+    if prepare is not None:
+        prepare(conn, schema)
+    parsed = parse_sql(
+        f"SELECT SUM(amount) FROM {schema}.items WHERE tenant_id = current_setting('app.tenant_id')::int",
+        dialect="postgres",
+    )
+    assert parsed.is_supported and parsed.shape is not None
+    contexts = [
+        ReadContext(
+            {"app.tenant_id": t}, source_id="pg", policy_version="native-grants-v1"
+        )
+        for t in (1, 2)
+    ]
+    catalog = RuntimeCatalog(
+        [
+            Binding(f"tenant-{t}", parsed.shape, context)
+            for t, context in zip((1, 2), contexts)
+        ]
+    )
+    source = PostgresSource(dsn, slot, catalog.relations, limits=limits)
+    incarnation, schema_hash = source.inspect()
+    identity = Identity(
+        "pg",
+        incarnation,
+        slot,
+        catalog.fingerprint,
+        schema_hash,
+        "native-grants-v1",
+        binary_fingerprint(),
+    )
+    authority = source.authority(namespace)
+    lease = authority.acquire(identity, "native-owner", 300_000)
+    mirror = RedisMirror(client, namespace, limits=limits)
+    publisher = Publisher(authority, identity, lease, mirror)
+    worker = PostgresWorker(source, catalog, publisher)
+    tokens = TokenAuthority(b"native-test-key-only" * 2, namespace)
+    subject = conn.execute("SELECT current_user").fetchone()[0]
+    grants = {subject: frozenset(c.digest for c in contexts)}
+    reader = Reader(
+        authority,
+        identity,
+        tokens,
+        mirror,
+        source.authorizer(identity, grants, authority),
+    )
+    started = time.monotonic()
+    try:
+        worker.bootstrap()
+        yield {
+            "schema": schema,
+            "slot": slot,
+            "namespace": namespace,
+            "dsn": dsn,
+            "conn": conn,
+            "source": source,
+            "identity": identity,
+            "authority": authority,
+            "publisher": publisher,
+            "worker": worker,
+            "catalog": catalog,
+            "tokens": tokens,
+            "contexts": contexts,
+            "subject": subject,
+            "reader": reader,
+            "client": client,
+        }
+    finally:
+        try:
+            incident = authority.incident()
+            incident["test_duration_ms"] = int((time.monotonic() - started) * 1000)
+            directory = Path(".review-results/production-native")
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / f"{suffix}.json").write_text(
+                json.dumps(incident, indent=2), encoding="utf-8"
+            )
+        finally:
+            conn.close()
+            # Only resources created with this test's fresh UUID are removed.
+            with psycopg.connect(dsn, autocommit=True) as cleanup:
+                if cleanup.execute(
+                    "SELECT 1 FROM pg_replication_slots WHERE slot_name=%s", (slot,)
+                ).fetchone():
+                    cleanup.execute("SELECT pg_drop_replication_slot(%s)", (slot,))
+                cleanup.execute(f'DROP SCHEMA "{schema}" CASCADE')
+                cleanup.execute(
+                    "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
+                )
+            client.delete(mirror.prefix + "current")
+            client.close()
+
+
+def grant(stack, tenant=1, **changes):
+    args = dict(
+        subject=stack["subject"],
+        context=stack["contexts"][tenant - 1].digest,
+        policy_epoch=stack["authority"].view()[0]["policy_epoch"],
+    )
+    args.update(changes)
+    return stack["tokens"].issue(stack["identity"], **args)
+
+
+def catch_up(stack):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if not stack["worker"].poll():
+            return
+    pytest.fail("native source did not catch up within 30 seconds")
+
+
+def assert_oracle(stack):
+    manifest = stack["authority"].view()[0]["manifest"]
+    for tenant in (1, 2):
+        expected = (
+            stack["conn"]
+            .execute(
+                f'SELECT SUM(amount) FROM "{stack["schema"]}".items WHERE tenant_id=%s',
+                (tenant,),
+            )
+            .fetchone()[0]
+        )
+        result = stack["reader"].read(f"tenant-{tenant}", grant(stack, tenant))
+        assert result.hit, result.reason
+        assert result.value == {(): expected}
+        assert result.generation == manifest["generation"]
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "insert",
+        "update",
+        "delete",
+        "upsert",
+        "merge",
+        "copy",
+        "large_transaction",
+        "savepoint",
+        "rollback",
+        "trigger",
+        "cascade",
+    ],
+)
+def test_production_native_dml_effects(operation):
+    def prepare(conn, schema):
+        if operation == "cascade":
+            conn.execute(f'CREATE TABLE "{schema}".parents(id INTEGER PRIMARY KEY)')
+            conn.execute(f'INSERT INTO "{schema}".parents VALUES(1),(2)')
+            conn.execute(
+                f'ALTER TABLE "{schema}".items ADD CONSTRAINT parent_fk FOREIGN KEY(tenant_id) REFERENCES "{schema}".parents(id) ON DELETE CASCADE'
+            )
+
+    with native(prepare=prepare) as s:
+        conn, table = s["conn"], f'"{s["schema"]}".items'
+        if operation == "insert":
+            conn.execute(f"INSERT INTO {table} VALUES(3,1,30)")
+        elif operation == "update":
+            conn.execute(f"UPDATE {table} SET tenant_id=2, amount=99 WHERE id=1")
+        elif operation == "delete":
+            conn.execute(f"DELETE FROM {table} WHERE id=2")
+        elif operation == "upsert":
+            conn.execute(
+                f"INSERT INTO {table} VALUES(1,2,44),(3,1,55) ON CONFLICT(id) DO UPDATE SET tenant_id=excluded.tenant_id,amount=excluded.amount"
+            )
+        elif operation == "merge":
+            conn.execute(
+                f"MERGE INTO {table} t USING (VALUES(1,2,70),(3,1,80)) s(id,tenant_id,amount) ON t.id=s.id WHEN MATCHED THEN UPDATE SET tenant_id=s.tenant_id,amount=s.amount WHEN NOT MATCHED THEN INSERT VALUES(s.id,s.tenant_id,s.amount)"
+            )
+        elif operation == "copy":
+            with conn.cursor().copy(
+                f"COPY {table}(id,tenant_id,amount) FROM STDIN"
+            ) as copy:
+                for i in range(3, 103):
+                    copy.write_row((i, i % 2 + 1, Decimal(i)))
+        elif operation == "large_transaction":
+            with conn.transaction():
+                for i in range(3, 259):
+                    conn.execute(
+                        f"INSERT INTO {table} VALUES(%s,%s,%s)", (i, i % 2 + 1, i)
+                    )
+                conn.execute(f"UPDATE {table} SET amount=amount+1")
+        elif operation == "savepoint":
+            with conn.transaction():
+                conn.execute(f"INSERT INTO {table} VALUES(3,1,30)")
+                conn.execute("SAVEPOINT a")
+                conn.execute(f"DELETE FROM {table}")
+                conn.execute("ROLLBACK TO SAVEPOINT a")
+                conn.execute(f"UPDATE {table} SET amount=55 WHERE id=2")
+        elif operation == "rollback":
+            conn.execute("BEGIN")
+            conn.execute(f"DELETE FROM {table}")
+            conn.execute("ROLLBACK")
+        elif operation == "trigger":
+            # A trigger on an unrelated table writes a managed relation; its
+            # physical effect must be observed even though the trigger table is
+            # absent from the cache's relation filter.
+            conn.execute(f'CREATE TABLE "{s["schema"]}".incoming(id INTEGER)')
+            conn.execute(
+                f'CREATE FUNCTION "{s["schema"]}".forward() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO {table} VALUES(NEW.id,1,77); RETURN NEW; END $$'
+            )
+            conn.execute(
+                f'CREATE TRIGGER forward AFTER INSERT ON "{s["schema"]}".incoming FOR EACH ROW EXECUTE FUNCTION "{s["schema"]}".forward()'
+            )
+            conn.execute(f'INSERT INTO "{s["schema"]}".incoming VALUES(3)')
+        else:
+            conn.execute(f'DELETE FROM "{s["schema"]}".parents WHERE id=1')
+        catch_up(s)
+        assert_oracle(s)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "truncate",
+        "schema_change",
+        "drop_readd_column",
+        "deferred_primary_key",
+        "partition",
+        "inheritance",
+        "rls",
+        "replica_identity",
+    ],
+)
+def test_production_unobserved_effects_gate_reads(operation):
+    with native() as s:
+        table = f'"{s["schema"]}".items'
+        if operation == "truncate":
+            s["conn"].execute(f"TRUNCATE {table}")
+        elif operation == "schema_change":
+            s["conn"].execute(f"ALTER TABLE {table} ADD COLUMN extra INTEGER")
+        elif operation == "drop_readd_column":
+            with s["conn"].transaction():
+                s["conn"].execute(f"ALTER TABLE {table} DROP COLUMN amount")
+                s["conn"].execute(f"ALTER TABLE {table} ADD COLUMN amount NUMERIC")
+        elif operation == "deferred_primary_key":
+            s["conn"].execute(
+                f"ALTER TABLE {table} DROP CONSTRAINT items_pkey, ADD PRIMARY KEY(id) DEFERRABLE INITIALLY DEFERRED"
+            )
+        elif operation == "partition":
+            s["conn"].execute(
+                f'CREATE TABLE "{s["schema"]}".parent (LIKE {table} INCLUDING ALL) PARTITION BY RANGE(id)'
+            )
+            s["conn"].execute(
+                f'ALTER TABLE "{s["schema"]}".parent ATTACH PARTITION {table} FOR VALUES FROM (0) TO (100)'
+            )
+        elif operation == "inheritance":
+            s["conn"].execute(
+                f'CREATE TABLE "{s["schema"]}".child () INHERITS ({table})'
+            )
+            s["conn"].execute(f'INSERT INTO "{s["schema"]}".child VALUES(3,1,99)')
+        elif operation == "rls":
+            s["conn"].execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+        else:
+            s["conn"].execute(f"ALTER TABLE {table} REPLICA IDENTITY DEFAULT")
+        assert not s["reader"].read("tenant-1", grant(s)).hit
+        with pytest.raises(ProductionError):
+            s["worker"].poll()
+        assert s["authority"].view()[0]["status"] == "blocked"
+
+
+def test_production_native_publication_ack_crash_and_restart():
+    with native() as s:
+        before = s["authority"].view()[0]["manifest"]["offset"]
+        s["conn"].execute(
+            f'UPDATE "{s["schema"]}".items SET tenant_id=3-tenant_id,amount=amount+7'
+        )
+
+        def crash(point):
+            if point == "after_commit":
+                raise ConnectionError("lost publication reply")
+
+        s["publisher"].fault = crash
+        with pytest.raises(ConnectionError):
+            s["worker"].poll()
+        durable = s["authority"].view()[0]["manifest"]
+        assert durable["offset"] > before
+        s["authority"].release(s["publisher"].lease)
+        lease = s["authority"].acquire(s["identity"], "recovery-owner", 300_000)
+        recovered = Publisher(
+            s["source"].authority(s["namespace"]),
+            s["identity"],
+            lease,
+            s["publisher"].mirror,
+        )
+        s["worker"] = PostgresWorker(s["source"], s["catalog"], recovered)
+        s["worker"].recover()
+        assert s["authority"].view()[0]["generation"] == durable["generation"]
+        catch_up(s)
+        assert_oracle(s)
+
+
+def test_production_concurrent_control_sessions_and_owner_election():
+    with native() as s:
+
+        def view(_):
+            return s["source"].authority(s["namespace"]).view()[0]["generation"]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            assert list(pool.map(view, range(24))) == [1] * 24
+        s["authority"].release(s["publisher"].lease)
+
+        def acquire(index):
+            try:
+                return (
+                    s["source"]
+                    .authority(s["namespace"])
+                    .acquire(s["identity"], f"contender-{index}")
+                )
+            except ProductionError as exc:
+                assert str(exc) == "owner_already_active"
+                return None
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            winners = [
+                lease for lease in pool.map(acquire, range(8)) if lease is not None
+            ]
+        assert len(winners) == 1 and winners[0].fence > s["publisher"].lease.fence
+        with pytest.raises(ProductionError, match="stale_or_expired_owner"):
+            s["publisher"].recover()
+
+
+@pytest.mark.parametrize(
+    "point",
+    ["before_commit", "after_commit", "after_mirror", "before_ack", "after_ack"],
+)
+def test_production_native_worker_process_death(point):
+    with native() as s:
+        before = s["authority"].view()[0]["generation"]
+        s["authority"].release(s["publisher"].lease)
+        s["conn"].execute(
+            f'UPDATE "{s["schema"]}".items SET amount=amount+17,tenant_id=3-tenant_id'
+        )
+        config = {
+            "sql": f"SELECT SUM(amount) FROM {s['schema']}.items WHERE tenant_id = current_setting('app.tenant_id')::int",
+            "dsn": s["dsn"],
+            "slot": s["slot"],
+            "namespace": s["namespace"],
+            "identity": asdict(s["identity"]),
+            "point": point,
+            "redis_url": os.environ["SMPL_TEST_REDIS_URL"],
+        }
+        killed = subprocess.run(
+            [sys.executable, "scripts/check_production_worker_crash.py"],
+            input=json.dumps(config),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=20,
+        )
+        assert killed.returncode == 72, killed.stderr
+        assert s["authority"].view()[0]["generation"] == before + (
+            point != "before_commit"
+        )
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                lease = s["authority"].acquire(
+                    s["identity"], "post-crash-owner", 300_000
+                )
+                break
+            except ProductionError:
+                assert time.monotonic() < deadline
+                time.sleep(0.1)
+        publisher = Publisher(
+            s["authority"], s["identity"], lease, s["publisher"].mirror
+        )
+        s["worker"] = PostgresWorker(s["source"], s["catalog"], publisher)
+        s["worker"].recover()
+        catch_up(s)
+        assert_oracle(s)
+
+
+def test_production_native_authorization_revocation():
+    with native() as s:
+        role = "smpl_role_" + uuid.uuid4().hex[:10]
+        conn = s["conn"]
+        try:
+            conn.execute(f'CREATE ROLE "{role}"')
+            conn.execute(f'GRANT USAGE ON SCHEMA "{s["schema"]}" TO "{role}"')
+            conn.execute(f'GRANT SELECT ON "{s["schema"]}".items TO "{role}"')
+            authorize = s["source"].authorizer(
+                s["identity"],
+                {role: frozenset({s["contexts"][0].digest})},
+                s["authority"],
+            )
+            reader = Reader(
+                s["authority"],
+                s["identity"],
+                s["tokens"],
+                s["publisher"].mirror,
+                authorize,
+            )
+            token = grant(s, subject=role)
+            assert reader.read("tenant-1", token).hit
+            assert not reader.read("tenant-2", token).hit
+            conn.execute(f'REVOKE USAGE ON SCHEMA "{s["schema"]}" FROM "{role}"')
+            assert not reader.read("tenant-1", token).hit
+            conn.execute(f'GRANT USAGE ON SCHEMA "{s["schema"]}" TO "{role}"')
+            assert reader.read("tenant-1", token).hit
+            conn.execute(f'REVOKE SELECT ON "{s["schema"]}".items FROM "{role}"')
+            assert not reader.read("tenant-1", token).hit
+            s["authority"].revoke()
+            conn.execute(f'GRANT SELECT ON "{s["schema"]}".items TO "{role}"')
+            assert not reader.read("tenant-1", token).hit
+        finally:
+            conn.execute(f'DROP OWNED BY "{role}"')
+            conn.execute(f'DROP ROLE "{role}"')
+
+
+def test_production_native_retention_gap_and_backpressure():
+    with native(limits=replace(Limits(), max_events=3)) as s:
+        before = s["authority"].view()[0]["manifest"]
+        s["conn"].execute(
+            f'INSERT INTO "{s["schema"]}".items SELECT i,1,i FROM generate_series(3,10) i'
+        )
+        with pytest.raises(ProductionError, match="transaction_event_limit"):
+            s["worker"].poll()
+        assert s["authority"].view()[0]["manifest"] == before
+        assert not s["reader"].read("tenant-1", grant(s)).hit
+    with native() as s:
+        s["conn"].execute("SELECT pg_drop_replication_slot(%s)", (s["slot"],))
+        assert not s["reader"].read("tenant-1", grant(s)).hit
+        with pytest.raises(ProductionError, match="source_slot_lost"):
+            s["worker"].poll()
+        assert not s["reader"].read("tenant-1", grant(s)).hit
+
+
+def test_production_native_exported_snapshot_alignment_and_fencing():
+    with native() as s:
+        source = PostgresSource(
+            s["dsn"], s["slot"] + "_aligned", s["catalog"].relations
+        )
+        identity = replace(s["identity"], stream=source.slot)
+        namespace = s["namespace"] + "-aligned"
+        authority = source.authority(namespace)
+        lease = authority.acquire(identity, "aligned-owner", 300_000)
+        mirror = RedisMirror(s["client"], namespace)
+        publisher = Publisher(authority, identity, lease, mirror)
+        try:
+            with source.snapshot(identity) as (tables, offset):
+                # This commit occurs AFTER the exported snapshot. Reconstruction
+                # must exclude it and subsequent native replay include it once.
+                s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+33')
+                s["catalog"].bootstrap(publisher, tables, offset, lambda _: None)
+                assert authority.view()[0]["manifest"]["outputs"]["tenant-1"][
+                    "value"
+                ] == {(): Decimal(10)}
+            source.acknowledge(authority, identity, offset)
+            second = source.authority(namespace)
+            with pytest.raises(ProductionError, match="owner_already_active"):
+                second.acquire(identity, "competitor")
+            worker = PostgresWorker(source, s["catalog"], publisher)
+            for _ in range(20):
+                if not worker.poll():
+                    break
+            assert authority.view()[0]["manifest"]["outputs"]["tenant-1"]["value"] == {
+                (): Decimal(43)
+            }
+            authority.release(lease)
+            newer = second.acquire(identity, "competitor", 300_000)
+            with pytest.raises(ProductionError, match="stale_or_expired_owner"):
+                publisher.recover()
+            assert newer.fence > lease.fence
+        finally:
+            if (
+                s["conn"]
+                .execute(
+                    "SELECT 1 FROM pg_replication_slots WHERE slot_name=%s",
+                    (source.slot,),
+                )
+                .fetchone()
+            ):
+                s["conn"].execute("SELECT pg_drop_replication_slot(%s)", (source.slot,))
+            s["conn"].execute(
+                "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
+            )
+            s["client"].delete(mirror.prefix + "current")
+
+
+def test_production_native_external_slot_advance_gates_reads():
+    with native() as s:
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+73')
+        s["conn"].execute(
+            "SELECT pg_replication_slot_advance(%s, pg_current_wal_lsn())", (s["slot"],)
+        )
+        assert not s["reader"].read("tenant-1", grant(s)).hit
+        with pytest.raises(ProductionError, match="source_offset_gap"):
+            s["worker"].poll()
+        assert s["authority"].view()[0]["status"] == "blocked"
+
+
+def test_production_native_idle_wal_advances_without_losing_open_transaction():
+    import psycopg
+    from smplcache.debezium import parse_postgres_lsn
+
+    with native(limits=replace(Limits(), max_lag_ms=3000)) as s:
+        initial = s["authority"].view()[0]["manifest"]
+        with psycopg.connect(s["dsn"]) as pending:
+            pending.execute(f'UPDATE "{s["schema"]}".items SET amount=amount+29')
+            # The row transaction is still uncommitted. Only control WAL and
+            # earlier eligible commits may be acknowledged by these idle peeks.
+            for _ in range(2):
+                before = s["authority"].view()[0]["manifest"]["offset"]
+                time.sleep(1.05)
+                s["authority"].renew(s["publisher"].lease)
+                assert not s["worker"].poll()
+                current = s["authority"].view()[0]["manifest"]
+                assert current["offset"] > before
+                assert current["outputs"] == initial["outputs"]
+                confirmed = (
+                    s["conn"]
+                    .execute(
+                        "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=%s",
+                        (s["slot"],),
+                    )
+                    .fetchone()[0]
+                )
+                assert parse_postgres_lsn(confirmed) == current["offset"]
+            pending.commit()
+        catch_up(s)
+        assert_oracle(s)
+        assert s["authority"].view()[0]["manifest"]["outputs"]["tenant-1"]["value"] == {
+            (): Decimal(39)
+        }
+
+
+def test_production_native_non_utf8_binary_order_is_refused():
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
+        pytest.skip("Explicit production native services are not enabled")
+    dsn = os.environ["SMPL_TEST_PG_DSN"]
+    database = "smpl_encoding_" + uuid.uuid4().hex[:12]
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(
+            sql.SQL(
+                "CREATE DATABASE {} TEMPLATE template0 ENCODING 'EUC_JP' LC_COLLATE 'C' LC_CTYPE 'C'"
+            ).format(sql.Identifier(database))
+        )
+        try:
+            foreign = make_conninfo(dsn, dbname=database)
+            with psycopg.connect(foreign, autocommit=True) as conn:
+                assert "α" < "あ"
+                assert not conn.execute(
+                    'SELECT %s::text COLLATE "C" < %s::text', ("α", "あ")
+                ).fetchone()[0]
+            with pytest.raises(ProductionError, match="utf8_source_required"):
+                PostgresSource(foreign, "unused", {"public.items"}).inspect()
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
+
+
+def test_production_native_builtin_collation_identity_required():
+    with native() as s:
+        s["conn"].execute(
+            f'CREATE COLLATION "{s["schema"]}"."C" (provider=icu, locale=\'und-u-ks-level2\', deterministic=false)'
+        )
+        assert (
+            s["conn"]
+            .execute(f'SELECT \'a\' COLLATE "{s["schema"]}"."C" = \'A\'')
+            .fetchone()[0]
+        )
+        s["conn"].execute(
+            f'ALTER TABLE "{s["schema"]}".items ADD COLUMN label TEXT COLLATE "{s["schema"]}"."C"'
+        )
+        with pytest.raises(ProductionError, match="source_collation_unverified"):
+            s["source"].inspect()
+        assert not s["reader"].read("tenant-1", grant(s)).hit
+        s["conn"].execute(
+            f'ALTER TABLE "{s["schema"]}".items ALTER COLUMN label TYPE TEXT COLLATE pg_catalog."C"'
+        )
+        # The actual built-in binary collation remains admitted.
+        s["source"].inspect()
+
+
+def test_production_native_avg_origin_required():
+    from decimal import localcontext
+
+    with native() as s:
+        origin = (
+            s["conn"]
+            .execute("SELECT AVG(n) FROM (VALUES(1::numeric),(0),(0)) x(n)")
+            .fetchone()[0]
+        )
+        with localcontext() as context:
+            context.prec = 28
+            assert origin != Decimal(1) / Decimal(3)
+        parsed = parse_sql(f'SELECT AVG(amount) FROM {s["schema"]}.items')
+        assert parsed.is_supported
+        with pytest.raises(
+            ProductionError, match="postgres_avg_rounding_profile_unverified"
+        ):
+            Binding("average", parsed.shape, s["contexts"][0])
+
+
+@pytest.mark.parametrize("literal", ["1e-20000", "1e131072"])
+def test_production_native_out_of_range_query_literal_refused(literal):
+    import psycopg
+
+    with native() as s:
+        sql = f'SELECT COUNT(*) FROM {s["schema"]}.items WHERE amount > {literal}'
+        s["conn"].execute(f'DELETE FROM "{s["schema"]}".items')
+        with pytest.raises(psycopg.errors.NumericValueOutOfRange):
+            s["conn"].execute(sql)
+        parsed = parse_sql(sql)
+        assert parsed.is_supported
+        with pytest.raises(ProductionError, match="postgres_numeric_range_exceeded"):
+            Binding("out", parsed.shape, s["contexts"][0])
+
+
+def test_production_native_numeric_sum_overflow_refuses_without_ack():
+    import psycopg
+
+    with native() as s:
+        before = s["authority"].view()[0]["manifest"]
+        s["conn"].execute(
+            f'UPDATE "{s["schema"]}".items SET tenant_id=1, amount=(\'9\' || repeat(\'0\',131071) || \'.1\')::numeric'
+        )
+        with pytest.raises(psycopg.errors.NumericValueOutOfRange):
+            s["conn"].execute(f'SELECT SUM(amount) FROM "{s["schema"]}".items')
+        confirmed_before = (
+            s["conn"]
+            .execute(
+                "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=%s",
+                (s["slot"],),
+            )
+            .fetchone()[0]
+        )
+        with pytest.raises(ProductionError, match="postgres_numeric_range_exceeded"):
+            s["worker"].poll()
+        assert s["authority"].view()[0]["manifest"] == before
+        assert (
+            s["conn"]
+            .execute(
+                "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=%s",
+                (s["slot"],),
+            )
+            .fetchone()[0]
+            == confirmed_before
+        )
+        assert not s["reader"].read("tenant-1", grant(s)).hit
+
+
+def test_production_redis_cluster_failover_and_stale_copy():
+    import redis
+
+    with native(cluster=True) as s:
+        assert_oracle(s)
+        mirror = s["publisher"].mirror
+        old = s["authority"].view()[0]["manifest"]
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+99')
+        catch_up(s)
+        current = s["authority"].view()[0]["manifest"]
+        key = mirror.key(current)
+        port = None
+        control = redis.Redis(host="127.0.0.1", port=7000, socket_timeout=3)
+        slot = control.execute_command("CLUSTER", "KEYSLOT", key)
+        for record in control.execute_command("CLUSTER", "SLOTS"):
+            if record[0] <= slot <= record[1]:
+                assert len(record) > 3, "required cluster replica missing"
+                port = record[3][1]
+                break
+        assert port is not None
+        replica = redis.Redis(host="127.0.0.1", port=port, socket_timeout=3)
+        replica.execute_command("CLUSTER", "FAILOVER")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                if replica.execute_command("ROLE")[0] != b"master":
+                    time.sleep(0.1)
+                    continue
+                owners = control.execute_command("CLUSTER", "SLOTS")
+                if not any(
+                    record[0] <= slot <= record[1] and record[2][1] == port
+                    for record in owners
+                ):
+                    time.sleep(0.1)
+                    continue
+                s["publisher"].recover()
+                if s["reader"].read("tenant-1", grant(s)).hit:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.1)
+        else:
+            pytest.fail("Redis Cluster did not recover within 20 seconds")
+        s["client"].set(key, encode(old))
+        assert not s["reader"].read("tenant-1", grant(s)).hit
+        s["publisher"].recover()
+        assert_oracle(s)
+        with redis.RedisCluster(
+            host="127.0.0.1", port=7000, socket_timeout=3
+        ) as topology:
+            # KEYS defaults to a single node. Check the logical key union across
+            # primaries and replicas after a confirmed promotion instead.
+            assert set(
+                topology.keys(
+                    mirror.prefix + "*", target_nodes=redis.RedisCluster.ALL_NODES
+                )
+            ) == {key.encode()}
+        control.close()
+        replica.close()
+
+
+def test_production_source_process_restart():
+    if os.environ.get("SMPL_PRODUCTION_DISRUPTIVE") != "1":
+        pytest.fail("Dedicated disposable PostgreSQL restart gate was not enabled")
+    with native() as s:
+        container = os.environ["SMPL_PRODUCTION_PG_CONTAINER"]
+        assert container and container.isalnum()
+        checked = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Config.Image}}", container],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        assert checked.stdout.strip() == "postgres:16"
+        before = s["authority"].view()[0]["generation"]
+        s["conn"].close()
+        subprocess.run(
+            ["docker", "restart", container],
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                s["source"].assert_identity(s["identity"])
+                break
+            except Exception:
+                time.sleep(0.2)
+        else:
+            pytest.fail("PostgreSQL did not recover within 30 seconds")
+        import psycopg
+
+        s["conn"] = psycopg.connect(s["dsn"], autocommit=True)
+        s["worker"].recover()
+        assert s["authority"].view()[0]["generation"] == before
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+2')
+        catch_up(s)
+        assert_oracle(s)
+        s["conn"].close()
+
+
+def test_production_bounded_nonroot_worker_container():
+    with native(cluster=True) as s:
+        config = {
+            "namespace": s["namespace"],
+            "source_id": "pg",
+            "slot": s["slot"],
+            "policy_version": "native-grants-v1",
+            "postgres_dsn_env": "SMPL_TEST_PG_DSN",
+            "redis_url_env": "SMPL_TEST_CLUSTER_URL",
+            "redis_cluster": True,
+            "bindings": [
+                {
+                    "key": f"tenant-{tenant}",
+                    "sql": f"SELECT SUM(amount) FROM {s['schema']}.items WHERE tenant_id = current_setting('app.tenant_id')::int",
+                    "context": {"app.tenant_id": tenant},
+                }
+                for tenant in (1, 2)
+            ],
+            "limits": {},
+        }
+        path = (
+            Path(".review-results/production-native") / f"{s['namespace']}-worker.json"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(config), encoding="utf-8")
+        path.chmod(0o644)
+        name = "smpl-worker-" + uuid.uuid4().hex[:10]
+        env = {**os.environ, "SMPL_TEST_CLUSTER_URL": "redis://127.0.0.1:7000/0"}
+        s["authority"].release(s["publisher"].lease)
+        worker = subprocess.Popen(
+            [
+                "docker",
+                "run",
+                "--name",
+                name,
+                "--network",
+                "host",
+                "--memory",
+                "512m",
+                "--cpus",
+                "1",
+                "-e",
+                "SMPL_TEST_PG_DSN",
+                "-e",
+                "SMPL_TEST_CLUSTER_URL",
+                "-v",
+                f"{path.resolve()}:/etc/smplcache.json:ro",
+                "smplcache-production:ci",
+                "run",
+                "--config",
+                "/etc/smplcache.json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+        try:
+            s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+51')
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if worker.poll() is not None:
+                    stdout, stderr = worker.communicate(timeout=5)
+                    pytest.fail(f"production container exited: {stdout} {stderr}")
+                try:
+                    assert_oracle(s)
+                    break
+                except AssertionError:
+                    time.sleep(0.2)
+            else:
+                pytest.fail("bounded production worker did not catch up in 30 seconds")
+            configured = subprocess.run(
+                [
+                    "docker",
+                    "inspect",
+                    "--format",
+                    "{{.HostConfig.Memory}} {{.State.OOMKilled}}",
+                    name,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            assert configured.stdout.strip() == "536870912 false"
+            measured = subprocess.run(
+                ["docker", "stats", "--no-stream", "--format", "{{json .}}", name],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            (path.parent / f"{s['namespace']}-memory.json").write_text(
+                measured.stdout, encoding="utf-8"
+            )
+        finally:
+            subprocess.run(
+                ["docker", "stop", "--time", "10", name],
+                capture_output=True,
+                timeout=20,
+            )
+            worker.communicate(timeout=15)
+            subprocess.run(
+                ["docker", "rm", name], capture_output=True, check=True, timeout=10
+            )

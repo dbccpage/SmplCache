@@ -24,12 +24,17 @@ dependencies = [
 
 [project.scripts]
 smplcache = "smplcache.cli:main"
+smplcache-production = "smplcache.production_cli:main"
 
 [project.urls]
 "Homepage" = "https://github.com/dbccpage/smplcache"
 "Bug Tracker" = "https://github.com/dbccpage/smplcache/issues"
 
 [project.optional-dependencies]
+production = [
+    "psycopg[binary]>=3.1.0",
+    "redis>=5.0.0",
+]
 browser = [
     "playwright>=1.48",
 ]

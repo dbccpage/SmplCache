@@ -21,6 +21,54 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 MUTANTS = [
     (
+        "production-fence-unchecked",
+        "production.py",
+        'and doc["fence"] == lease.fence',
+        "and True",
+    ),
+    (
+        "production-generation-unchecked",
+        "production.py",
+        'doc["generation"] == expected_generation',
+        "True",
+    ),
+    (
+        "production-source-gap-unchecked",
+        "production.py",
+        "previous_offset == actual_offset",
+        "True",
+    ),
+    (
+        "production-token-signature-unchecked",
+        "production.py",
+        "hmac.compare_digest(signature, expected)",
+        "True",
+    ),
+    (
+        "production-token-revocation-unchecked",
+        "production.py",
+        'data["epoch"] == epoch',
+        "True",
+    ),
+    (
+        "production-mirror-unchecked",
+        "production.py",
+        "type(value) is dict and value == manifest",
+        "type(value) is dict",
+    ),
+    (
+        "production-snapshot-digest-unchecked",
+        "production.py",
+        'manifest.get("digest") == expected_digest',
+        "True",
+    ),
+    (
+        "production-read-your-writes-unchecked",
+        "production.py",
+        'manifest["offset"] >= grant["minimum_offset"]',
+        "True",
+    ),
+    (
         "audit-hash-unchecked",
         "audit.py",
         '_hash({k: v for k, v in block.items() if k != "hash"}) != digest',
@@ -372,6 +420,7 @@ def main() -> int:
                 "test_relational_integration.py",
                 "test_windows_recursion.py",
                 "test_audit_export.py",
+                "test_production_protocol.py",
             ):
                 shutil.copyfile(
                     ROOT / "tests" / test_file, sandbox / "tests" / test_file
@@ -410,6 +459,7 @@ def main() -> int:
                         "tests/test_relational_integration.py",
                         "tests/test_windows_recursion.py",
                         "tests/test_audit_export.py",
+                        "tests/test_production_protocol.py",
                         "-k",
                         "not operator_stream and not context_partition_stream and not stream_oracle and not near_cancellation and not transport_roundtrip_property",
                     ],

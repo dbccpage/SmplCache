@@ -9,6 +9,11 @@ Redis Cluster implementation. Checkpoint identity and read-freshness obligations
 remain with the caller. See the [PR 27 review and validation contract](docs/reviews/pr27-publication-and-testing.md)
 before treating the diagnostic engine as a production cache service.
 
+An opt-in [PostgreSQL 16 / Redis 7 profile](docs/production_profile.md) adds a
+durable generation authority, aligned native WAL worker, authenticated reader
+grants, and a Redis Cluster mirror. Its [release gates](docs/production_release_gates.md)
+track the required evidence separately from the diagnostic API.
+
 SmplCache checks explicit evidence before maintaining admitted SQL results.
 Implemented profiles include row-local predicates, conditional aggregates,
 supplied tenant context, distinct counts, top-k, bounded joins/CTEs/membership/set

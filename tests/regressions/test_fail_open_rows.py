@@ -381,12 +381,12 @@ def test_must_reject_corpus():
         ("ORDER_BY", "SELECT customer_id FROM orders ORDER BY customer_id"),
         ("CASE", "SELECT CASE WHEN status = 'paid' THEN 1 ELSE 0 END FROM orders"),
         ("LIKE", "SELECT customer_id FROM orders WHERE status LIKE 'p%'"),
-        ("BETWEEN", "SELECT customer_id FROM orders WHERE amount BETWEEN 1 AND 10"),
+        ("BETWEEN", "SELECT customer_id FROM orders WHERE amount BETWEEN tax AND 10"),
         (
             "OR",
-            "SELECT customer_id FROM orders WHERE status = 'paid' OR status = 'pending'",
+            "SELECT customer_id FROM orders WHERE status = 'paid' OR random() = 1",
         ),
-        ("NOT", "SELECT customer_id FROM orders WHERE NOT status = 'paid'"),
+        ("NOT", "SELECT customer_id FROM orders WHERE NOT random() = 1"),
         (
             "MULTI_STATEMENT",
             "SELECT customer_id FROM orders; SELECT customer_id FROM orders",

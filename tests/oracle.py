@@ -31,6 +31,21 @@ from smplcache import (
     rebuild_join_cache,
 )
 from smplcache.smplcache import _normalize_group_atom, _to_decimal, _values_equal
+from smplcache.predicates import (
+    And,
+    Or,
+    Not,
+    Cmp,
+    In,
+    NotIn,
+    Between,
+    IsNull,
+    IsNotNull,
+    Like,
+    ILike,
+    Constant,
+    Expr,
+)
 
 
 class _SqliteDecimalSum:
@@ -92,6 +107,7 @@ def _get_oracle_conn(
     global _ORACLE_CONN, _ACTIVE_SCHEMA
     if _ORACLE_CONN is None:
         _ORACLE_CONN = sqlite3.connect(":memory:")
+        _ORACLE_CONN.execute("PRAGMA case_sensitive_like=ON")
         _ORACLE_CONN.create_aggregate("SUM", 1, _SqliteDecimalSum)
         _ORACLE_CONN.create_aggregate("AVG", 1, _SqliteDecimalAvg)
 
@@ -143,6 +159,56 @@ def _from_sqlite_agg_val(val: Any) -> Decimal | None:
     return Decimal(str(val))
 
 
+def oracle_literal(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    if isinstance(value, bool):
+        return str(int(value))
+    return str(value)
+
+
+def oracle_predicate_sql(expr: Expr) -> str:
+    """Independent SQL renderer: the oracle evaluates SQL, never Expr.evaluate."""
+    if isinstance(expr, Constant):
+        return oracle_literal(expr.value)
+    if isinstance(expr, (And, Or)):
+        return f"({oracle_predicate_sql(expr.left)} {'OR' if isinstance(expr, Or) else 'AND'} {oracle_predicate_sql(expr.right)})"
+    if isinstance(expr, Not):
+        return f"NOT ({oracle_predicate_sql(expr.child)})"
+    col = '"' + getattr(expr, "col").replace('"', '""') + '"'
+    if isinstance(expr, Cmp):
+        return f"{col} {expr.op} {oracle_literal(expr.literal)}"
+    if isinstance(expr, In):
+        return f"{col} {'NOT ' if isinstance(expr, NotIn) else ''}IN ({','.join(map(oracle_literal, expr.literals))})"
+    if isinstance(expr, Between):
+        return f"{col} BETWEEN {oracle_literal(expr.lo)} AND {oracle_literal(expr.hi)}"
+    if isinstance(expr, IsNull):
+        return f"{col} IS {'NOT ' if isinstance(expr, IsNotNull) else ''}NULL"
+    if isinstance(expr, Like):
+        pattern = expr.pattern
+        if isinstance(expr, ILike):
+            col = f"LOWER({col})"
+            # Normalize escaping independently before ASCII folding.
+            output = ""
+            index = 0
+            while index < len(pattern):
+                char = pattern[index]
+                escaped = bool(expr.escape) and char == expr.escape
+                if escaped:
+                    index += 1
+                    char = pattern[index]
+                if (escaped and char in ("%", "_")) or char == "!":
+                    output += "!"
+                output += char.lower()
+                index += 1
+            return f"{col} LIKE {oracle_literal(output)} ESCAPE '!'"
+        suffix = f" ESCAPE {oracle_literal(expr.escape)}" if expr.escape else ""
+        return f"{col} LIKE {oracle_literal(pattern)}{suffix}"
+    raise AssertionError(f"Oracle cannot render {type(expr).__name__}")
+
+
 def shape_to_sql(shape: QueryShape) -> str:
     """Reconstruct canonical SQL for a single-table QueryShape."""
     select_parts: list[str] = []
@@ -162,21 +228,19 @@ def shape_to_sql(shape: QueryShape) -> str:
             if p not in select_parts:
                 select_parts.append(p)
 
+    if shape.aggregate_filter is not None:
+        filt = shape.aggregate_filter
+        value = oracle_literal(filt.literal) if filt.use_literal else str(shape.agg_col)
+        pred = oracle_predicate_sql(filt.predicate.expression)
+        arg = f"CASE WHEN {pred} THEN {value} ELSE {'0' if filt.else_zero else 'NULL'} END"
+        select_parts[-1] = f"{str(shape.agg_fn).upper()}({arg})"
+
     if not select_parts:
         select_parts.append("1")
 
     sql = f"SELECT {', '.join(select_parts)} FROM {shape.relation}"
 
-    if shape.predicate.terms:
-        where_parts: list[str] = []
-        for col, op, lit in shape.predicate.terms:
-            sql_op = "=" if op in ("=", "==") else ("!=" if op in ("!=", "<>") else op)
-            if isinstance(lit, str):
-                escaped = lit.replace("'", "''")
-                where_parts.append(f"{col} {sql_op} '{escaped}'")
-            else:
-                where_parts.append(f"{col} {sql_op} {lit}")
-        sql += " WHERE " + " AND ".join(where_parts)
+    sql += " WHERE " + oracle_predicate_sql(shape.predicate.expression)
 
     if shape.group_cols:
         sql += " GROUP BY " + ", ".join(shape.group_cols)

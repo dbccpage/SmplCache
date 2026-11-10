@@ -21,6 +21,8 @@ import re
 import sqlite3
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, overload
 
+from smplcache.predicates import predicate_sql
+
 from smplcache.debezium import (
     _NON_UNIQUE_DEFAULT_EVENT_IDS,
     is_lsn_at_or_below_watermark,
@@ -695,8 +697,7 @@ class ColdRebuildSubstrate:
         req_cols = list(shape.group_cols)
         if shape.agg_col is not None:
             req_cols.append(shape.agg_col)
-        for col, _op, _lit in shape.predicate.terms:
-            req_cols.append(col)
+        req_cols.extend(shape.predicate_cols)
         self._ensure_table_columns(rel, req_cols)
 
         q_table = _quote_ident(rel)
@@ -709,33 +710,41 @@ class ColdRebuildSubstrate:
             group_exprs.append(_quote_ident(c_low))
             group_col_keys.append(c_low)
 
-        if shape.agg_fn in ("sum", "avg") and shape.agg_col is not None:
-            q_agg = _quote_ident(shape.agg_col)
+        input_sql = _quote_ident(shape.agg_col) if shape.agg_col else "1"
+        if shape.aggregate_filter is not None:
+            input_sql = shape.aggregate_filter.to_sql(
+                shape.agg_col,
+                dialect=self.backend,
+                column=lambda c, lit: self._sql_col_for_predicate(
+                    rel, _quote_ident(c), c, lit
+                ),
+            )
+        if shape.agg_fn in ("sum", "avg"):
             sum_arg = (
-                f"TRY_CAST({q_agg} AS DECIMAL(38, 10))"
-                if (
-                    self.backend == "duckdb"
-                    and shape.agg_col.lower()
-                    in self._table_untyped_null_cols.get(rel, set())
-                )
-                else q_agg
+                f"TRY_CAST({input_sql} AS DECIMAL(38, 10))"
+                if self.backend == "duckdb"
+                and shape.agg_col in self._table_untyped_null_cols.get(rel, set())
+                else input_sql
             )
             select_exprs.append(f"COALESCE({sum_fn}({sum_arg}), 0) AS sum_val")
-            select_exprs.append(f"COUNT({q_agg}) AS non_null_count")
-        elif shape.agg_fn == "count" and shape.agg_col is not None:
-            q_agg = _quote_ident(shape.agg_col)
+            select_exprs.append(f"COUNT({input_sql}) AS non_null_count")
+        elif shape.agg_fn == "count":
             select_exprs.append("0 AS sum_val")
-            select_exprs.append(f"COUNT({q_agg}) AS non_null_count")
+            select_exprs.append(f"COUNT({input_sql}) AS non_null_count")
         else:
             select_exprs.append("0 AS sum_val")
             select_exprs.append("COUNT(*) AS non_null_count")
         select_exprs.append("COUNT(*) AS row_count")
 
-        where_parts = []
-        for col, op, lit in shape.predicate.terms:
-            sql_op = "=" if op == "==" else op
-            col_expr = self._sql_col_for_predicate(rel, _quote_ident(col), col, lit)
-            where_parts.append(f"{col_expr} {sql_op} {_format_sql_literal(lit)}")
+        where_parts = [
+            predicate_sql(
+                shape.predicate.expression,
+                dialect=self.backend,
+                column=lambda c, lit: self._sql_col_for_predicate(
+                    rel, _quote_ident(c), c, lit
+                ),
+            )
+        ]
 
         sql = f"SELECT {', '.join(select_exprs)} FROM {q_table}"
         if where_parts:
@@ -755,6 +764,16 @@ class ColdRebuildSubstrate:
     def query_group_state(
         self, shape: QueryShape | MultiTableJoinShape
     ) -> dict[Any, tuple[Decimal, int, int]]:
+        if isinstance(shape, QueryShape):
+            predicates = [shape.predicate]
+            if shape.aggregate_filter is not None:
+                predicates.append(shape.aggregate_filter.predicate)
+            if any(predicate.has_text_pattern for predicate in predicates):
+                # SQL engines can match text outside our declared ASCII profile.
+                # Validate seed evidence before publishing SQL-derived cache state.
+                for row in self.fetch_table_rows(shape.relation):
+                    for predicate in predicates:
+                        predicate.matches(row)
         sql, group_col_keys = self.build_group_state_sql(shape)
         cur = self.conn.execute(sql)
         rows = cur.fetchall()
@@ -1003,6 +1022,9 @@ class ColdRebuildSubstrate:
         self, ext_cache: SortedMultisetExtremumCache
     ) -> tuple[str, list[str]]:
         shape = ext_cache.shape
+        if shape.predicate.has_text_pattern:
+            for row in self.fetch_table_rows(shape.relation):
+                shape.predicate.matches(row)
         rel = normalize_relation(shape.relation)
         q_table = _quote_ident(rel)
         agg_col = (shape.agg_col or "").lower()
@@ -1013,7 +1035,7 @@ class ColdRebuildSubstrate:
             [
                 *shape.group_cols,
                 agg_col,
-                *(col for col, _op, _lit in shape.predicate.terms),
+                *shape.predicate_cols,
             ],
         )
         q_agg = _quote_ident(agg_col)
@@ -1030,10 +1052,15 @@ class ColdRebuildSubstrate:
             f"PARTITION BY {', '.join(group_exprs)} " if group_exprs else ""
         )
         where_parts = [f"{q_agg} IS NOT NULL"]
-        for col, op, lit in shape.predicate.terms:
-            sql_op = "=" if op == "==" else op
-            col_expr = self._sql_col_for_predicate(rel, _quote_ident(col), col, lit)
-            where_parts.append(f"{col_expr} {sql_op} {_format_sql_literal(lit)}")
+        where_parts.append(
+            predicate_sql(
+                shape.predicate.expression,
+                dialect=self.backend,
+                column=lambda c, lit: self._sql_col_for_predicate(
+                    rel, _quote_ident(c), c, lit
+                ),
+            )
+        )
 
         inner_select = [
             *group_exprs,

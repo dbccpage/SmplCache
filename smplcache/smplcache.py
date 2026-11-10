@@ -12,6 +12,8 @@ from enum import Enum
 import re
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
+from smplcache.predicates import AggregateFilter, Predicate as Predicate
+
 
 class _NullGroupKey:
     """Sentinel representing a SQL NULL group key."""
@@ -243,81 +245,6 @@ class Decision:
         return self.reason
 
 
-@dataclass(frozen=True)
-class Predicate:
-    """Conjunction of (column, op, literal) terms for the v1 SQL fragment."""
-
-    terms: tuple[tuple[str, str, Any], ...] = ()
-
-    def __post_init__(self) -> None:
-        normalized: list[tuple[str, str, Any]] = []
-        for col, op, lit in self.terms:
-            normalized.append((str(col).lower(), str(op), lit))
-        object.__setattr__(self, "terms", tuple(normalized))
-
-    @classmethod
-    def from_eq(cls, col: str, val: Any) -> Predicate:
-        return cls(terms=((str(col).lower(), "=", val),))
-
-    @property
-    def columns(self) -> frozenset[str]:
-        return frozenset(col for col, _, _ in self.terms)
-
-    def matches(self, row: Mapping[str, Any]) -> bool:
-        if not self.terms:
-            return True
-        lower_row = {str(k).lower(): v for k, v in row.items()}
-        for col, op, lit in self.terms:
-            val = lower_row.get(col)
-            # SQL three-valued logic: NULL compared with any literal in WHERE is UNKNOWN (falsy)
-            if val is None or lit is None:
-                return False
-            if isinstance(val, float) or isinstance(lit, float):
-                raise TypeError("Float predicate evidence is unsupported")
-            if isinstance(lit, bool) or isinstance(val, bool):
-                if type(val) is not type(lit):
-                    raise TypeError(
-                        f"Incompatible predicate types for {col}: {type(val).__name__} vs {type(lit).__name__}"
-                    )
-                lhs: Any = val
-                rhs: Any = lit
-            elif _is_numeric_non_bool(lit):
-                if not _is_numeric_non_bool(val):
-                    raise TypeError(
-                        f"Incompatible predicate types for {col}: {type(val).__name__} vs numeric"
-                    )
-                lhs = _to_decimal(val)
-                rhs = _to_decimal(lit)
-            elif isinstance(lit, str):
-                if not isinstance(val, str):
-                    raise TypeError(
-                        f"Incompatible predicate types for {col}: {type(val).__name__} vs str"
-                    )
-                lhs = val
-                rhs = lit
-            else:
-                raise TypeError(f"Unsupported literal type: {type(lit).__name__}")
-
-            if op in ("=", "=="):
-                ok = lhs == rhs
-            elif op in ("!=", "<>"):
-                ok = lhs != rhs
-            elif op == ">":
-                ok = lhs > rhs
-            elif op == ">=":
-                ok = lhs >= rhs
-            elif op == "<":
-                ok = lhs < rhs
-            elif op == "<=":
-                ok = lhs <= rhs
-            else:
-                raise ValueError(f"Unsupported predicate operator: {op}")
-
-            if not ok:
-                return False
-        return True
-
-
 AggFn = Literal["sum", "count", "count_star", "avg", "min", "max"]
 
 
@@ -328,6 +255,7 @@ class QueryShape:
     agg_col: str | None
     group_cols: tuple[str, ...]
     predicate: Predicate
+    aggregate_filter: AggregateFilter | None
     projection_cols: frozenset[str]
     security_cols: frozenset[str]
     name: str
@@ -354,6 +282,7 @@ class QueryShape:
         projection_cols: Iterable[str] = frozenset(),
         security_cols: Iterable[str] = frozenset(),
         *,
+        aggregate_filter: AggregateFilter | None = None,
         name: str = "unnamed_shape",
         predicate_cols: Iterable[str] | None = None,
         aggregate_cols: Iterable[str] | None = None,
@@ -392,6 +321,12 @@ class QueryShape:
         resolved_agg_col: str | None = (
             str(agg_col).lower() if agg_col is not None else None
         )
+        if aggregate_filter is not None and (
+            resolved_agg_fn not in ("sum", "count", "avg")
+            or (not aggregate_filter.use_literal and resolved_agg_col is None)
+        ):
+            supported = False
+            reason = reason or "conditional_aggregate_not_admitted"
 
         if aggregate_cols is not None:
             agg_list = [str(a).lower() for a in aggregate_cols]
@@ -425,6 +360,7 @@ class QueryShape:
         object.__setattr__(self, "agg_col", resolved_agg_col)
         object.__setattr__(self, "group_cols", norm_groups)
         object.__setattr__(self, "predicate", resolved_pred)
+        object.__setattr__(self, "aggregate_filter", aggregate_filter)
         object.__setattr__(self, "projection_cols", norm_projs)
         object.__setattr__(self, "security_cols", norm_secs)
         object.__setattr__(self, "name", name)
@@ -441,7 +377,15 @@ class QueryShape:
 
     @property
     def predicate_cols(self) -> frozenset[str]:
-        return self.predicate.columns | self._extra_predicate_cols
+        return (
+            self.predicate.columns
+            | self._extra_predicate_cols
+            | (
+                self.aggregate_filter.predicate.columns
+                if self.aggregate_filter
+                else frozenset()
+            )
+        )
 
     @property
     def aggregate_cols(self) -> frozenset[str]:
@@ -472,8 +416,7 @@ class QueryShape:
         if self.agg_col is not None:
             cols.add(self.agg_col)
         cols.update(self.group_cols)
-        cols.update(self.predicate.columns)
-        cols.update(self._extra_predicate_cols)
+        cols.update(self.predicate_cols)
         return frozenset(cols)
 
     def extract_group_key(self, row: Mapping[str, Any]) -> Any:
@@ -648,21 +591,14 @@ class AggregateCache:
             lower_row = {str(k).lower(): v for k, v in r.items()}
             if not shape.required_evidence() <= lower_row.keys():
                 raise ValueError("Incomplete aggregate seed evidence")
-            if not shape.predicate.matches(lower_row):
+            matches, amount, non_null = _row_contribution(shape, lower_row)
+            if not matches:
                 continue
             g_key = shape.extract_group_key(lower_row)
             s_cur, n_cur, r_cur = cache._group_state.get(g_key, (Decimal(0), 0, 0))
             r_cur += 1
-            if shape.agg_fn == "count_star":
-                n_cur += 1
-            else:
-                raw_val = (
-                    lower_row.get(shape.agg_col) if shape.agg_col is not None else None
-                )
-                if raw_val is not None:
-                    n_cur += 1
-                    if shape.agg_fn in ("sum", "avg"):
-                        s_cur = _decimal_add(s_cur, _aggregate_decimal(raw_val))
+            n_cur += non_null
+            s_cur = _decimal_add(s_cur, amount)
             cache._group_state[g_key] = (s_cur, n_cur, r_cur)
 
         for g_key in list(cache._group_state.keys()):
@@ -858,7 +794,11 @@ def _row_contribution(
     if shape.agg_fn == "count_star":
         return True, Decimal(0), 1
 
-    raw_val = row.get(shape.agg_col) if shape.agg_col is not None else None
+    raw_val = (
+        shape.aggregate_filter.value(row, shape.agg_col)
+        if shape.aggregate_filter
+        else row.get(shape.agg_col) if shape.agg_col is not None else None
+    )
     if raw_val is None:
         return True, Decimal(0), 0
 
@@ -958,6 +898,21 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
     caller_cols = frozenset(str(c).lower() for c in (event.changed_cols or set()))
     unavail_cols = frozenset(str(c).lower() for c in (event.unavailable_cols or set()))
 
+    if (explicit_op == "UPDATE" or (old_map and new_map)) and not (
+        shape.predicate_cols <= old_map.keys()
+    ):
+        try:
+            shape.predicate.terms
+            extended_predicate = shape.aggregate_filter is not None
+        except ValueError:
+            extended_predicate = True
+        if extended_predicate and shape.predicate_cols & (
+            new_map.keys() | caller_cols | unavail_cols
+        ):
+            cert.required_evidence = sorted(shape.required_evidence())
+            cert.available_evidence = sorted(old_map.keys() & new_map.keys())
+            return Decision.invalidate("old_image_incomplete", cert)
+
     for row in (old_map, new_map):
         if any(isinstance(row.get(col), (bool, float)) for col in shape.group_cols):
             return Decision.invalidate("invalid_evidence_type", cert)
@@ -967,7 +922,7 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
             and isinstance(row.get(shape.agg_col), (bool, float))
         ):
             return Decision.invalidate("invalid_evidence_type", cert)
-        if any(isinstance(row.get(col), float) for col in shape.predicate.columns):
+        if any(isinstance(row.get(col), float) for col in shape.predicate_cols):
             return Decision.invalidate("invalid_evidence_type", cert)
 
     if not (

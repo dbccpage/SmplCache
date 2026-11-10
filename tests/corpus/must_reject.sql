@@ -9,14 +9,14 @@ SELECT COUNT(DISTINCT customer_id) FROM orders
 SELECT customer_id, amount FROM orders ORDER BY amount DESC
 SELECT customer_id FROM orders LIMIT 10
 SELECT customer_id FROM orders LIMIT 10 OFFSET 5
-SELECT customer_id, SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END) FROM orders GROUP BY customer_id
+SELECT customer_id, SUM(CASE WHEN status = 'paid' THEN amount ELSE 1 END) FROM orders GROUP BY customer_id
 SELECT customer_id FROM orders WHERE status LIKE 'paid%'
 SELECT customer_id FROM orders WHERE status ILIKE 'paid%'
-SELECT customer_id FROM orders WHERE amount BETWEEN 10 AND 100
-SELECT customer_id FROM orders WHERE status = 'paid' OR status = 'pending'
-SELECT customer_id FROM orders WHERE NOT status = 'cancelled'
-SELECT customer_id FROM orders WHERE status IN ('paid', 'pending')
-SELECT customer_id FROM orders WHERE status IS NULL
+SELECT customer_id FROM orders WHERE amount BETWEEN tax AND 100
+SELECT customer_id FROM orders WHERE status = 'paid' OR random() = 1
+SELECT customer_id FROM orders WHERE NOT random() = 1
+SELECT customer_id FROM orders WHERE status IN (SELECT status FROM other)
+SELECT customer_id FROM orders WHERE status IS TRUE
 SELECT customer_id, SUM(amount) OVER (PARTITION BY customer_id) FROM orders
 SELECT customer_id FROM orders WHERE amount > (SELECT AVG(amount) FROM orders)
 SELECT customer_id FROM (SELECT customer_id FROM orders) sub
@@ -36,3 +36,7 @@ SELECT customer_id, SUM(amount), COUNT(amount) FROM orders GROUP BY customer_id
 UPDATE orders SET amount = 0
 SELECT customer_id FROM orders WHERE customer_id = @customer_id
 SELECT customer_id FROM orders WHERE amount = tax
+SELECT customer_id FROM orders WHERE amount = CAST(1 AS VARCHAR)
+SELECT customer_id FROM orders WHERE (amount = 1 OR NULL) AND TRUE AND random() = 1
+SELECT SUM(amount) FILTER (WHERE random() = 1) FROM orders
+SELECT customer_id FROM orders WHERE status LIKE 'x%' ESCAPE 'ab'

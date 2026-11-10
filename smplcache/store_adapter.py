@@ -994,9 +994,14 @@ class RegisteredShapesRegistry:
         if isinstance(runtime_state, JoinCacheManager):
             substrate.rebuild_join_manager(runtime_state)
         elif isinstance(runtime_state, SetCache):
+            runtime_state.invalidate()
             with substrate.consistent_snapshot():
                 tables = {
-                    rel: substrate.fetch_table_rows(rel)
+                    rel: substrate.fetch_table_rows(
+                        rel,
+                        preserve_types=True,
+                        typed_columns=runtime_state.shape.table_required_evidence(rel),
+                    )
                     for rel in runtime_state.shape.relations()
                 }
             runtime_state.rebuild(tables)

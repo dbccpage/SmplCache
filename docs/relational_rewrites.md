@@ -132,3 +132,11 @@ add Decimal and duplicate/NULL transitions. Recovery, transaction, registry,
 replay and curated mutation tests are separate evidence. Passing is bounded
 evidence, not exhaustive testing or proof of arbitrary SQL compatibility.
 Execution totals and native CI outcomes are recorded in the phase PR.
+
+### Reviewed cold snapshot types
+
+Membership and set-operation cold rebuilds preserve source types for required
+columns. They refuse unsupported floats and ambiguous mixed source types, restore
+Boolean predicate evidence only from retained type metadata, and invalidate old
+results before fetching. Source/type preflight failures therefore cannot leave
+an old result marked as usable. Unrelated columns do not broaden the type gate.

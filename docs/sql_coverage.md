@@ -27,7 +27,7 @@ and the bounded SQLite oracle are different evidence.
 | OR, NOT, IN/NOT IN, BETWEEN, IS NULL/IS NOT NULL | yes | yes | yes | no | compatible typed row-local operands only | `tests/test_predicate_expansion.py::test_operator_stream_oracle` (1,000 examples per variant) |
 | LIKE/ILIKE | explicit ASCII profile | yes | yes within profile | no | locale/unverified collation refused; ILIKE not native T-SQL | `tests/test_predicate_expansion.py::test_operator_stream_oracle` (1,000 examples per variant) |
 | Conditional SUM/COUNT; PostgreSQL FILTER | yes | yes | yes | no | one aggregate; bounded CASE; FILTER not native T-SQL | `tests/test_predicate_expansion.py::test_operator_stream_oracle` (1,000 examples per variant) |
-| Session context / tenant policy | no | no | no | no | no authenticated policy binding or context-partitioned read API | extractor default-deny allowlist |
+| Supplied session/JWT/tenant policy context | bounded expressions | yes | supported single-table aggregates per context | incomplete old context reread | trusted supplied policy/authentication; no automatic RLS discovery or restart recovery | `tests/test_tenant_context.py::test_context_partition_stream_oracle` (1,000 examples per each of 13 variants) |
 | HAVING / COUNT DISTINCT / ordered top-k | no | no | no | no | extrema window is not an ordered-result cache | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
 | CTEs / subqueries / set operations | no | no | no | no | rejected at extraction | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
 | Windows / recursive CTEs | no | no | no | no | rejected at extraction | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
@@ -48,3 +48,16 @@ Chromium E2E passed, and 18/18 curated mutants were killed against a passing
 local collection found all eleven live cases without running those services.
 The final gate includes the dependency security fix from PR #30 and package
 discovery for running the live test file in isolation.
+
+Phase 2: [context binding, custody and production limits](tenant_context.md).
+The property suite adds 13,000 context-oracle examples. Native CI adds PostgreSQL
+restricted-role RLS and PostgreSQL/SQL Server session-value checks. The mutation
+campaign adds context key, policy, receipt, ownership and principal-separation
+faults. Final execution results are recorded in the phase PR; the definitions
+alone do not establish that a particular CI run passed.
+
+Phase 2 local final gate: 1,503 non-container tests passed (575.85 seconds),
+Black checked 90 files, mypy checked 35 source files, and the CLI and executable
+documentation example passed. All 26 curated mutants were killed against a
+passing 243-test baseline. Thirteen native-service cases collect successfully;
+their execution and the inherited Docker/Chromium checks are CI evidence.

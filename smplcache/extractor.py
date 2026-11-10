@@ -22,6 +22,7 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 from smplcache.join import JoinClause, JoinType, MultiTableJoinShape
+from smplcache.context import ContextParam, rewrite_session_parameters
 from smplcache.normal_forms import (
     ForeignKeySpec,
     extract_schema_foreign_keys,
@@ -92,6 +93,7 @@ ALLOWED_AST_NODE_TYPES |= {
     exp.Case,
     exp.If,
     exp.Filter,
+    exp.Placeholder,
 }
 
 COMPARISON_NODE_TYPES = (
@@ -132,6 +134,10 @@ def _has_sql_comment_outside_strings(sql: str) -> bool:
 
 
 def _extract_literal_value(node: Any) -> tuple[bool, Any, str]:
+    if type(node) is exp.Placeholder and isinstance(
+        node.meta.get("smpl_context_param"), ContextParam
+    ):
+        return True, node.meta["smpl_context_param"], ""
     if type(node) is exp.Null:
         return True, None, ""
     if type(node) is exp.Boolean:
@@ -331,6 +337,7 @@ def parse_sql(
     security_cols: Iterable[str] = (),
     allow_extremum: bool = False,
     text_profile: str | None = None,
+    context_bindings: Mapping[str, str] | None = None,
 ) -> ExtractorResult:
     if not sql or not isinstance(sql, str) or not sql.strip():
         return ExtractorResult(False, reason="EmptyStatement")
@@ -355,6 +362,8 @@ def parse_sql(
     if type(stmt) is not exp.Select:
         return ExtractorResult(False, reason=type(stmt).__name__)
 
+    stmt = rewrite_session_parameters(stmt, dialect, sql)
+
     # Check disallowed Select-level clauses first so specific clause names are reported
     allowed_select_args = {"expressions", "from", "from_", "where", "group"}
     for arg_key, arg_val in stmt.args.items():
@@ -371,6 +380,10 @@ def parse_sql(
             return ExtractorResult(False, reason="Comment")
         if type(node) not in ALLOWED_AST_NODE_TYPES:
             return ExtractorResult(False, reason=type(node).__name__)
+        if type(node) is exp.Placeholder and not isinstance(
+            node.meta.get("smpl_context_param"), ContextParam
+        ):
+            return ExtractorResult(False, reason="UnboundParameter")
         if type(node) is exp.Identifier and node.quoted:
             return ExtractorResult(False, reason="QuotedIdentifier")
         if type(node) is exp.Neg:
@@ -646,6 +659,7 @@ def parse_sql(
         aggregate_filter=aggregate_filter,
         projection_cols=frozenset(projection_cols),
         security_cols=frozenset(str(c).lower() for c in security_cols),
+        context_bindings=context_bindings,
         name=name,
         is_supported=supported,
         unsupported_reason=reason,

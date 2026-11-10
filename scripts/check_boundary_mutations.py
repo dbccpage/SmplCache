@@ -20,6 +20,12 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 MUTANTS = [
+    (
+        "context-owner-reservation-skipped",
+        "context_cache.py",
+        "if not self.store.reserve_context_key(key):",
+        "if False:",
+    ),
     ("watermark-watch-removed", "store_adapter.py", "pipe.watch(wm_key)", "pass"),
     (
         "old-receipt-reapplied",
@@ -108,6 +114,43 @@ MUTANTS = [
         '(IsNotNull if node.args.get("negate") else IsNull)',
         "IsNull",
     ),
+    ("context-hash-omitted", "context.py", "{context.digest}", "{'omitted'}"),
+    (
+        "context-int-string-collision",
+        "context.py",
+        'return ["int", str(value)]',
+        'return ["str", str(value)]',
+    ),
+    (
+        "context-raw-key-guard-removed",
+        "context.py",
+        'if key.startswith("smplctx:") and not isinstance(key, ScopedCacheKey):',
+        "if False:",
+    ),
+    (
+        "context-receipt-guard-removed",
+        "store_adapter.py",
+        "if decision.certificate.context_cache_key != expected:",
+        "if False:",
+    ),
+    (
+        "context-policy-inverted",
+        "smplcache.py",
+        'Cmp(str(col).lower(), "=", ContextParam(key))',
+        'Cmp(str(col).lower(), "!=", ContextParam(key))',
+    ),
+    (
+        "context-old-image-preserved",
+        "smplcache.py",
+        'return Decision.invalidate("context_column_changed", cert)',
+        'return Decision.preserve("context_column_changed", cert)',
+    ),
+    (
+        "context-login-user-conflated",
+        "context.py",
+        'return ContextParam("login_role", "text")',
+        'return ContextParam("role", "text")',
+    ),
 ]
 
 
@@ -129,7 +172,11 @@ def main() -> int:
             )
             (sandbox / "tests").mkdir()
             (sandbox / "tests" / "__init__.py").touch()
-            for test_file in ("oracle.py", "test_predicate_expansion.py"):
+            for test_file in (
+                "oracle.py",
+                "test_predicate_expansion.py",
+                "test_tenant_context.py",
+            ):
                 shutil.copyfile(
                     ROOT / "tests" / test_file, sandbox / "tests" / test_file
                 )
@@ -158,8 +205,9 @@ def main() -> int:
                         f"--junitxml={report}",
                         "test_review_publication.py",
                         "tests/test_predicate_expansion.py",
+                        "tests/test_tenant_context.py",
                         "-k",
-                        "not operator_stream",
+                        "not operator_stream and not context_partition_stream",
                     ],
                     cwd=sandbox,
                     env=env,

@@ -207,6 +207,7 @@ class Certificate:
     old_image_complete: bool = False
     new_image_complete: bool = False
     changed_cols_complete: bool = False
+    context_cache_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -258,6 +259,10 @@ class QueryShape:
     aggregate_filter: AggregateFilter | None
     projection_cols: frozenset[str]
     security_cols: frozenset[str]
+    context_keys: frozenset[str]
+    context_columns: frozenset[str] = field(init=False)
+    context_identity: str | None
+    bound_context_key: str | None
     name: str
     is_supported: bool = True
     unsupported_reason: str = ""
@@ -283,6 +288,10 @@ class QueryShape:
         security_cols: Iterable[str] = frozenset(),
         *,
         aggregate_filter: AggregateFilter | None = None,
+        context_keys: Iterable[str] = (),
+        context_bindings: Mapping[str, str] | None = None,
+        context_identity: str | None = None,
+        bound_context_key: str | None = None,
         name: str = "unnamed_shape",
         predicate_cols: Iterable[str] | None = None,
         aggregate_cols: Iterable[str] | None = None,
@@ -292,6 +301,12 @@ class QueryShape:
         is_supported: bool = True,
         unsupported_reason: str = "",
     ) -> None:
+        if context_identity is not None or bound_context_key is not None:
+            from smplcache.context import MissingReadContext
+
+            raise MissingReadContext(
+                "Bind the original template; replacing a bound shape is unsafe"
+            )
         if agg_fn is None and aggregate_function is not None:
             agg_fn = aggregate_function
         if predicate is None and predicate_equals is not None:
@@ -355,6 +370,26 @@ class QueryShape:
         else:
             resolved_pred = Predicate(())
 
+        from smplcache.context import ContextParam, context_columns, context_params
+        from smplcache.predicates import And, Cmp
+
+        for col, key in (context_bindings or {}).items():
+            if not col or not key:
+                raise ValueError("Context bindings require a column and context key")
+            resolved_pred = Predicate(
+                expression=And(
+                    resolved_pred.expression,
+                    Cmp(str(col).lower(), "=", ContextParam(key)),
+                )
+            )
+        params = context_params(resolved_pred) + context_params(aggregate_filter)
+        ctx_keys = frozenset(context_keys) | frozenset(p.key for p in params)
+        if any(type(k) is not str or not k for k in ctx_keys):
+            raise ValueError("Context keys must be nonempty strings")
+        ctx_cols = context_columns(resolved_pred.expression)
+        if aggregate_filter is not None:
+            ctx_cols |= context_columns(aggregate_filter.predicate.expression)
+
         object.__setattr__(self, "relation", norm_rel)
         object.__setattr__(self, "agg_fn", resolved_agg_fn)
         object.__setattr__(self, "agg_col", resolved_agg_col)
@@ -363,6 +398,10 @@ class QueryShape:
         object.__setattr__(self, "aggregate_filter", aggregate_filter)
         object.__setattr__(self, "projection_cols", norm_projs)
         object.__setattr__(self, "security_cols", norm_secs)
+        object.__setattr__(self, "context_keys", ctx_keys)
+        object.__setattr__(self, "context_columns", ctx_cols)
+        object.__setattr__(self, "context_identity", None)
+        object.__setattr__(self, "bound_context_key", None)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "is_supported", supported)
         object.__setattr__(self, "unsupported_reason", reason)
@@ -578,6 +617,9 @@ class AggregateCache:
         shape: QueryShape,
         rows: Sequence[Mapping[str, Any]],
     ) -> AggregateCache:
+        from smplcache.context import require_bound
+
+        require_bound(shape)
         cache = cls()
         cache._from_rows = True
         if shape.agg_fn is None:
@@ -620,6 +662,10 @@ class AggregateCache:
         SQL engine (e.g., DuckDB, SQLite, PostgreSQL, or SQL Server) without pulling raw
         base rows into Python memory.
         """
+        if isinstance(shape, QueryShape):
+            from smplcache.context import require_bound
+
+            require_bound(shape)
         cache = cls()
         cache._from_rows = True
         agg_fn: AggFn | None = getattr(shape, "agg_fn", None)
@@ -812,6 +858,9 @@ def _row_contribution(
 
 
 def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
+    from smplcache.context import require_bound
+
+    require_bound(shape)
     shape_rel = normalize_relation(shape.relation)
     event_rel = normalize_relation(event.relation)
 
@@ -827,6 +876,7 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
         decision_kind=DecisionKind.PRESERVE,
         reason_code="",
         boundary_clock=resolved_clock,
+        context_cache_key=shape.bound_context_key,
     )
 
     if not shape.is_supported:
@@ -897,6 +947,19 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
     new_map = {str(k).lower(): v for k, v in (event.new or {}).items()}
     caller_cols = frozenset(str(c).lower() for c in (event.changed_cols or set()))
     unavail_cols = frozenset(str(c).lower() for c in (event.unavailable_cols or set()))
+
+    if (
+        shape.context_columns
+        and (explicit_op in ("UPDATE", "DELETE") or old_map)
+        and (
+            not shape.context_columns <= old_map.keys()
+            or bool(shape.context_columns & unavail_cols)
+            or event.old_image_complete is False
+        )
+    ):
+        cert.required_evidence = sorted(shape.context_columns)
+        cert.available_evidence = sorted(old_map.keys())
+        return Decision.invalidate("context_column_changed", cert)
 
     if (explicit_op == "UPDATE" or (old_map and new_map)) and not (
         shape.predicate_cols <= old_map.keys()

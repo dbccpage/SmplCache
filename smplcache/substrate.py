@@ -23,6 +23,7 @@ import sqlite3
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, overload
 
 from smplcache.predicates import predicate_sql
+from smplcache.context import require_bound
 
 from smplcache.debezium import (
     _NON_UNIQUE_DEFAULT_EVENT_IDS,
@@ -611,18 +612,39 @@ class ColdRebuildSubstrate:
             self._current_batch_lsn = evt_lsn
 
     def fetch_table_rows(
-        self, table_name: str, *, preserve_types: bool = False
+        self,
+        table_name: str,
+        *,
+        preserve_types: bool = False,
+        typed_columns: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
         rel = normalize_relation(table_name)
         q_table = _quote_ident(rel)
         cur = self.conn.execute(f"SELECT * FROM {q_table}")
         col_names = [str(desc[0]).lower() for desc in cur.description]
         dec_cols = self._table_decimal_cols.get(rel, set())
+        relevant = set(col_names) if typed_columns is None else set(typed_columns)
+        kinds = self._predicate_kinds.get(rel, {})
+        if preserve_types:
+            for column in relevant:
+                if len(kinds.get(column, set()) - {"null"}) > 1:
+                    raise TypeError(
+                        "Incompatible predicate types; source type identity was coerced"
+                    )
         out: list[dict[str, Any]] = []
         for raw_row in cur.fetchall():
             row_dict: dict[str, Any] = {}
             for c_name, val in zip(col_names, raw_row):
-                if val is not None and c_name in dec_cols:
+                if (
+                    val is not None
+                    and preserve_types
+                    and c_name in relevant
+                    and kinds.get(c_name, set()) - {"null"} == {"bool"}
+                ):
+                    if type(val) not in (bool, int) or val not in (0, 1):
+                        raise TypeError("Unverified boolean source evidence")
+                    row_dict[c_name] = bool(val)
+                elif val is not None and c_name in dec_cols:
                     d_val = Decimal(str(val))
                     row_dict[c_name] = (
                         abs(d_val) if (d_val == 0 and d_val.is_signed()) else d_val
@@ -653,6 +675,8 @@ class ColdRebuildSubstrate:
     def build_group_state_sql(
         self, shape: QueryShape | MultiTableJoinShape
     ) -> tuple[str, list[str]]:
+        if isinstance(shape, QueryShape):
+            require_bound(shape)
         sum_fn = "SMPL_DEC_SUM" if self.backend == "sqlite" else "SUM"
         if isinstance(shape, MultiTableJoinShape):
             base_rel = normalize_relation(shape.base_relation)
@@ -839,13 +863,25 @@ class ColdRebuildSubstrate:
     def query_group_state(
         self, shape: QueryShape | MultiTableJoinShape
     ) -> dict[Any, tuple[Decimal, int, int]]:
+        if isinstance(shape, QueryShape):
+            require_bound(shape)
         if isinstance(shape, QueryShape) and (
             shape.aggregate_filter is not None or not self._sql_predicate_safe(shape)
         ):
             # Native SQL coercion and literal evaluation need not implement
             # the admitted exact/type-strict predicate profile. Cold reads
             # of these shapes use the same validated contribution fold.
-            rows = self.fetch_table_rows(shape.relation, preserve_types=True)
+            rows = self.fetch_table_rows(
+                shape.relation,
+                preserve_types=True,
+                typed_columns=shape.predicate_cols
+                | frozenset(shape.group_cols)
+                | (
+                    shape.aggregate_cols
+                    if shape.agg_fn in ("sum", "avg")
+                    else frozenset()
+                ),
+            )
             cache = AggregateCache.from_rows(shape, rows)
             return dict(cache._group_state)
         sql, group_col_keys = self.build_group_state_sql(shape)
@@ -1158,24 +1194,34 @@ class ColdRebuildSubstrate:
         self, ext_cache: SortedMultisetExtremumCache
     ) -> SortedMultisetExtremumCache:
         self.cold_rebuild_count += 1
+        try:
+            return self._rebuild_extremum_cache(ext_cache)
+        except BaseException:
+            ext_cache.values.clear()
+            ext_cache._windows.clear()
+            ext_cache._group_counts.clear()
+            ext_cache._truncated_groups.clear()
+            ext_cache._truncation_bound.clear()
+            ext_cache.is_invalidated = True
+            raise
+
+    def _rebuild_extremum_cache(
+        self, ext_cache: SortedMultisetExtremumCache
+    ) -> SortedMultisetExtremumCache:
         shape = ext_cache.shape
+        require_bound(shape)
         agg_col = (shape.agg_col or "").lower()
         if (
             not agg_col
             or shape._has_unparsed_predicate
             or not self._sql_predicate_safe(shape)
         ):
-            rows = self.fetch_table_rows(shape.relation, preserve_types=True)
-            try:
-                ext_cache.rebuild(rows)
-            except Exception:
-                ext_cache.values.clear()
-                ext_cache._windows.clear()
-                ext_cache._group_counts.clear()
-                ext_cache._truncated_groups.clear()
-                ext_cache._truncation_bound.clear()
-                ext_cache.is_invalidated = True
-                raise
+            rows = self.fetch_table_rows(
+                shape.relation,
+                preserve_types=True,
+                typed_columns=shape.required_evidence(),
+            )
+            ext_cache.rebuild(rows)
             return ext_cache
 
         rel = normalize_relation(shape.relation)

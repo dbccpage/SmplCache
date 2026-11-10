@@ -128,7 +128,6 @@ Use `sql_coverage.md` and `row_local_predicates.md` for tested admission scope.
 Other pre-existing parser/node rejection reasons remain in force. Source schema,
 collation and coercion contracts must be established separately from AST admission.
 
-
 Review corrections to the phase-1 boundary:
 
 - `substrate_decimal_not_exactly_representable`: cold-source seeding or a write
@@ -136,3 +135,25 @@ Review corrections to the phase-1 boundary:
   This is an adapter exception, not a new SQL DecisionKind.
 - Failed filtered-extremum reconstruction clears readable state and latches
   `is_invalidated`; it cannot expose a partially rebuilt cache as valid.
+
+## Phase 2: context boundaries
+
+| Reason / exception | Boundary |
+| --- | --- |
+| `context_column_changed` | INVALIDATE when old context-bound columns or a complete before-image are unavailable for a possible move/delete. |
+| `MissingReadContext` | Refuse absent/partial context, unbound evaluation, raw scoped keys, wrong-context rebinding or unsafe replacement of a bound shape. No unscoped fallback. |
+| `UnboundParameter` | SQL bind placeholders outside the recognized session rewrite are not admitted. |
+| `context_cast_unverified` / `context_cast_out_of_range_or_type` | Binding refuses unsupported casts or values; ordinary extractor cast refusal remains in force. |
+| `decision_context_mismatch` | A receipt/decision belongs to another scoped key or is being applied unscoped. |
+| `context_source_mismatch` | A registration/event identifies a different source from its owner. |
+| `context_shape_not_admitted` | The reference partition owner accepts only its supported single-table additive aggregate shapes. |
+| `context_event_identity_required` / `conflicting_context_event` | An event lacks replay identity or reuses an ID for different evidence; subsequent owner reads stop. |
+| `context_registration_requires_fresh_snapshot` | Existing state or an already-started stream prevents registering/reseeding without a coordinated snapshot. |
+| `context_registration_requires_recovery` | The store retains a prior partition ownership claim, including after eviction; restart is refused. |
+| `context_store_reservation_unavailable` / `context_reservation_requires_scoped_key` | Store cannot reserve a fresh partition or key is not typed/scoped. |
+| `context_publication_recovery_required` | A failed/ambiguous publication or invalid event stopped the owner; reads require recovery. |
+
+Except `context_column_changed`, the named context boundaries above are admission
+or application exceptions, not invented additional DecisionKind values. Existing
+`security_column_changed` remains in force. See `tenant_context.md` for the
+trusted caller, source identity and recovery obligations.

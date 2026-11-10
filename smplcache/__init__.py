@@ -121,6 +121,14 @@ from smplcache.normal_forms import (
     tableau_chase,
 )
 from smplcache.sqlshape import SqlShapeContext, check_cdc_evidence
+from smplcache.context import (
+    ReadContext,
+    ContextParam,
+    MissingReadContext,
+    cache_key,
+    bind_context,
+)
+from smplcache.context_cache import ContextPartitionedCache
 from smplcache.store_adapter import (
     DEFAULT_MAX_CERTIFICATES,
     InMemoryStoreAdapter,
@@ -132,6 +140,12 @@ from smplcache.store_adapter import (
 from smplcache.substrate import ColdRebuildAdapter, ColdRebuildSubstrate, HAS_DUCKDB
 
 __all__ = [
+    "ReadContext",
+    "ContextParam",
+    "MissingReadContext",
+    "cache_key",
+    "bind_context",
+    "ContextPartitionedCache",
     "DEFAULT_BUDGET_GRID",
     "DEFAULT_MAX_CERTIFICATES",
     "DEBEZIUM_UNAVAILABLE_VALUE",

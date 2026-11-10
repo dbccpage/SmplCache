@@ -167,6 +167,169 @@ def _check_tcp(host: str, port: int, timeout: float = 1.5) -> bool:
         return False
 
 
+@pytest.mark.parametrize("dialect", ["postgres", "tsql"])
+def test_live_context_partitions_and_session_values(dialect: str) -> None:
+    """Native session predicates; PG also compares identical SQL under real RLS."""
+    from smplcache import ContextPartitionedCache, ReadContext, bind_context
+    import uuid
+
+    table = "smpl_context_" + uuid.uuid4().hex[:12]
+    reader = "smpl_reader_" + uuid.uuid4().hex[:12]
+    if dialect == "postgres":
+        host = os.environ.get("PGHOST", "127.0.0.1")
+        port = int(os.environ.get("PGPORT", "5432"))
+        if not _check_tcp(host, port):
+            _skip_or_fail("PostgreSQL unavailable for tenant context oracle")
+        import psycopg
+
+        conn: Any = psycopg.connect(
+            host=host,
+            port=port,
+            user=os.environ.get("PGUSER", "postgres"),
+            password=os.environ.get("PGPASSWORD", "postgres"),
+            dbname=os.environ.get("PGDATABASE", "postgres"),
+            autocommit=True,
+        )
+        predicate = "tenant_id = current_setting('app.tenant_id')::int"
+        key = "app.tenant_id"
+    else:
+        host = os.environ.get("MSSQL_HOST", "127.0.0.1")
+        port = int(os.environ.get("MSSQL_PORT", "1433"))
+        if not _check_tcp(host, port):
+            _skip_or_fail("SQL Server unavailable for tenant context oracle")
+        import pymssql
+
+        conn = pymssql.connect(
+            server=host,
+            port=str(port),
+            user=os.environ.get("MSSQL_USER", "sa"),
+            password=os.environ.get("MSSQL_SA_PASSWORD", "SmplCache!StrongPass2026"),
+            database="tempdb",
+            autocommit=True,
+        )
+        predicate = "tenant_id = SESSION_CONTEXT(N'tenant')"
+        key = "session.tenant"
+    role_created = False
+    rows = {1: {"id": 1, "tenant_id": 7}, 2: {"id": 2, "tenant_id": 8}}
+    sql = f"SELECT count(*) FROM {table}"
+    parsed = parse_sql(sql, dialect=dialect, context_bindings={"tenant_id": key})
+    assert parsed.shape is not None and parsed.is_supported
+    shape = parsed.shape
+    contexts = [ReadContext({key: tenant}) for tenant in (7, 8)]
+    engine = ContextPartitionedCache()
+    for context in contexts:
+        engine.register(shape, context, list(rows.values()))
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"CREATE TABLE {table} (id INT PRIMARY KEY, tenant_id INT)")
+            for row in rows.values():
+                cur.execute(
+                    f"INSERT INTO {table} VALUES (%s,%s)", (row["id"], row["tenant_id"])
+                )
+            if dialect == "postgres":
+                cur.execute(f"CREATE ROLE {reader} NOLOGIN")
+                role_created = True
+                cur.execute(f"GRANT SELECT ON {table} TO {reader}")
+                cur.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+                cur.execute(
+                    f"CREATE POLICY tenant_filter ON {table} USING ({predicate})"
+                )
+            for i, (pk, tenant) in enumerate(
+                [(3, 7), (4, 8), (1, 8), (2, None), (4, 7)]
+            ):
+                before = rows.get(pk, {})
+                after = {} if tenant is None else {"id": pk, "tenant_id": tenant}
+                if not after:
+                    cur.execute(f"DELETE FROM {table} WHERE id=%s", (pk,))
+                    rows.pop(pk)
+                elif before:
+                    cur.execute(
+                        f"UPDATE {table} SET tenant_id=%s WHERE id=%s", (tenant, pk)
+                    )
+                    rows[pk] = after
+                else:
+                    cur.execute(f"INSERT INTO {table} VALUES (%s,%s)", (pk, tenant))
+                    rows[pk] = after
+                engine.apply(
+                    WriteEvent(table, old=before, new=after, event_id=f"native-{i}")
+                )
+                for context in contexts:
+                    if dialect == "postgres":
+                        cur.execute(
+                            "SELECT set_config('app.tenant_id', %s, false)",
+                            (str(context[key]),),
+                        )
+                        cur.execute(f"SET ROLE {reader}")
+                        try:
+                            cur.execute(sql)
+                            expected = cur.fetchone()[0]
+                        finally:
+                            cur.execute("RESET ROLE")
+                    else:
+                        cur.execute(
+                            "EXEC sys.sp_set_session_context @key=N'tenant', @value=%s",
+                            (context[key],),
+                        )
+                        cur.execute(sql + " WHERE " + predicate)
+                        expected = cur.fetchone()[0]
+                    assert engine.get(shape, context) == {(): expected}
+            # Check the parser's function rewrites against actual principal values.
+            expressions = (
+                ["current_user", "current_role", "session_user"]
+                if dialect == "postgres"
+                else ["USER_NAME()", "SUSER_SNAME()"]
+            )
+            names = (
+                ["role", "role", "session_user"]
+                if dialect == "postgres"
+                else ["role", "login_role"]
+            )
+            for expression, ctx_key in zip(expressions, names):
+                cur.execute("SELECT " + expression)
+                value = cur.fetchone()[0]
+                result = parse_sql(
+                    f"SELECT count(*) FROM {table} WHERE owner={expression}",
+                    dialect=dialect,
+                )
+                assert result.is_supported and result.shape is not None
+                bound = bind_context(result.shape, ReadContext({ctx_key: value}))
+                assert AggregateCache.from_rows(bound, [{"owner": value}]).values == {
+                    (): 1
+                }
+            if dialect == "postgres":
+                cur.execute(
+                    "SELECT set_config('request.jwt.claims', %s, false)",
+                    ('{"sub":"u7","a":{"b":"nested"}}',),
+                )
+                for suffix, ctx_key in [
+                    ("->> 'sub'", "jwt.sub"),
+                    ("-> 'a' ->> 'b'", "jwt.a.b"),
+                ]:
+                    expression = (
+                        "current_setting('request.jwt.claims')::jsonb " + suffix
+                    )
+                    cur.execute("SELECT " + expression)
+                    value = cur.fetchone()[0]
+                    result = parse_sql(
+                        f"SELECT count(*) FROM {table} WHERE owner={expression}"
+                    )
+                    assert result.is_supported and result.shape is not None
+                    bound = bind_context(result.shape, ReadContext({ctx_key: value}))
+                    assert AggregateCache.from_rows(
+                        bound, [{"owner": value}]
+                    ).values == {(): 1}
+    finally:
+        try:
+            with conn.cursor() as cur:
+                if dialect == "postgres":
+                    cur.execute("RESET ROLE")
+                cur.execute(f"DROP TABLE IF EXISTS {table}")
+                if role_created:
+                    cur.execute(f"DROP ROLE {reader}")
+        finally:
+            conn.close()
+
+
 def _skip_or_fail(msg: str) -> None:
     if REQUIRE_LIVE:
         pytest.fail(f"[REQUIRE_LIVE_DB_TESTS=1] {msg}")

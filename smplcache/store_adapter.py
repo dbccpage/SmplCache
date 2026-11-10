@@ -21,6 +21,8 @@ from decimal import Decimal
 import json
 from typing import TYPE_CHECKING, Any
 
+from smplcache.context import MissingReadContext, ReadContext, ScopedCacheKey, store_key
+
 from smplcache.debezium import (
     _NON_UNIQUE_DEFAULT_EVENT_IDS,
     is_lsn_at_or_below_watermark,
@@ -58,6 +60,13 @@ _UNSET: Any = object()
 
 class StoreApplicationError(RuntimeError):
     """Application, post-eviction readback, or receipt custody failed."""
+
+
+def _check_context_decision(key: str, decision: Decision) -> None:
+    store_key(key)
+    expected = str(key) if isinstance(key, ScopedCacheKey) else None
+    if decision.certificate.context_cache_key != expected:
+        raise StoreApplicationError("decision_context_mismatch")
 
 
 def _clone_certificate(cert: Certificate) -> Certificate:
@@ -201,8 +210,14 @@ def _extract_runtime_values(
 
 
 class SmplCacheStore(ABC):
+    def reserve_context_key(self, key: str) -> bool:
+        """Reserve a fresh partition; durable reuse needs a recovery manifest."""
+        raise StoreApplicationError("context_store_reservation_unavailable")
+
     @abstractmethod
-    def get(self, key: str) -> Any | None:
+    def get(
+        self, key: str | QueryShape, context: ReadContext | None = None
+    ) -> Any | None:
         pass
 
     @abstractmethod
@@ -272,18 +287,30 @@ class InMemoryStoreAdapter(SmplCacheStore):
         self._watermarks: dict[str, str] = {}
         self._epochs: dict[str, int] = {}
         self._max_certificates = max_certificates
+        self._context_claims: dict[str, object] = {}
 
     @property
     def max_certificates(self) -> int:
         return self._max_certificates
 
-    def get(self, key: str) -> Any | None:
-        return self._store.get(key)
+    def reserve_context_key(self, key: str) -> bool:
+        store_key(key)
+        if not isinstance(key, ScopedCacheKey):
+            raise StoreApplicationError("context_reservation_requires_scoped_key")
+        marker = object()
+        return self._context_claims.setdefault(key, marker) is marker
+
+    def get(
+        self, key: str | QueryShape, context: ReadContext | None = None
+    ) -> Any | None:
+        return self._store.get(store_key(key, context))
 
     def set(self, key: str, value: Any) -> None:
+        key = store_key(key)
         self._store[key] = value
 
     def delete(self, key: str) -> bool:
+        key = store_key(key)
         if key in self._store:
             del self._store[key]
             return True
@@ -308,6 +335,7 @@ class InMemoryStoreAdapter(SmplCacheStore):
         *,
         repaired_value: Any = _UNSET,
     ) -> Certificate:
+        _check_context_decision(key, decision)
         epoch = _decision_epoch(decision)
         if epoch is not None:
             current_epoch = self._epochs.get(key, 0)
@@ -432,7 +460,24 @@ class RedisStoreAdapter(SmplCacheStore):
             return self.redis.get(key)
         return self._mock_memory.get(key)
 
-    def get(self, key: str) -> Any | None:
+    def reserve_context_key(self, key: str) -> bool:
+        store_key(key)
+        if not isinstance(key, ScopedCacheKey):
+            raise StoreApplicationError("context_reservation_requires_scoped_key")
+        claim_key = f"smpl:context-owner:{key}"
+        if self.redis is not None:
+            if not callable(getattr(self.redis, "setnx", None)):
+                raise StoreApplicationError("context_store_reservation_unavailable")
+            return bool(self.redis.setnx(claim_key, "reserved"))
+        if claim_key in self._mock_memory:
+            return False
+        self._mock_memory[claim_key] = "reserved"
+        return True
+
+    def get(
+        self, key: str | QueryShape, context: ReadContext | None = None
+    ) -> Any | None:
+        key = store_key(key, context)
         value = self._raw_get(key)
         if value is None:
             return None
@@ -444,6 +489,7 @@ class RedisStoreAdapter(SmplCacheStore):
         return parsed
 
     def set(self, key: str, value: Any) -> None:
+        key = store_key(key)
         if (
             isinstance(value, dict)
             and not (value.get("__v") == 1 and "entries" in value)
@@ -459,6 +505,7 @@ class RedisStoreAdapter(SmplCacheStore):
             self._mock_memory[key] = raw
 
     def delete(self, key: str) -> bool:
+        key = store_key(key)
         if self.redis is not None:
             return bool(self.redis.delete(key))
         if key in self._mock_memory:
@@ -522,6 +569,7 @@ class RedisStoreAdapter(SmplCacheStore):
         *,
         repaired_value: Any = _UNSET,
     ) -> Certificate:
+        _check_context_decision(key, decision)
         if self.redis is not None and callable(getattr(self.redis, "pipeline", None)):
             return self._apply_transaction(key, decision, repaired_value)
         epoch = _decision_epoch(decision)
@@ -784,6 +832,12 @@ class RegisteredShapesRegistry:
         substrate: ColdRebuildSubstrate | None = None,
         initial_value: Any = _UNSET,
     ) -> None:
+        if isinstance(shape, QueryShape) and (
+            shape.context_keys or shape.bound_context_key
+        ):
+            raise MissingReadContext(
+                "Use ContextPartitionedCache for scoped registration"
+            )
         self.shapes[shape.name] = shape
         if runtime_state is not None:
             self.runtime_states[shape.name] = runtime_state

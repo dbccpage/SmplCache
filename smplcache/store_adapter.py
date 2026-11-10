@@ -87,6 +87,13 @@ def _effective_certificate(
     )
 
 
+def _decision_epoch(decision: Decision) -> int | None:
+    epoch = getattr(decision, "epoch", None)
+    if epoch is not None and (type(epoch) is not int or epoch < 0):
+        raise StoreApplicationError("epoch must be a nonnegative integer")
+    return epoch
+
+
 def _encode_typed_item(val: Any) -> dict[str, Any]:
     if val is NULL_GROUP_KEY:
         return {"t": "null_group", "v": None}
@@ -301,7 +308,7 @@ class InMemoryStoreAdapter(SmplCacheStore):
         *,
         repaired_value: Any = _UNSET,
     ) -> Certificate:
-        epoch = getattr(decision, "epoch", None)
+        epoch = _decision_epoch(decision)
         if epoch is not None:
             current_epoch = self._epochs.get(key, 0)
             if epoch < current_epoch:
@@ -517,7 +524,7 @@ class RedisStoreAdapter(SmplCacheStore):
     ) -> Certificate:
         if self.redis is not None and callable(getattr(self.redis, "pipeline", None)):
             return self._apply_transaction(key, decision, repaired_value)
-        epoch = getattr(decision, "epoch", None)
+        epoch = _decision_epoch(decision)
         has_repaired = repaired_value is not _UNSET
         cert = _effective_certificate(decision, has_repaired_value=has_repaired)
         watermark_lsn = getattr(decision, "watermark_lsn", None) or getattr(
@@ -560,13 +567,15 @@ class RedisStoreAdapter(SmplCacheStore):
                     try:
                         if isinstance(existing_epoch_raw, bytes):
                             existing_epoch_raw = existing_epoch_raw.decode("utf-8")
-                        cur_epoch = int(json.loads(existing_epoch_raw))
+                        cur_epoch = json.loads(existing_epoch_raw)
+                        if type(cur_epoch) is not int or cur_epoch < 0:
+                            raise StoreApplicationError("invalid stored epoch")
                         if epoch < cur_epoch:
                             raise StoreApplicationError(
                                 f"fenced by higher epoch: requested {epoch} < current {cur_epoch}"
                             )
-                    except (ValueError, TypeError):
-                        pass
+                    except (ValueError, TypeError) as exc:
+                        raise StoreApplicationError("invalid stored epoch") from exc
 
             # 2. Conflicting receipt check before mutation
             existing_raw = self._raw_get(cert_key)

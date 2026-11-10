@@ -10,7 +10,7 @@ repair commit. Historical executive-review reports remain historical evidence.
    compensating writes could overwrite another writer. Real pipeline-capable
    Redis clients now WATCH the value, event receipt, epoch and default watermark,
    validate in a private dictionary, then publish through MULTI/EXEC. A conflict
-   refuses publication. A lost EXEC acknowledgement reports an unknown outcome;
+   refuses publication, as does malformed stored epoch metadata. A lost EXEC acknowledgement reports an unknown outcome;
    callers must recover from the store. Standalone watermark updates also WATCH
    their key, preventing a lower concurrent update from replacing a higher one.
 2. **Old event replay could republish old output.** Existing matching receipts now
@@ -46,7 +46,7 @@ repair commit. Historical executive-review reports remain historical evidence.
 | Compatibility | Existing Python 3.10–3.13 CI matrix, full pytest suite, Black and mypy |
 
 Local repair validation: the focused CDC/publication/fault-injection group passed
-168 tests; the final new regression file has 20 cases; all eleven curated mutants
+168 tests; the final new regression file has 39 cases; all eleven curated mutants
 were killed with a passing baseline; mypy passed for 32 source files. The full
 workflow at the final PR head is the merge gate for Linux/container/browser
 validation. These numbers are bounded evidence, not exhaustive tests or a
@@ -73,7 +73,8 @@ not complete the production protocol described in the executive review.
   contracts and fault tests. No rollback is claimed after uncertain EXEC.
 * **Checkpoint provenance is incomplete.** Stream/type checks do not bind a
   checkpoint to a database incarnation, canonical query, schema/security context,
-  codec version and binary version. Restore is not safe concurrently with a live
+  codec version and binary version. A complete versioned checkpoint schema with
+  validation of every field is still required. Restore is not safe concurrently with a live
   owner. Existing legacy checkpoints remain readable; historical lossy output
   cannot be reconstructed from information it did not retain.
 * **Snapshot-to-log alignment is still a caller obligation.** A SQL transaction

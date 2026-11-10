@@ -94,6 +94,39 @@ def test_metadata_namespace_cannot_be_used_as_cache_key():
     assert client.keys() == []
 
 
+@pytest.mark.parametrize("corrupt", ["corrupt", 1.5, True, None, -1, {}, []])
+def test_corrupt_epoch_metadata_refuses_publication(corrupt):
+    client = fakeredis.FakeRedis()
+    adapter = RedisStoreAdapter(client)
+    adapter.set("shape", {"sum": 1})
+    client.set("smpl:epoch:shape", json.dumps(corrupt))
+    decision = repair()
+    object.__setattr__(decision, "epoch", 2)
+    with pytest.raises(StoreApplicationError, match="invalid stored epoch"):
+        adapter.apply_certified_decision("shape", decision, repaired_value={"sum": 2})
+    assert adapter.get("shape") == {"sum": 1}
+    assert client.get("smpl:cert:shape:event-1") is None
+
+
+@pytest.mark.parametrize("epoch", [-1, 1.5, True, "2"])
+@pytest.mark.parametrize(
+    "factory",
+    [
+        InMemoryStoreAdapter,
+        RedisStoreAdapter,
+        lambda: RedisStoreAdapter(fakeredis.FakeRedis()),
+    ],
+)
+def test_invalid_requested_epoch_cannot_publish(factory, epoch):
+    adapter = factory()
+    adapter.set("shape", {"sum": 1})
+    decision = repair()
+    object.__setattr__(decision, "epoch", epoch)
+    with pytest.raises(StoreApplicationError, match="nonnegative integer"):
+        adapter.apply_certified_decision("shape", decision, repaired_value={"sum": 2})
+    assert adapter.get("shape") == {"sum": 1}
+
+
 @pytest.mark.parametrize(
     "factory",
     [

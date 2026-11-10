@@ -1083,7 +1083,7 @@ class WalStreamProcessor:
     def restore_checkpoint(
         self, state: Mapping[str, Any], target_cache: Any = None
     ) -> Any:
-        """Decode privately; a malformed or foreign checkpoint publishes nothing."""
+        """Decode privately; foreign identity or a failed decode publishes nothing."""
         if state.get("stream_id", self.stream_id) != self.stream_id:
             raise ValueError("checkpoint stream identity mismatch")
         staged = copy(self)

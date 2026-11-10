@@ -204,11 +204,11 @@ jobs:
           exit 1
         fi
         curl -fsS http://127.0.0.1:18080/healthz | grep -q '"status":"ok"'
-        DOCS_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/docs)
+        DOCS_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/api/docs)
         test "$DOCS_CODE" = "404"
         TUNING_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d '{}' http://127.0.0.1:18080/api/tuning)
         test "$TUNING_CODE" = "503"
-        HEADERS=$(curl -fsSI http://127.0.0.1:18080/)
+        HEADERS=$(curl -fsSD - -o /dev/null http://127.0.0.1:18080/)
         echo "$HEADERS" | grep -qi "content-security-policy:"
         echo "$HEADERS" | grep -qi "strict-transport-security:"
         echo "$HEADERS" | grep -qi "x-frame-options: DENY"

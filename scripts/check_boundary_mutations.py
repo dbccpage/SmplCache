@@ -387,6 +387,42 @@ MUTANTS = [
         'return ContextParam("login_role", "text")',
         'return ContextParam("role", "text")',
     ),
+    (
+        "heads-signature-unchecked",
+        "production_heads.py",
+        'self.verifier.verify(envelope["head"].encode(), envelope["signature"])',
+        "None",
+    ),
+    (
+        "heads-expiry-unchecked",
+        "production_heads.py",
+        'require(now < head["expires_ms"], "head_expired")',
+        "None",
+    ),
+    (
+        "heads-attestation-expiry-unchecked",
+        "production_heads.py",
+        'require(now < head["attest_expires_ms"], "attestation_expired")',
+        "None",
+    ),
+    (
+        "heads-record-digest-unchecked",
+        "production_heads.py",
+        '_blob_digest(blob) == head["outputs"][key]',
+        "True",
+    ),
+    (
+        "heads-attestation-unchecked",
+        "production_heads.py",
+        'grant["context"] in head["subjects"].get(grant["subject"], [])',
+        "True",
+    ),
+    (
+        "heads-superseded-generation-signed",
+        "production_heads.py",
+        'require(doc["manifest"] == manifest, "head_generation_superseded")',
+        "None",
+    ),
 ]
 
 
@@ -421,6 +457,7 @@ def main() -> int:
                 "test_windows_recursion.py",
                 "test_audit_export.py",
                 "test_production_protocol.py",
+                "test_production_heads.py",
             ):
                 shutil.copyfile(
                     ROOT / "tests" / test_file, sandbox / "tests" / test_file
@@ -460,6 +497,7 @@ def main() -> int:
                         "tests/test_windows_recursion.py",
                         "tests/test_audit_export.py",
                         "tests/test_production_protocol.py",
+                        "tests/test_production_heads.py",
                         "-k",
                         "not operator_stream and not context_partition_stream and not stream_oracle and not near_cancellation and not transport_roundtrip_property",
                     ],

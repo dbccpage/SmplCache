@@ -1,0 +1,329 @@
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
+# Copyright: Copyright 2026 Jeremy Carroll
+"""Signed-head bounded reads: tamper, expiry, reorder, replay and revocation."""
+
+from decimal import Decimal
+
+import fakeredis
+import pytest
+
+from smplcache.production import (
+    Authority,
+    Identity,
+    Limits,
+    ProductionError,
+    Publisher,
+    TokenAuthority,
+    binary_fingerprint,
+    decode,
+    digest,
+    encode,
+)
+from smplcache.production_heads import (
+    BoundedReader,
+    HeadPolicy,
+    HeadSigner,
+    HeadVerifier,
+    SignedMirror,
+)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def outputs(a=1, b=2, a_valid=True):
+    return {
+        "a": {
+            "context": "tenant-a",
+            "valid": a_valid,
+            "value": {(): Decimal(a)} if a_valid else None,
+        },
+        "b": {"context": "tenant-b", "valid": True, "value": {(): Decimal(b)}},
+    }
+
+
+def generation(**changes):
+    value = dict(
+        expected_generation=0,
+        previous_offset=None,
+        offset=10,
+        transaction_id="snapshot:10",
+        payload_hash=digest("snapshot"),
+        outputs=outputs(),
+        snapshot={"a": {"aux": [1]}, "b": {"aux": [2]}},
+        receipts=[{"reason": "aligned_snapshot"}],
+        bootstrap=True,
+    )
+    value.update(changes)
+    return value
+
+
+@pytest.fixture
+def heads(tmp_path):
+    clock = Clock()
+    identity = Identity(
+        "pg",
+        "cluster:timeline:db",
+        "slot",
+        "queries",
+        "schema",
+        "policy",
+        binary_fingerprint(),
+    )
+    authority = Authority.sqlite(str(tmp_path / "control.db"), "test")
+    lease = authority.acquire(identity, "worker", 300_000)
+    client = fakeredis.FakeRedis()
+    signer = HeadSigner(b"k" * 32)
+    granted = {"alice": frozenset({"tenant-a"}), "bob": frozenset({"tenant-b"})}
+    calls = []
+
+    def attest(manifest):
+        calls.append(manifest["generation"])
+        return dict(granted)
+
+    mirror = SignedMirror(
+        client,
+        "test",
+        authority=authority,
+        identity=identity,
+        signer=signer,
+        attest=attest,
+        policy=HeadPolicy(head_ttl_ms=5_000, attest_ttl_ms=6_000),
+        clock=clock,
+    )
+    publisher = Publisher(authority, identity, lease, mirror)
+    tokens = TokenAuthority(b"t" * 32, "test", clock=clock)
+    reader = BoundedReader(
+        client, "test", identity, tokens, HeadVerifier(signer.public_key), clock=clock
+    )
+    publisher.publish(acknowledge=lambda _: None, **generation())
+    return {
+        "clock": clock,
+        "identity": identity,
+        "authority": authority,
+        "lease": lease,
+        "client": client,
+        "mirror": mirror,
+        "publisher": publisher,
+        "tokens": tokens,
+        "reader": reader,
+        "granted": granted,
+        "calls": calls,
+        "signer": signer,
+    }
+
+
+def token(h, subject="alice", context="tenant-a", **changes):
+    fields = dict(
+        subject=subject,
+        context=context,
+        policy_epoch=h["authority"].view()[0]["policy_epoch"],
+    )
+    fields.update(changes)
+    return h["tokens"].issue(h["identity"], **fields)
+
+
+def advance(h, offset, previous, gen, **output_changes):
+    return h["publisher"].publish(
+        acknowledge=lambda _: None,
+        **generation(
+            expected_generation=gen,
+            previous_offset=previous,
+            offset=offset,
+            transaction_id=f"wal:{offset}:1",
+            payload_hash=digest(offset),
+            outputs=outputs(**output_changes),
+            receipts=[],
+            bootstrap=False,
+        ),
+    )
+
+
+def test_hit_requires_no_authority_access(heads, monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("bounded reader contacted the authority")
+
+    monkeypatch.setattr(Authority, "view", forbidden)
+    result = heads["reader"].read("a", token_for_epoch(heads, 1))
+    assert result.hit and result.value == {(): Decimal(1)} and result.generation == 1
+
+
+def token_for_epoch(h, epoch, **changes):
+    return h["tokens"].issue(
+        h["identity"],
+        subject="alice",
+        context="tenant-a",
+        policy_epoch=epoch,
+        **changes,
+    )
+
+
+def test_cross_context_and_unattested_subjects_miss(heads):
+    r = heads["reader"]
+    assert r.read("b", token(heads)).reason == "context_miss"
+    assert r.read("b", token(heads, "bob", "tenant-b")).hit
+    assert (
+        r.read("a", token(heads, "bob", "tenant-a")).reason
+        == "authorization_not_attested"
+    )
+    assert r.read("a", token(heads, "mallory")).reason == "authorization_not_attested"
+
+
+def test_tampered_head_record_or_key_is_refused(heads):
+    client, mirror, r = heads["client"], heads["mirror"], heads["reader"]
+    envelope = decode(client.get(mirror.keys.head).decode())
+    head = decode(envelope["head"])
+    head["subjects"]["mallory"] = ["tenant-a"]
+    client.set(
+        mirror.keys.head,
+        encode({"head": encode(head), "signature": envelope["signature"]}),
+    )
+    assert r.read("a", token(heads, "mallory")).reason == "invalid_head_signature"
+    heads["publisher"].recover()
+    record = decode(client.get(mirror.keys.output("a")).decode())
+    record["value"] = {(): Decimal(999)}
+    client.set(mirror.keys.output("a"), encode(record))
+    assert r.read("a", token(heads)).reason == "record_digest_mismatch"
+    other = HeadVerifier(HeadSigner(b"z" * 32).public_key)
+    stranger = BoundedReader(
+        client, "test", heads["identity"], heads["tokens"], other, clock=heads["clock"]
+    )
+    heads["publisher"].recover()
+    assert stranger.read("a", token(heads)).reason == "invalid_head_signature"
+
+
+def test_head_expiry_bounds_worker_death(heads):
+    r, clock = heads["reader"], heads["clock"]
+    assert r.read("a", token(heads)).hit
+    clock.now += 4.9
+    assert r.read("a", token(heads)).hit
+    clock.now += 0.2  # 5.1 s after signing; the worker never re-signed
+    assert r.read("a", token(heads)).reason == "head_expired"
+
+
+def test_attestation_expiry_and_refresh_rate(heads):
+    h = heads
+    assert h["calls"] == [1]
+    h["clock"].now += 1.0  # below attest_ttl // 3: cached result reused
+    h["publisher"].recover()
+    assert h["calls"] == [1]
+    h["clock"].now += 1.5  # 2.5 s >= 6 s // 3: reconcile again
+    h["publisher"].recover()
+    assert h["calls"] == [1, 1]
+    # A head re-signed later cannot extend an older attestation: attested at
+    # t, re-signed at t+1.9 s with the cached result, read at t+6.1 s while the
+    # head itself (4.2 s old) is still unexpired.
+    h["clock"].now += 1.9
+    h["publisher"].recover()
+    assert h["calls"] == [1, 1]
+    h["clock"].now += 4.2
+    assert h["reader"].read("a", token(h)).reason == "attestation_expired"
+
+
+def test_native_revocation_is_observed_within_the_bound(heads):
+    h = heads
+    assert h["reader"].read("a", token(h)).hit
+    h["granted"].pop("alice")
+    h["clock"].now += 2.1  # next re-sign reconciles (6 s // 3 = 2 s)
+    h["publisher"].recover()
+    assert h["reader"].read("a", token(h)).reason == "authorization_not_attested"
+
+
+def test_durable_revocation_withdraws_head_and_old_heads_expire(heads):
+    h = heads
+    old = token(h)
+    assert h["reader"].read("a", old).hit
+    epoch = h["authority"].revoke()
+    # The worker can no longer sign: the head is withdrawn on the next put.
+    h["mirror"].put(h["authority"].view()[0]["manifest"])
+    assert h["mirror"].last_withdrawal == "source_not_ready"
+    assert h["reader"].read("a", old).reason == "head_miss"
+    assert h["reader"].read("a", token_for_epoch(h, epoch)).reason == "head_miss"
+
+
+def test_revocation_without_any_worker_put_is_bounded_by_head_expiry(heads):
+    h = heads
+    old = token(h)
+    h["authority"].revoke()
+    # Readers never see the authority; the unexpired head is the bound.
+    assert h["reader"].read("a", old).hit
+    h["clock"].now += 5.1
+    assert h["reader"].read("a", old).reason == "head_expired"
+
+
+def test_reordered_or_replayed_publication_cannot_mix_generations(heads):
+    h = heads
+    client, mirror, r = h["client"], h["mirror"], h["reader"]
+    old_head = client.get(mirror.keys.head)
+    old_record = client.get(mirror.keys.output("a"))
+    advance(h, 20, 10, 1, a=5)
+    assert r.read("a", token(h)).value == {(): Decimal(5)}
+    # Old head over new records: generation/digest mismatch, never the old value.
+    client.set(mirror.keys.head, old_head)
+    assert r.read("a", token(h)).reason == "record_digest_mismatch"
+    # New head over an old record: same.
+    h["publisher"].recover()
+    client.set(mirror.keys.output("a"), old_record)
+    assert r.read("a", token(h)).reason == "record_digest_mismatch"
+    # A complete old pair is a signed, unexpired statement: served only
+    # until its own expiry (the documented replay bound), never after.
+    client.set(mirror.keys.head, old_head)
+    assert r.read("a", token(h)).value == {(): Decimal(1)}
+    h["clock"].now += 5.1
+    assert r.read("a", token(h)).reason == "head_expired"
+
+
+def test_superseded_manifest_is_never_signed(heads):
+    h = heads
+    stale = h["authority"].view()[0]["manifest"]
+    advance(h, 20, 10, 1, a=5)
+    with pytest.raises(ProductionError, match="head_generation_superseded"):
+        h["mirror"].sign(stale)
+
+
+def test_invalidated_output_and_read_your_writes_miss(heads):
+    h = heads
+    advance(h, 20, 10, 1, a_valid=False)
+    assert h["reader"].read("a", token(h)).reason == "output_invalidated"
+    assert (
+        h["reader"].read("b", token(h, "bob", "tenant-b", minimum_offset=21)).reason
+        == "read_your_writes_origin_required"
+    )
+    assert h["reader"].read("b", token(h, "bob", "tenant-b", minimum_offset=20)).hit
+
+
+def test_attestation_failure_withdraws_head_but_publication_survives(heads):
+    h = heads
+
+    def broken(_manifest):
+        raise ProductionError("source_slot_lost_or_incompatible")
+
+    h["mirror"].attest = broken
+    h["mirror"]._attested = None
+    receipt = advance(h, 20, 10, 1, a=7)
+    assert receipt["generation"] == 2
+    assert h["authority"].view()[0]["manifest"]["generation"] == 2
+    assert h["mirror"].last_withdrawal == "source_slot_lost_or_incompatible"
+    assert h["reader"].read("a", token(h)).reason == "head_miss"
+
+
+def test_strict_path_and_isolation_are_unchanged(heads):
+    assert (
+        heads["reader"].read("a", token(heads), isolation="serializable").reason
+        == "origin_isolation_required"
+    )
+    assert heads["reader"].read("a", "garbage").reason == "invalid_token"
+
+
+def test_head_policy_bounds():
+    with pytest.raises(ProductionError, match="invalid_head_policy"):
+        HeadPolicy(head_ttl_ms=999).validate(Limits())
+    with pytest.raises(ProductionError, match="invalid_head_policy"):
+        HeadPolicy(head_ttl_ms=31_000).validate(Limits())
+    with pytest.raises(ProductionError, match="head_key_requires_32_bytes"):
+        HeadSigner(b"short")

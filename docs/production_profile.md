@@ -106,6 +106,39 @@ cache hit. A read-your-writes offset beyond the published source offset causes a
 origin read. Without a minimum offset, reads use the declared bounded-lag
 READ COMMITTED contract, not a promise of the latest source commit.
 
+### Opt-in bounded mode: signed heads (`smplcache.production_heads`)
+
+The strict `Reader` above remains the default. `BoundedReader` is an explicit,
+separately configured alternative that never contacts PostgreSQL on a read.
+
+After each durable generation (and on each idle heartbeat), `SignedMirror`
+writes every output record to Redis and then a head signed with a worker-only
+Ed25519 key. The head binds namespace, identity, generation, source offset,
+policy epoch, freshness, a SHA-256 digest per output, and the subjects whose
+current native privileges the worker attested through
+`PostgresSource.attestation()`. Attestation uses `has_table_privilege` and
+`has_schema_privilege`, which resolve inherited role membership. It also runs
+the source identity, catalog and slot-health checks. It runs at most once per
+`attest_ttl_ms // 3`. Reader hosts hold only the public key. A failed
+attestation, a blocked authority or a superseded manifest withdraws the head
+(`last_withdrawal` names the reason); durable publication and acknowledgement
+are unaffected.
+
+`BoundedReader.read()` returns a hit only if the head signature, expiry,
+attestation expiry, freshness, identity, token (against the head's policy
+epoch), attested subject and context, read-your-writes offset, record
+generation and record digest all check. Every other outcome is a named miss
+that must execute origin SQL.
+
+Bound, stated as an invariant: no bounded read is authorized more than
+`head_ttl_ms + attest_ttl_ms` after a privilege revocation commits, and no hit
+is served more than `head_ttl_ms` after the worker stops signing, plus clock
+skew between worker and reader hosts. A party able to write Redis can replay a
+previously signed, unexpired head and its records within the same bound. A
+durable `Authority.revoke()` is likewise honored within `head_ttl_ms`, not
+immediately. Applications that need immediate revocation must use the strict
+`Reader`. The worker CLI does not yet configure bounded mode.
+
 ## Limits and operations
 
 Install the optional drivers with `pip install '.[production]'`. Start from

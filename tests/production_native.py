@@ -30,6 +30,13 @@ from smplcache.production import (
     binary_fingerprint,
     encode,
 )
+from smplcache.production_heads import (
+    BoundedReader,
+    HeadPolicy,
+    HeadSigner,
+    HeadVerifier,
+    SignedMirror,
+)
 from smplcache.production_postgres import PostgresSource, PostgresWorker
 from smplcache.production_runtime import Binding, RuntimeCatalog
 
@@ -106,9 +113,10 @@ def native(*, cluster=False, limits=Limits(), prepare=None):
         source.authorizer(identity, grants, authority),
     )
     started = time.monotonic()
+    stack: dict = {}
     try:
         worker.bootstrap()
-        yield {
+        stack = {
             "schema": schema,
             "slot": slot,
             "namespace": namespace,
@@ -126,7 +134,10 @@ def native(*, cluster=False, limits=Limits(), prepare=None):
             "reader": reader,
             "client": client,
         }
+        yield stack
     finally:
+        for release in stack.get("cleanup", []):
+            release()
         try:
             incident = authority.incident()
             incident["test_duration_ms"] = int((time.monotonic() - started) * 1000)
@@ -405,7 +416,51 @@ def _source_activity(conn):
     return int(row[0]), int(row[1])
 
 
-def test_production_read_contention_during_publication():
+HEAD_TEST_POLICY = HeadPolicy(head_ttl_ms=9_000, attest_ttl_ms=9_000)
+
+
+def bounded(stack, grants=None, policy=HEAD_TEST_POLICY):
+    """Switch the stack's worker to signed heads; return (mirror, reader)."""
+    import redis
+
+    if grants is None:
+        grants = {stack["subject"]: frozenset(c.digest for c in stack["contexts"])}
+    signer = HeadSigner(uuid.uuid4().bytes * 2)
+    namespace = stack["namespace"]
+    mirror = SignedMirror(
+        stack["client"],
+        namespace,
+        authority=stack["authority"],
+        identity=stack["identity"],
+        signer=signer,
+        attest=stack["source"].attestation(stack["identity"], grants),
+        policy=policy,
+    )
+    stack["publisher"].mirror = mirror
+    stack["publisher"].recover()
+    assert mirror.last_withdrawal == ""
+    # A separate client, as an application reader host would hold.
+    if isinstance(stack["client"], redis.RedisCluster):
+        client = redis.RedisCluster(host="127.0.0.1", port=7000, socket_timeout=3)
+    else:
+        client = redis.Redis.from_url(
+            os.environ["SMPL_TEST_REDIS_URL"], socket_timeout=3
+        )
+    reader = BoundedReader(
+        client,
+        namespace,
+        stack["identity"],
+        stack["tokens"],
+        HeadVerifier(signer.public_key),
+    )
+    stack.setdefault("cleanup", []).append(
+        lambda: (client.delete(mirror.keys.head), client.close())
+    )
+    return mirror, reader
+
+
+@pytest.mark.parametrize("mode", ["strict", "bounded"])
+def test_production_read_contention_during_publication(mode):
     """Measure cache reads while the worker publishes, then origin at equal load.
 
     Correctness is asserted: every hit equals an origin value committed by the
@@ -420,6 +475,7 @@ def test_production_read_contention_during_publication():
     seconds = float(os.environ.get("SMPL_CONTENTION_SECONDS", "15"))
     write_interval = 0.05
     with native() as s:
+        reader = s["reader"] if mode == "strict" else bounded(s)[1]
         table = f'"{s["schema"]}".items'
         token = grant(s, 1, ttl_seconds=300)
         stop = threading.Event()
@@ -449,7 +505,7 @@ def test_production_read_contention_during_publication():
             last_generation = -1
             while not stop.is_set():
                 started = time.monotonic()
-                result = s["reader"].read("tenant-1", token)
+                result = reader.read("tenant-1", token)
                 finished = time.monotonic()
                 latencies.append((finished - started) * 1000)
                 key = "hit" if result.hit else result.reason
@@ -517,6 +573,7 @@ def test_production_read_contention_during_publication():
 
         evidence = {
             "version": 1,
+            "mode": mode,
             "readers": readers,
             "seconds": seconds,
             "write_interval_s": write_interval,
@@ -549,13 +606,117 @@ def test_production_read_contention_during_publication():
         }
         directory = Path(".review-results/production-native")
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / "read-contention.json").write_text(
+        (directory / f"read-contention-{mode}.json").write_text(
             json.dumps(evidence, indent=2), encoding="utf-8"
         )
         print(json.dumps(evidence, indent=2))
         assert reads > 0 and origin_samples
         catch_up(s)
         assert_oracle(s)
+
+
+def _record_bound(name, evidence):
+    directory = Path(".review-results/production-native")
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"bounded-{name}.json").write_text(
+        json.dumps(evidence, indent=2), encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("kind", ["direct", "inherited"])
+def test_production_bounded_revocation_within_bound(kind):
+    """No bounded hit survives longer than head_ttl + attest_ttl after REVOKE."""
+    with native() as s:
+        conn, schema = s["conn"], s["schema"]
+        suffix = uuid.uuid4().hex[:10]
+        role, group = f"smpl_role_{suffix}", f"smpl_group_{suffix}"
+        holder = group if kind == "inherited" else role
+        try:
+            conn.execute(f'CREATE ROLE "{role}" INHERIT')
+            if kind == "inherited":
+                conn.execute(f'CREATE ROLE "{group}"')
+                conn.execute(f'GRANT "{group}" TO "{role}"')
+            conn.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{holder}"')
+            conn.execute(f'GRANT SELECT ON "{schema}".items TO "{holder}"')
+            _, reader = bounded(s, grants={role: frozenset({s["contexts"][0].digest})})
+            token = grant(s, 1, subject=role, ttl_seconds=300)
+            first = reader.read("tenant-1", token)
+            assert first.hit, first.reason
+            assert first.value == {(): Decimal(10)}
+            if kind == "inherited":
+                conn.execute(f'REVOKE "{group}" FROM "{role}"')
+            else:
+                conn.execute(f'REVOKE SELECT ON "{schema}".items FROM "{role}"')
+            revoked = time.monotonic()
+            bound = (
+                HEAD_TEST_POLICY.head_ttl_ms + HEAD_TEST_POLICY.attest_ttl_ms
+            ) / 1000
+            result = first
+            while time.monotonic() - revoked <= bound + 2:
+                s["worker"].poll()
+                result = reader.read("tenant-1", token)
+                if not result.hit:
+                    break
+                time.sleep(0.1)
+            elapsed = time.monotonic() - revoked
+            _record_bound(
+                f"revocation-{kind}",
+                {"elapsed_s": elapsed, "bound_s": bound, "reason": result.reason},
+            )
+            assert not result.hit, "revoked role still served after the bound"
+            assert elapsed <= bound, elapsed
+            assert result.reason in (
+                "authorization_not_attested",
+                "attestation_expired",
+                "head_expired",
+                "head_miss",
+            ), result.reason
+        finally:
+            conn.execute(f'DROP OWNED BY "{role}"')
+            conn.execute(f'DROP ROLE "{role}"')
+            if kind == "inherited":
+                conn.execute(f'DROP OWNED BY "{group}"')
+                conn.execute(f'DROP ROLE "{group}"')
+
+
+def test_production_bounded_worker_failure_stops_hits():
+    with native() as s:
+        _, reader = bounded(s)
+        token = grant(s, 1, ttl_seconds=300)
+        assert reader.read("tenant-1", token).hit
+        stopped = time.monotonic()  # the worker is never polled again
+        limit = HEAD_TEST_POLICY.head_ttl_ms / 1000
+        result = reader.read("tenant-1", token)
+        while result.hit and time.monotonic() - stopped <= limit + 2:
+            time.sleep(0.1)
+            result = reader.read("tenant-1", token)
+        elapsed = time.monotonic() - stopped
+        _record_bound(
+            "worker-failure",
+            {"elapsed_s": elapsed, "bound_s": limit, "reason": result.reason},
+        )
+        assert not result.hit and result.reason == "head_expired", result.reason
+        assert elapsed <= limit, elapsed
+
+
+def test_production_bounded_reads_follow_publication_on_redis_cluster():
+    with native(cluster=True) as s:
+        _, reader = bounded(s)
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount = amount + 5')
+        catch_up(s)
+        for tenant in (1, 2):
+            expected = (
+                s["conn"]
+                .execute(
+                    f'SELECT SUM(amount) FROM "{s["schema"]}".items WHERE tenant_id=%s',
+                    (tenant,),
+                )
+                .fetchone()[0]
+            )
+            result = reader.read(f"tenant-{tenant}", grant(s, tenant))
+            assert result.hit, result.reason
+            assert result.value == {(): expected}
+        assert reader.read("tenant-2", grant(s, 1)).reason == "context_miss"
 
 
 @pytest.mark.parametrize(

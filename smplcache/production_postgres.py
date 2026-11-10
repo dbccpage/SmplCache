@@ -434,6 +434,46 @@ class PostgresSource:
 
         return authorize
 
+    def attestation(
+        self, identity: Identity, grants: Mapping[str, frozenset[str]]
+    ) -> Callable[[dict[str, Any]], dict[str, frozenset[str]]]:
+        """Worker-side permission reconciliation for signed heads.
+
+        For each trusted subject, return its configured contexts only if every
+        source relation is currently readable by that role. ``has_table_privilege``
+        resolves effective privileges, including those inherited through role
+        membership, so a revoked membership is observed on the next attestation.
+        Source identity, catalog and slot health are checked first. Any driver
+        failure withdraws every grant rather than reusing an older result.
+        """
+        allowed = {subject: frozenset(contexts) for subject, contexts in grants.items()}
+        relations = sorted(self.relations)
+
+        def attest(manifest: dict[str, Any]) -> dict[str, frozenset[str]]:
+            try:
+                self.health(identity, manifest["offset"])
+                granted: dict[str, frozenset[str]] = {}
+                with self.connection(autocommit=True) as conn:
+                    for subject, contexts in sorted(allowed.items()):
+                        exists = conn.execute(
+                            "SELECT 1 FROM pg_roles WHERE rolname = %s", (subject,)
+                        ).fetchone()
+                        if exists is None or not contexts:
+                            continue
+                        readable = conn.execute(
+                            "SELECT bool_and(has_table_privilege(%s, r, 'SELECT') AND has_schema_privilege(%s, split_part(r, '.', 1), 'USAGE')) FROM unnest(%s::text[]) AS r",
+                            (subject, subject, relations),
+                        ).fetchone()[0]
+                        if readable is True:
+                            granted[subject] = contexts
+                return granted
+            except ProductionError:
+                raise
+            except Exception as exc:
+                raise ProductionError("attestation_unavailable") from exc
+
+        return attest
+
 
 class PostgresWorker:
     def __init__(

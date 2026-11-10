@@ -1,0 +1,358 @@
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
+# Copyright: Copyright 2026 Jeremy Carroll
+"""Bounded-staleness cache reads that never contact the SQL authority.
+
+The strict :class:`smplcache.production.Reader` reads the durable authority and
+the source catalog on every request. This module is the opt-in alternative.
+
+After each durable generation, the worker writes every output record to Redis
+and then a *head*: an Ed25519-signed statement of the namespace, identity,
+generation, source offset, policy epoch, per-output digests and the subjects
+whose native privileges it attested. A head expires ``head_ttl_ms`` after it is
+signed. :class:`BoundedReader` serves a hit only when the signature, expiry,
+identity, epoch, attestation, read-your-writes offset, generation and digest
+all check; anything else is a named miss that must execute origin SQL.
+
+Invariant (bounded mode): a hit is a value from a generation committed in the
+authority, read under a head signed at most ``head_ttl_ms`` earlier by the
+fenced worker, for a subject whose privileges were attested at most
+``attest_ttl_ms`` before that. Therefore no cache read is authorized more than
+``head_ttl_ms + attest_ttl_ms`` (plus clock skew between worker and reader
+hosts) after a revocation commits, and a stopped or partitioned worker stops
+all hits within ``head_ttl_ms``. Anyone able to write Redis can replay a
+previously signed, still-unexpired head and its records; that is the same
+bound, not a new one. Readers hold only the public key and cannot sign.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import hashlib
+import time
+from typing import Any, Callable, Mapping
+
+from smplcache.production import (
+    Authority,
+    Identity,
+    Limits,
+    ProductionError,
+    ReadResult,
+    RedisMirror,
+    TokenAuthority,
+    binary_fingerprint,
+    decode,
+    digest,
+    encode,
+    require,
+)
+
+HEAD_VERSION = 1
+
+Attestation = Callable[[dict[str, Any]], Mapping[str, frozenset[str]]]
+
+
+def _ed25519() -> Any:
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+    except ImportError as exc:  # pragma: no cover - exercised without the extra
+        raise ProductionError("signed_heads_require_cryptography") from exc
+    return ed25519
+
+
+class HeadSigner:
+    """Worker-only Ed25519 key. Never deploy it to reader hosts."""
+
+    def __init__(self, seed: bytes) -> None:
+        require(type(seed) is bytes and len(seed) == 32, "head_key_requires_32_bytes")
+        self._key = _ed25519().Ed25519PrivateKey.from_private_bytes(seed)
+
+    @property
+    def public_key(self) -> bytes:
+        from cryptography.hazmat.primitives import serialization
+
+        return bytes(
+            self._key.public_key().public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw
+            )
+        )
+
+    def sign(self, message: bytes) -> str:
+        return bytes(self._key.sign(message)).hex()
+
+
+class HeadVerifier:
+    def __init__(self, public_key: bytes) -> None:
+        require(
+            type(public_key) is bytes and len(public_key) == 32,
+            "head_public_key_requires_32_bytes",
+        )
+        self._key = _ed25519().Ed25519PublicKey.from_public_bytes(public_key)
+
+    def verify(self, message: bytes, signature: str) -> None:
+        from cryptography.exceptions import InvalidSignature
+
+        try:
+            raw = bytes.fromhex(signature)
+        except (TypeError, ValueError) as exc:
+            raise ProductionError("invalid_head_signature") from exc
+        require(len(raw) == 64, "invalid_head_signature")
+        try:
+            self._key.verify(raw, message)
+        except InvalidSignature as exc:
+            raise ProductionError("invalid_head_signature") from exc
+
+
+def _now_ms(clock: Callable[[], float]) -> int:
+    return int(clock() * 1000)
+
+
+class _Keys:
+    def __init__(self, namespace: str) -> None:
+        self.namespace_digest = digest(namespace)
+        # One hash tag per namespace: head and records share a Cluster slot,
+        # so a reader fetches both with one MGET.
+        self.prefix = "smplhead:{" + self.namespace_digest + "}:"
+        self.head = self.prefix + "head"
+
+    def output(self, key: str) -> str:
+        return self.prefix + "out:" + digest(key)
+
+
+def _record_blob(manifest: dict[str, Any], key: str, limits: Limits) -> str:
+    entry = manifest["outputs"][key]
+    return encode(
+        {
+            "v": HEAD_VERSION,
+            "generation": manifest["generation"],
+            "key": key,
+            "context": entry["context"],
+            "valid": entry["valid"],
+            "value": entry["value"],
+        },
+        limits,
+    )
+
+
+def _blob_digest(blob: str) -> str:
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class HeadPolicy:
+    head_ttl_ms: int = 15_000
+    attest_ttl_ms: int = 15_000
+
+    def validate(self, limits: Limits) -> None:
+        require(
+            type(self.head_ttl_ms) is int
+            and type(self.attest_ttl_ms) is int
+            and 1_000 <= self.head_ttl_ms <= limits.max_lag_ms
+            and 1_000 <= self.attest_ttl_ms <= limits.max_lag_ms,
+            "invalid_head_policy",
+        )
+
+
+class SignedMirror(RedisMirror):
+    """The existing whole-generation mirror, plus signed per-output heads.
+
+    ``attest`` receives the current manifest and returns, for each trusted
+    subject, the context digests it may read. It must check current native
+    privileges (including inherited roles) and source health; raising
+    :class:`ProductionError` withdraws the head. It is called at most once per
+    ``attest_ttl_ms // 3`` and its result is signed with its own timestamp.
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        namespace: str,
+        *,
+        authority: Authority,
+        identity: Identity,
+        signer: HeadSigner,
+        attest: Attestation,
+        policy: HeadPolicy = HeadPolicy(),
+        ttl_seconds: int = 120,
+        limits: Limits = Limits(),
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        super().__init__(client, namespace, ttl_seconds=ttl_seconds, limits=limits)
+        policy.validate(limits)
+        require(
+            policy.head_ttl_ms <= ttl_seconds * 1000, "head_outlives_mirror_records"
+        )
+        self.authority, self.identity, self.signer = authority, identity, signer
+        self.attest, self.policy, self.clock = attest, policy, clock
+        self.keys = _Keys(namespace)
+        self._attested: tuple[int, dict[str, list[str]]] | None = None
+        self.last_withdrawal = ""
+
+    def withdraw(self, reason: str) -> None:
+        self.last_withdrawal = reason
+        self.client.delete(self.keys.head)
+
+    def _subjects(self, manifest: dict[str, Any], now: int) -> tuple[int, Any]:
+        cached = self._attested
+        if cached is None or now - cached[0] >= self.policy.attest_ttl_ms // 3:
+            granted = self.attest(manifest)
+            subjects = {
+                subject: sorted(contexts)
+                for subject, contexts in sorted(granted.items())
+                if contexts
+            }
+            cached = (now, subjects)
+            self._attested = cached
+        return cached
+
+    def put(self, manifest: dict[str, Any]) -> None:
+        super().put(manifest)
+        try:
+            self.sign(manifest)
+        except ProductionError as exc:
+            # A missing head is a miss, never a stale hit. Publication and
+            # acknowledgement remain governed by the durable authority.
+            self.withdraw(str(exc)[:256])
+
+    def sign(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        doc, authority_now = self.authority.view()
+        require(doc["identity"] == asdict(self.identity), "identity_mismatch")
+        require(doc["status"] == "ready", "source_not_ready")
+        require(doc["manifest"] == manifest, "head_generation_superseded")
+        require(doc["policy_epoch"] == manifest["policy_epoch"], "policy_epoch_changed")
+        # Translate the authority's freshness into this host's clock so a
+        # reader compares one clock with one clock (plus inter-host skew).
+        lag = authority_now - doc["updated"]
+        require(0 <= lag <= self.limits.max_lag_ms, "source_lag_limit")
+        now = _now_ms(self.clock)
+        attested_ms, subjects = self._subjects(manifest, now)
+        blobs = {
+            key: _record_blob(manifest, key, self.limits)
+            for key in sorted(manifest["outputs"])
+        }
+        head = {
+            "v": HEAD_VERSION,
+            "namespace": self.keys.namespace_digest,
+            "identity": self.identity.fingerprint,
+            "generation": manifest["generation"],
+            "offset": manifest["offset"],
+            "policy_epoch": manifest["policy_epoch"],
+            "observed_ms": now - lag,
+            "issued_ms": now,
+            "expires_ms": now + self.policy.head_ttl_ms,
+            "attested_ms": attested_ms,
+            "attest_expires_ms": attested_ms + self.policy.attest_ttl_ms,
+            "subjects": subjects,
+            "outputs": {key: _blob_digest(blob) for key, blob in blobs.items()},
+        }
+        head_blob = encode(head, self.limits)
+        envelope = encode(
+            {"head": head_blob, "signature": self.signer.sign(head_blob.encode())},
+            self.limits,
+        )
+        # Records first, head last: a reader that sees a new record under an
+        # old head (or the reverse) gets a generation/digest miss.
+        pipe = self.client.pipeline(transaction=False)
+        for key, blob in blobs.items():
+            pipe.set(self.keys.output(key), blob, ex=self.ttl)
+        pipe.execute()
+        self.client.set(self.keys.head, envelope, px=self.policy.head_ttl_ms + 1_000)
+        self.last_withdrawal = ""
+        return head
+
+
+class BoundedReader:
+    """Serve a hit from Redis alone, or a named miss that requires origin."""
+
+    def __init__(
+        self,
+        client: Any,
+        namespace: str,
+        identity: Identity,
+        tokens: TokenAuthority,
+        verifier: HeadVerifier,
+        *,
+        limits: Limits = Limits(),
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.client, self.identity, self.tokens = client, identity, tokens
+        self.verifier, self.limits, self.clock = verifier, limits, clock
+        self.keys = _Keys(namespace)
+
+    def read(
+        self, key: str, token: str, *, isolation: str = "read_committed"
+    ) -> ReadResult:
+        try:
+            require(isolation == "read_committed", "origin_isolation_required")
+            require(type(key) is str and bool(key), "invalid_output_key")
+            require(
+                self.identity.binary == binary_fingerprint(), "binary_version_mismatch"
+            )
+            raw_head, raw_record = self.client.mget(
+                [self.keys.head, self.keys.output(key)]
+            )
+            require(raw_head is not None, "head_miss")
+            envelope = decode(_text(raw_head), self.limits)
+            require(
+                type(envelope) is dict and set(envelope) == {"head", "signature"},
+                "invalid_head_envelope",
+            )
+            require(
+                type(envelope["head"]) is str and type(envelope["signature"]) is str,
+                "invalid_head_envelope",
+            )
+            self.verifier.verify(envelope["head"].encode(), envelope["signature"])
+            head = decode(envelope["head"], self.limits)
+            require(
+                type(head) is dict and head.get("v") == HEAD_VERSION,
+                "incompatible_head",
+            )
+            require(
+                head.get("namespace") == self.keys.namespace_digest
+                and head.get("identity") == self.identity.fingerprint,
+                "foreign_head",
+            )
+            now = _now_ms(self.clock)
+            require(now < head["expires_ms"], "head_expired")
+            require(now < head["attest_expires_ms"], "attestation_expired")
+            require(
+                0 <= now - head["observed_ms"] <= self.limits.max_lag_ms,
+                "source_lag_limit",
+            )
+            grant = self.tokens.verify(token, self.identity, head["policy_epoch"])
+            require(
+                grant["context"] in head["subjects"].get(grant["subject"], []),
+                "authorization_not_attested",
+            )
+            require(
+                head["offset"] >= grant["minimum_offset"],
+                "read_your_writes_origin_required",
+            )
+            require(key in head["outputs"], "context_miss")
+            require(raw_record is not None, "record_miss")
+            blob = _text(raw_record)
+            require(
+                _blob_digest(blob) == head["outputs"][key], "record_digest_mismatch"
+            )
+            record = decode(blob, self.limits)
+            require(
+                type(record) is dict
+                and record.get("v") == HEAD_VERSION
+                and record.get("key") == key
+                and record.get("generation") == head["generation"],
+                "record_generation_mismatch",
+            )
+            require(record.get("context") == grant["context"], "context_miss")
+            require(record.get("valid") is True, "output_invalidated")
+            return ReadResult(True, record["value"], generation=head["generation"])
+        except Exception as exc:
+            reason = (
+                str(exc) if isinstance(exc, ProductionError) else "backend_unavailable"
+            )
+            return ReadResult(False, reason=reason)
+
+
+def _text(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8")
+    require(type(raw) is str, "invalid_redis_value")
+    return raw

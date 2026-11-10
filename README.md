@@ -9,7 +9,14 @@ Redis Cluster implementation. Checkpoint identity and read-freshness obligations
 remain with the caller. See the [PR 27 review and validation contract](docs/reviews/pr27-publication-and-testing.md)
 before treating the diagnostic engine as a production cache service.
 
-Unlike traditional heuristic caches that flush everything or rely on logical replication guessing, SmplCache executes explicit boundary testing. The model is analyzed on paper for a finite relational fragment; single-relation `SUM`, `COUNT`, `COUNT(*)`, `AVG`, and projection shapes are implemented and checked against a brute-force SQLite oracle.
+SmplCache checks explicit evidence before maintaining admitted SQL results.
+Implemented profiles include row-local predicates, conditional aggregates,
+supplied tenant context, distinct counts, top-k, bounded joins/CTEs/membership/set
+operations, and partition or whole-result reread boundaries for windows and
+recursion. The [machine-checked coverage matrix](docs/sql_coverage.md) distinguishes
+extraction, preservation, repair, invalidation and rejection, with named tests and
+profile limits. SQLite oracle campaigns, native database tests and mathematical
+models supply different, bounded evidence.
 
 ---
 
@@ -24,6 +31,9 @@ Unlike traditional heuristic caches that flush everything or rely on logical rep
 - [15-Minute Adoption Quickstart](docs/quickstart_15_minute_adoption.md)
 - [8-Level Pedagogical Curriculum](docs/pedagogical_8_level_curriculum.md)
 - [SmplCache Live Architecture & Operations](docs/demo/architecture_and_operations.md)
+- [SQL Coverage and Evidence](docs/sql_coverage.md)
+- [Current PgCache / Readyset Comparison](docs/current_comparison.md)
+- [Open Production Gates and Benchmark Protocol](docs/production_release_gates.md)
 
 ---
 
@@ -43,6 +53,15 @@ Relational theory normalizes data at rest (`smplcache.normal_forms`). SmplCache 
 ## Architectural Patterns for Repeated SQL Results
 
 > Architecture choices for a repeated SQL result. These are patterns, not measured vendor benchmarks. Product behavior varies by query, configuration and deployment.
+
+For concrete products, PgCache documents CDC invalidation with eventual
+consistency and same-connection read forwarding; Readyset distinguishes
+incrementally maintained deep caches from TTL-based shallow caches.
+See [PgCache's consistency contract](https://www.pgcache.com/docs/how-caching-works/),
+[Readyset's deep-cache mechanism](https://readyset.io/docs/concepts/deep-caching)
+and [shallow-cache mechanism](https://readyset.io/docs/concepts/shallow-caching).
+The [sourced comparison](docs/current_comparison.md) includes their scope and
+SmplCache's open production obligations. No performance ranking has been measured.
 
 | Question | Application-managed cache-aside | Native materialized/indexed views | Streaming/incremental query systems | SmplCache today |
 | --- | --- | --- | --- | --- |

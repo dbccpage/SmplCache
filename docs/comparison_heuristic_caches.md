@@ -1,5 +1,10 @@
 # SmplCache vs Heuristic Caches
 
+> Historical proposal retained for provenance. The generic competitor claims
+> below are not verified product behavior or the current support contract.
+> Use the [current sourced comparison](current_comparison.md),
+> [executable SQL matrix](sql_coverage.md) and [release gates](production_release_gates.md).
+
 This document outlines the architectural differences between SmplCache and traditional logical-replication heuristic caches (e.g., standard WAL-parsing proxy layers).
 
 ## 1. Product Model

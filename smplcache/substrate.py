@@ -945,15 +945,30 @@ class ColdRebuildSubstrate:
     ) -> AggregateCache:
         self.cold_rebuild_count += 1
         if isinstance(shape, QueryShape) and shape.count_distinct:
+            require_bound(shape)
             return AggregateCache.from_rows(
-                shape, self.fetch_table_rows(shape.relation)
+                shape,
+                self.fetch_table_rows(
+                    shape.relation,
+                    preserve_types=True,
+                    typed_columns=shape.required_evidence(),
+                ),
             )
         stats = self.query_group_state(shape)
         return AggregateCache.from_group_state(shape, stats)
 
     def rebuild_topk_cache(self, cache: TopKCache) -> TopKCache:
         self.cold_rebuild_count += 1
-        cache.rebuild(self.fetch_table_rows(cache.shape.relation))
+        # Invalidate before fetching: source/type preflight can itself fail.
+        cache.invalidate()
+        require_bound(cache.shape)
+        cache.rebuild(
+            self.fetch_table_rows(
+                cache.shape.relation,
+                preserve_types=True,
+                typed_columns=cache.shape.required_evidence(),
+            )
+        )
         return cache
 
     @overload

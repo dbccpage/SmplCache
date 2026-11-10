@@ -58,7 +58,10 @@ def test_concurrency_slots_fail_fast_503_and_no_slot_leak() -> None:
         assert release_workers.wait(timeout=5.0)
         return {"status": "finished"}
 
-    with patch("demo.api.app.execute_scenario_run", side_effect=slow_worker):
+    import sys
+
+    app_mod = sys.modules["demo.api.app"]
+    with patch.object(app_mod, "execute_scenario_run", side_effect=slow_worker):
         worker_statuses: list[int] = []
 
         def client_worker() -> None:
@@ -116,8 +119,9 @@ def test_concurrency_slots_fail_fast_503_and_no_slot_leak() -> None:
         assert worker_statuses == [200, 200]
 
     # After workers complete, slots MUST be fully recovered
-    with patch(
-        "demo.api.app.execute_scenario_run",
+    with patch.object(
+        app_mod,
+        "execute_scenario_run",
         return_value={"status": "verified", "summary": {"mismatch_count": 0}},
     ):
         with TestClient(app) as c:
@@ -137,12 +141,15 @@ def test_concurrency_slots_release_on_internal_exception() -> None:
     Empirically verify that if a worker raises an unhandled exception inside
     run_bounded, the slot is guaranteed to be released in finally block.
     """
+    import sys
+
+    app_mod = sys.modules["demo.api.app"]
     app = create_app(trust_render_edge=False)
 
     def crashing_worker(argument: Any) -> Any:
         raise RuntimeError("Simulated unhandled engine crash")
 
-    with patch("demo.api.app.execute_scenario_run", side_effect=crashing_worker):
+    with patch.object(app_mod, "execute_scenario_run", side_effect=crashing_worker):
         with TestClient(app, raise_server_exceptions=False) as c:
             # First crashing call
             resp1 = c.post(
@@ -159,8 +166,9 @@ def test_concurrency_slots_release_on_internal_exception() -> None:
             assert resp2.status_code == 500
 
     # Slots must NOT be leaked; normal call must succeed
-    with patch(
-        "demo.api.app.execute_scenario_run",
+    with patch.object(
+        app_mod,
+        "execute_scenario_run",
         return_value={"status": "verified", "summary": {"mismatch_count": 0}},
     ):
         with TestClient(app) as c:
@@ -512,8 +520,11 @@ def test_tuning_endpoints_strictly_return_503_and_never_execute_engine(
     """
     client = TestClient(create_app(trust_render_edge=False))
 
-    with patch(
-        "demo.api.app._execute_tuning",
+    import sys
+
+    with patch.object(
+        sys.modules["demo.api.app"],
+        "_execute_tuning",
         side_effect=AssertionError("Engine tuning must NEVER be called by public API!"),
     ):
         resp = client.post(endpoint, json=payload)

@@ -446,7 +446,10 @@ class TestConcurrencyAndContentionAdversarial:
             worker_barrier.wait(timeout=2.0)
             return {"status": "ok"}
 
-        with patch("demo.api.app.execute_scenario_run", side_effect=slow_execution):
+        import sys
+
+        app_mod = sys.modules["demo.api.app"]
+        with patch.object(app_mod, "execute_scenario_run", side_effect=slow_execution):
             results: list[int] = []
 
             def send_request(seed: int) -> int:
@@ -508,11 +511,14 @@ class TestConcurrencyAndContentionAdversarial:
         Verify that when a worker raises an unexpected exception, the bounded
         semaphore slot is safely released without state leakage.
         """
+        import sys
+
         app = create_app(trust_render_edge=False)
         client = TestClient(app)
 
-        with patch(
-            "demo.api.app.execute_scenario_run",
+        with patch.object(
+            sys.modules["demo.api.app"],
+            "execute_scenario_run",
             side_effect=RuntimeError("Injected failure"),
         ):
             # Worker fails with 500 or raised exception

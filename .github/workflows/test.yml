@@ -192,7 +192,7 @@ jobs:
         docker run -d --name smplcache-demo-ci -p 18080:8000 smplcache-demo:ci
         READY=0
         for i in $(seq 1 30); do
-          if curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1; then
+          if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
             READY=1
             break
           fi
@@ -203,10 +203,10 @@ jobs:
           docker rm -f smplcache-demo-ci || true
           exit 1
         fi
-        curl -fsS http://127.0.0.1:18080/api/health | grep -q '"status":"ok"'
+        curl -fsS http://127.0.0.1:18080/healthz | grep -q '"status":"ok"'
         DOCS_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/docs)
         test "$DOCS_CODE" = "404"
-        TUNING_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/api/tuning)
+        TUNING_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d '{}' http://127.0.0.1:18080/api/tuning)
         test "$TUNING_CODE" = "503"
         HEADERS=$(curl -fsSI http://127.0.0.1:18080/)
         echo "$HEADERS" | grep -qi "content-security-policy:"

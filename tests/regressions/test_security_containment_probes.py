@@ -144,7 +144,11 @@ def test_concurrency_slots_saturation_returns_503() -> None:
         return {"status": "ok"}
 
     # Simulate slot saturation by patching scenario execution
-    with patch("demo.api.app.execute_scenario_run", side_effect=slow_worker):
+    import sys
+
+    with patch.object(
+        sys.modules["demo.api.app"], "execute_scenario_run", side_effect=slow_worker
+    ):
         # We test that the bounded semaphore prevents more than MAX_CONCURRENT_RUNS (2) workers
         # Using TestClient in a multithreaded fashion:
         import concurrent.futures

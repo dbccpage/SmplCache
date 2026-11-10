@@ -126,52 +126,45 @@ def test_rate_limiter_saturation_returns_429() -> None:
 
 
 def test_concurrency_slots_saturation_returns_503() -> None:
-    """Exceeding the 2 concurrent worker slots returns HTTP 503 immediately without queuing."""
-    app = create_app(trust_render_edge=False)
-    client = TestClient(app)
+    """Two held worker slots reject the third request and recover after release."""
+    import concurrent.futures
+    import sys
+    import threading
 
-    release_event = asyncio.Event()
+    app = create_app(trust_render_edge=False)
+    release_event = threading.Event()
+    both_started = threading.Event()
+    lock = threading.Lock()
+    started = 0
 
     def slow_worker(_payload: Any) -> dict[str, Any]:
-        # Block until released or timeout
-        loop = asyncio.new_event_loop()
-        try:
-            loop.run_until_complete(asyncio.wait_for(release_event.wait(), timeout=1.0))
-        except (asyncio.TimeoutError, Exception):
-            pass
-        finally:
-            loop.close()
+        nonlocal started
+        with lock:
+            started += 1
+            if started == 2:
+                both_started.set()
+        assert release_event.wait(10), "test did not release the occupied slots"
         return {"status": "ok"}
 
-    # Simulate slot saturation by patching scenario execution
-    import sys
+    def send_run(seed: int) -> int:
+        with TestClient(app) as client:
+            return client.post(
+                "/api/runs",
+                json={"scenario_id": "live_revenue", "seed": seed, "dataset_size": 100},
+            ).status_code
 
     with patch.object(
         sys.modules["demo.api.app"], "execute_scenario_run", side_effect=slow_worker
     ):
-        # We test that the bounded semaphore prevents more than MAX_CONCURRENT_RUNS (2) workers
-        # Using TestClient in a multithreaded fashion:
-        import concurrent.futures
-
-        def send_run(i: int) -> int:
-            sub_client = TestClient(app)
-            r = sub_client.post(
-                "/api/runs",
-                json={"scenario_id": "live_revenue", "seed": i, "dataset_size": 100},
-            )
-            return r.status_code
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-            futures = [executor.submit(send_run, i) for i in range(5)]
-            # Give workers time to start
-            time.sleep(0.1)
-            # Release blocked workers
-            release_event.set()
-            statuses = [f.result() for f in futures]
-
-        # At least one request should have hit HTTP 503 ("Demo busy; retry later.")
-        # or succeeded with 200
-        assert 503 in statuses or all(s == 200 for s in statuses)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(send_run, seed) for seed in (1, 2)]
+            try:
+                assert both_started.wait(5), "both slots must actually be occupied"
+                assert send_run(3) == 503
+            finally:
+                release_event.set()
+            assert [future.result(timeout=5) for future in futures] == [200, 200]
+        assert send_run(4) == 200
 
 
 def test_slowloris_body_timeout_returns_408() -> None:

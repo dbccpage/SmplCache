@@ -17,7 +17,9 @@ def main() -> None:
         assert "content-security-policy" in response.headers
         page.locator("#c2").click()
         expect(page.locator("#c2")).to_have_attribute("aria-pressed", "true")
-        expect(page.locator("#rows")).to_contain_text("21,627.00")
+        # North America: $26,517 non-Acme + $575 Acme + $25 order delta.
+        expect(page.locator("#rows")).to_contain_text("27,117.00")
+        expect(page.locator("#rows")).to_contain_text("21,602.00")
         page.reload()
         expect(page.locator("#c2")).to_have_attribute("aria-pressed", "true")
         page.locator("#reset").click()

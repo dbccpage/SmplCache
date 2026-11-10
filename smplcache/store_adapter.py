@@ -36,6 +36,7 @@ from smplcache.join import (
     process_join_event,
 )
 from smplcache.normal_forms import SortedMultisetExtremumCache
+from smplcache.topk import TopKCache
 from smplcache.smplcache import (
     AggregateCache,
     Certificate,
@@ -202,7 +203,9 @@ def _deserialize_cache_values(data: dict[str, Any]) -> dict[Any, Any]:
 
 
 def _extract_runtime_values(
-    runtime_state: AggregateCache | JoinCacheManager | SortedMultisetExtremumCache,
+    runtime_state: (
+        AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | TopKCache
+    ),
 ) -> dict[Any, Any]:
     if isinstance(runtime_state, JoinCacheManager):
         return dict(runtime_state.cache.values)
@@ -793,7 +796,8 @@ class RegisteredShapesRegistry:
     ) -> None:
         self.shapes: dict[str, QueryShape | MultiTableJoinShape] = {}
         self.runtime_states: dict[
-            str, AggregateCache | JoinCacheManager | SortedMultisetExtremumCache
+            str,
+            AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | TopKCache,
         ] = {}
         self.aux_states: dict[str, JoinAuxState] = {}
         self.substrates: dict[str, ColdRebuildSubstrate] = {}
@@ -826,7 +830,11 @@ class RegisteredShapesRegistry:
         shape: QueryShape | MultiTableJoinShape,
         *,
         runtime_state: (
-            AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | None
+            AggregateCache
+            | JoinCacheManager
+            | SortedMultisetExtremumCache
+            | TopKCache
+            | None
         ) = None,
         aux_state: JoinAuxState | None = None,
         substrate: ColdRebuildSubstrate | None = None,
@@ -838,6 +846,8 @@ class RegisteredShapesRegistry:
             raise MissingReadContext(
                 "Use ContextPartitionedCache for scoped registration"
             )
+        if isinstance(runtime_state, TopKCache) and runtime_state.shape != shape:
+            raise ValueError("topk_shape_mismatch")
         self.shapes[shape.name] = shape
         if runtime_state is not None:
             self.runtime_states[shape.name] = runtime_state
@@ -860,7 +870,11 @@ class RegisteredShapesRegistry:
         shape: QueryShape | MultiTableJoinShape,
         *,
         runtime_state: (
-            AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | None
+            AggregateCache
+            | JoinCacheManager
+            | SortedMultisetExtremumCache
+            | TopKCache
+            | None
         ) = None,
         aux_state: JoinAuxState | None = None,
         substrate: ColdRebuildSubstrate | None = None,
@@ -884,7 +898,9 @@ class RegisteredShapesRegistry:
 
     def _invalidate_runtime_state(
         self,
-        runtime_state: AggregateCache | JoinCacheManager | SortedMultisetExtremumCache,
+        runtime_state: (
+            AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | TopKCache
+        ),
         aux_state: JoinAuxState | None = None,
     ) -> None:
         if isinstance(runtime_state, JoinCacheManager):
@@ -892,6 +908,8 @@ class RegisteredShapesRegistry:
             runtime_state.cache._from_rows = False
             runtime_state.cache.values.clear()
             runtime_state.cache._group_state.clear()
+        elif isinstance(runtime_state, TopKCache):
+            runtime_state.invalidate()
         elif isinstance(runtime_state, SortedMultisetExtremumCache):
             runtime_state.is_invalidated = True
             runtime_state.values.clear()
@@ -903,23 +921,34 @@ class RegisteredShapesRegistry:
             runtime_state._from_rows = False
             runtime_state.values.clear()
             runtime_state._group_state.clear()
+            runtime_state._distinct_counts.clear()
             if aux_state is not None:
                 aux_state.is_invalidated = True
 
     def _rebuild_from_substrate(
         self,
         shape: QueryShape | MultiTableJoinShape,
-        runtime_state: AggregateCache | JoinCacheManager | SortedMultisetExtremumCache,
+        runtime_state: (
+            AggregateCache | JoinCacheManager | SortedMultisetExtremumCache | TopKCache
+        ),
         substrate: ColdRebuildSubstrate,
     ) -> None:
         if isinstance(runtime_state, JoinCacheManager):
             substrate.rebuild_join_manager(runtime_state)
+        elif isinstance(runtime_state, TopKCache):
+            substrate.rebuild_topk_cache(runtime_state)
         elif isinstance(runtime_state, SortedMultisetExtremumCache):
             substrate.rebuild_extremum_cache(runtime_state)
         else:
             rebuilt = substrate.rebuild_aggregate_cache(shape)
             runtime_state.values = dict(rebuilt.values)
             runtime_state._group_state = dict(rebuilt._group_state)
+            runtime_state._distinct_counts = {
+                key: dict(counts) for key, counts in rebuilt._distinct_counts.items()
+            }
+            runtime_state._count_distinct = rebuilt._count_distinct
+            runtime_state._having = rebuilt._having
+            runtime_state._feature_identity = rebuilt._feature_identity
             runtime_state._from_rows = True
             if isinstance(shape, MultiTableJoinShape) and shape.name in self.aux_states:
                 old_aux = self.aux_states[shape.name]
@@ -1028,7 +1057,9 @@ class RegisteredShapesRegistry:
 
                     if isinstance(staged_runtime, JoinCacheManager):
                         dec = staged_runtime.process_event(event)
-                    elif isinstance(staged_runtime, SortedMultisetExtremumCache):
+                    elif isinstance(
+                        staged_runtime, (SortedMultisetExtremumCache, TopKCache)
+                    ):
                         dec = staged_runtime.process(event)
                     elif isinstance(shape, MultiTableJoinShape):
                         dec = process_join_event(

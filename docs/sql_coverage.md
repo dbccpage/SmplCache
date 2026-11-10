@@ -28,7 +28,9 @@ and the bounded SQLite oracle are different evidence.
 | LIKE/ILIKE | explicit ASCII profile | yes | yes within profile | no | locale/unverified collation refused; ILIKE not native T-SQL | `tests/test_predicate_expansion.py::test_operator_stream_oracle` (1,000 examples per variant) |
 | Conditional SUM/COUNT; PostgreSQL FILTER | yes | yes | yes | no | one aggregate; bounded CASE; FILTER not native T-SQL | `tests/test_predicate_expansion.py::test_operator_stream_oracle` (1,000 examples per variant) |
 | Supplied session/JWT/tenant policy context | bounded expressions | yes | supported single-table aggregates per context | incomplete old context reread | trusted supplied policy/authentication; no automatic RLS discovery or restart recovery | `tests/test_tenant_context.py::test_context_partition_stream_oracle` (1,000 examples per each of 13 variants) |
-| HAVING / COUNT DISTINCT / ordered top-k | no | no | no | no | extrema window is not an ordered-result cache | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
+| HAVING over selected SUM/COUNT/COUNT(*) | yes | yes | yes | no | no other aggregate, grouping-column predicate, alias, AVG rounding or extrema HAVING | `tests/test_stateful_aggregates.py::test_stateful_aggregate_stream_oracle` (1,000 examples per variant) |
+| COUNT(DISTINCT column) | yes | yes | exact refcounts | no | NULL ignored; exact numeric or explicit bounded binary text profile; no sketches | `tests/test_stateful_aggregates.py::test_stateful_aggregate_stream_oracle` (1,000 examples per variant) |
+| Ordered top-k / T-SQL TOP(k) | declared unique total order | yes | k+B prefix and frontier | buffer exhaustion reread | no OFFSET/ties/percent/aliases/aggregate top-k; separate TopKCache required | `tests/test_topk.py::test_topk_stream_oracle` (1,000 examples per each of 8 variants) |
 | CTEs / subqueries / set operations | no | no | no | no | rejected at extraction | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
 | Windows / recursive CTEs | no | no | no | no | rejected at extraction | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
 | INSERT/UPDATE/DELETE CDC | event adapters | yes | admitted query fragment | incomplete evidence reread | not arbitrary DML/trigger/transaction compatibility | `tests/test_oracle_props.py::test_evidence_necessity` |
@@ -61,3 +63,9 @@ Black checked 90 files, mypy checked 35 source files, and the CLI and executable
 documentation example passed. All 26 curated mutants were killed against a
 passing 243-test baseline. Thirteen native-service cases collect successfully;
 their execution and the inherited Docker/Chromium checks are CI evidence.
+
+Phase 3: [stateful aggregates, top-k and recovery limits](stateful_aggregates.md).
+The new oracle campaigns comprise 18,000 examples. SQLite/DuckDB cold rebuild,
+WAL transaction/rollback and checkpoint, registry receipt and mutation tests are
+separate evidence. Native PostgreSQL/SQL Server execution and final suite totals
+are reported in the phase PR.

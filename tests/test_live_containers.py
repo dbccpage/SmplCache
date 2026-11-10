@@ -3442,3 +3442,156 @@ def test_ci_workflow_live_containers_contract() -> None:
     fks = extract_schema_foreign_keys(ddl_bundle.ddl_script, dialect="mysql")
     assert len(pks) == 2
     assert len(fks) == 1
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "tsql"])
+def test_live_stateful_aggregate_and_topk_streams(dialect: str) -> None:
+    if dialect == "postgres":
+        host = os.environ.get("PGHOST", "127.0.0.1")
+        port = int(os.environ.get("PGPORT", "5432"))
+        if not _check_tcp(host, port):
+            _skip_or_fail("PostgreSQL unavailable for stateful native oracle")
+        import psycopg
+
+        conn: Any = psycopg.connect(
+            host=host,
+            port=port,
+            user=os.environ.get("PGUSER", "postgres"),
+            password=os.environ.get("PGPASSWORD", "postgres"),
+            dbname=os.environ.get("PGDATABASE", "postgres"),
+            autocommit=True,
+        )
+        text_type = 'TEXT COLLATE "C"'
+    else:
+        host = os.environ.get("MSSQL_HOST", "127.0.0.1")
+        port = int(os.environ.get("MSSQL_PORT", "1433"))
+        if not _check_tcp(host, port):
+            _skip_or_fail("SQL Server unavailable for stateful native oracle")
+        import pymssql
+
+        conn = pymssql.connect(
+            server=host,
+            port=str(port),
+            user=os.environ.get("MSSQL_USER", "sa"),
+            password=os.environ.get("MSSQL_SA_PASSWORD", "SmplCache!StrongPass2026"),
+            database="tempdb",
+            autocommit=True,
+        )
+        text_type = "NVARCHAR(64) COLLATE Latin1_General_100_BIN2"
+
+    table = "smpl_phase3_native"
+    rows = {
+        i: dict(
+            id=i,
+            g=None if i == 0 else i % 2,
+            x=i % 3,
+            txt="A" if i % 2 else "a",
+            amount=Decimal(i),
+            active=1,
+            score=None if i == 0 else i,
+        )
+        for i in range(6)
+    }
+    cols = ("id", "g", "x", "txt", "amount", "active", "score")
+    sqls = [
+        f"SELECT g, COUNT(DISTINCT x) FROM {table} GROUP BY g",
+        f"SELECT g, COUNT(DISTINCT txt) FROM {table} GROUP BY g",
+        f"SELECT g, COUNT(DISTINCT x) FROM {table} GROUP BY g HAVING COUNT(DISTINCT x)>1",
+        f"SELECT g, SUM(amount) FROM {table} GROUP BY g HAVING SUM(amount)>3",
+        f"SELECT {'TOP(2) ' if dialect == 'tsql' else ''}id, score, txt FROM {table} ORDER BY score DESC, id ASC"
+        + ("" if dialect == "tsql" else " LIMIT 2"),
+    ]
+    from smplcache import TopKCache, NULL_GROUP_KEY
+
+    shapes = [
+        parse_sql(
+            sql,
+            dialect=dialect,
+            unique_key=("id",),
+            topk_buffer=1,
+            text_profile="ascii_binary",
+        ).shape
+        for sql in sqls
+    ]
+    assert all(shape is not None and shape.is_supported for shape in shapes)
+    caches = [
+        (
+            TopKCache.from_rows(shape, list(rows.values()))
+            if shape.topk
+            else AggregateCache.from_rows(shape, list(rows.values()))
+        )
+        for shape in shapes
+    ]
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {table}")
+            cur.execute(
+                f"CREATE TABLE {table} (id INT PRIMARY KEY, g INT, x INT, txt {text_type}, amount DECIMAL(18,4), active INT, score INT)"
+            )
+            for current in rows.values():
+                cur.execute(
+                    f"INSERT INTO {table} VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                    tuple(current[c] for c in cols),
+                )
+
+            def check():
+                for shape, cache, sql in zip(shapes, caches, sqls):
+                    cur.execute(sql)
+                    fetched = cur.fetchall()
+                    expected = (
+                        dict(enumerate(tuple(r) for r in fetched))
+                        if shape.topk
+                        else {
+                            (NULL_GROUP_KEY if r[0] is None else r[0]): r[1]
+                            for r in fetched
+                        }
+                    )
+                    assert cache.values == expected, sql
+
+            check()
+            stream = [
+                (1, dict(rows[1], x=2, amount=Decimal("7.1250"), txt="b")),
+                (5, None),
+                (4, None),
+                (3, None),
+                (8, dict(id=8, g=1, x=None, txt=None, amount=None, active=1, score=-2)),
+                (
+                    2,
+                    dict(
+                        rows[2], g=1, x=1, amount=Decimal("0.1250"), txt="A", score=20
+                    ),
+                ),
+            ]
+            for index, (pk, new) in enumerate(stream):
+                old = rows.pop(pk, {})
+                cur.execute(f"DELETE FROM {table} WHERE id=%s", (pk,))
+                if new is not None:
+                    rows[pk] = new
+                    cur.execute(
+                        f"INSERT INTO {table} VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                        tuple(new[c] for c in cols),
+                    )
+                event = WriteEvent(
+                    table, old=old, new=new or {}, event_id=f"phase3_{index}"
+                )
+                for shape, cache in zip(shapes, caches):
+                    decision = (
+                        cache.process(event)
+                        if shape.topk
+                        else process_event(shape, cache, event)
+                    )
+                    if decision.kind == DecisionKind.INVALIDATE:
+                        assert shape.topk and decision.reason == "topk_buffer_exhausted"
+                        cache.rebuild(list(rows.values()))
+                    else:
+                        assert decision.kind in (
+                            DecisionKind.REPAIR,
+                            DecisionKind.PRESERVE,
+                        ), decision.reason
+                check()
+    finally:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"DROP TABLE IF EXISTS {table}")
+        finally:
+            conn.close()

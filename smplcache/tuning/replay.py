@@ -512,6 +512,18 @@ def _extremum_shape_for(shape: QueryShape) -> QueryShape | None:
 
 
 def shape_sql(shape: QueryShape) -> str:
+    if shape.topk is not None:
+        spec = shape.topk
+        return (
+            f"SELECT {', '.join(spec.columns)} FROM {shape.relation} WHERE "
+            + predicate_sql(shape.predicate.expression)
+            + " ORDER BY "
+            + ", ".join(
+                f"{t.column} {'DESC' if t.descending else 'ASC'} NULLS {'FIRST' if t.nulls_first else 'LAST'}"
+                for t in spec.order
+            )
+            + f" LIMIT {spec.limit}"
+        )
     if shape.agg_fn is None:
         ext_shape = _extremum_shape_for(shape)
         if ext_shape is None or ext_shape.agg_fn is None:
@@ -521,7 +533,7 @@ def shape_sql(shape: QueryShape) -> str:
     parts = list(shape.group_cols)
     agg = {
         "sum": f"SUM({shape.agg_col})",
-        "count": f"COUNT({shape.agg_col})",
+        "count": f"COUNT({'DISTINCT ' if shape.count_distinct else ''}{shape.agg_col})",
         "count_star": "COUNT(*)",
         "avg": f"AVG({shape.agg_col})",
         "min": f"MIN({shape.agg_col})",
@@ -529,7 +541,7 @@ def shape_sql(shape: QueryShape) -> str:
     }[shape.agg_fn]
     if shape.aggregate_filter is not None:
         input_sql = shape.aggregate_filter.to_sql(shape.agg_col)
-        agg = f"{shape.agg_fn.upper()}({input_sql})"
+        agg = f"{shape.agg_fn.upper()}({'DISTINCT ' if shape.count_distinct else ''}{input_sql})"
     if shape.agg_fn == "avg" and shape.aggregate_filter is None:
         agg = f"SUM({shape.agg_col}) * 1.0 / COUNT({shape.agg_col})"
     parts.append(agg)
@@ -537,6 +549,10 @@ def shape_sql(shape: QueryShape) -> str:
     sql += " WHERE " + predicate_sql(shape.predicate.expression)
     if shape.group_cols:
         sql += " GROUP BY " + ", ".join(shape.group_cols)
+    if shape.having is not None:
+        sql += " HAVING " + predicate_sql(
+            shape.having.expression, column=lambda name, literal: agg
+        )
     return sql
 
 

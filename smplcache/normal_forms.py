@@ -1772,7 +1772,8 @@ class SortedMultisetExtremumCache:
     Supports exact incremental maintenance under `INSERT`, `UPDATE`, and `DELETE`:
     - When `max_window_per_group` is `None` (unbounded) or the group's row count
       never exceeded `max_window_per_group`, all `INSERT`/`UPDATE`/`DELETE` mutations
-      repair in-place (`DecisionKind.REPAIR`, `FIX IN PLACE`) in $O(\\log W)$ time.
+      repair in-place (`DecisionKind.REPAIR`, `FIX IN PLACE`): binary search is
+      O(log W), with O(W) Python list insertion/deletion shifts.
     - When `max_window_per_group` is bounded and a group's population exceeds `W`,
       only the best `W` extremal values (`W` smallest for `MIN`, `W` largest for `MAX`)
       are retained. If deletions exhaust the retained `W` window while truncated rows

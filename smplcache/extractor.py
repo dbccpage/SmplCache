@@ -23,6 +23,7 @@ from sqlglot.errors import SqlglotError
 
 from smplcache.join import JoinClause, JoinType, MultiTableJoinShape
 from smplcache.context import ContextParam, rewrite_session_parameters
+from smplcache.stateful_spec import AGGREGATE_VALUE, OrderTerm, TopKSpec
 from smplcache.normal_forms import (
     ForeignKeySpec,
     extract_schema_foreign_keys,
@@ -94,6 +95,11 @@ ALLOWED_AST_NODE_TYPES |= {
     exp.If,
     exp.Filter,
     exp.Placeholder,
+    exp.Having,
+    exp.Distinct,
+    exp.Order,
+    exp.Ordered,
+    exp.Limit,
 }
 
 COMPARISON_NODE_TYPES = (
@@ -294,6 +300,44 @@ def _comparison_op_symbol(node: exp.Expression) -> str:
     raise ValueError(f"Unsupported comparison node: {type(node).__name__}")
 
 
+def _parse_having(
+    node: exp.Expression,
+    selected_aggregate: exp.Expression,
+    *,
+    dialect: str,
+    text_profile: str | None,
+) -> Predicate:
+    def params(tree: exp.Expression) -> list[Any]:
+        return [
+            n.meta.get("smpl_context_param")
+            for n in tree.walk()
+            if type(n) is exp.Placeholder
+        ]
+
+    def replace_aggregate(child: exp.Expression) -> exp.Expression:
+        if isinstance(child, exp.AggFunc) or type(child) is exp.Filter:
+            if child != selected_aggregate or params(child) != params(
+                selected_aggregate
+            ):
+                raise ValueError("having_aggregate_not_maintained")
+            column = exp.column(AGGREGATE_VALUE)
+            column.meta["smpl_having_value"] = True
+            return column
+        return child
+
+    def resolve(column: exp.Column) -> tuple[bool, str, str]:
+        if column.meta.get("smpl_having_value"):
+            return True, AGGREGATE_VALUE, ""
+        return False, "", "having_aggregate_not_maintained"
+
+    rewritten = node.transform(replace_aggregate)
+    return Predicate(
+        expression=_parse_predicate(
+            rewritten, resolve, dialect=dialect, text_profile=text_profile
+        )
+    )
+
+
 def _resolve_schema_columns(
     schema: Mapping[str, Any] | Iterable[str] | None,
     relation: str,
@@ -338,6 +382,8 @@ def parse_sql(
     allow_extremum: bool = False,
     text_profile: str | None = None,
     context_bindings: Mapping[str, str] | None = None,
+    unique_key: Iterable[str] = (),
+    topk_buffer: int | None = None,
 ) -> ExtractorResult:
     if not sql or not isinstance(sql, str) or not sql.strip():
         return ExtractorResult(False, reason="EmptyStatement")
@@ -365,7 +411,16 @@ def parse_sql(
     stmt = rewrite_session_parameters(stmt, dialect, sql)
 
     # Check disallowed Select-level clauses first so specific clause names are reported
-    allowed_select_args = {"expressions", "from", "from_", "where", "group"}
+    allowed_select_args = {
+        "expressions",
+        "from",
+        "from_",
+        "where",
+        "group",
+        "having",
+        "order",
+        "limit",
+    }
     for arg_key, arg_val in stmt.args.items():
         if arg_key not in allowed_select_args and arg_val:
             if isinstance(arg_val, list) and arg_val:
@@ -451,9 +506,12 @@ def parse_sql(
     agg_col: str | None = None
     projection_cols: list[str] = []
     aggregate_filter: AggregateFilter | None = None
+    count_distinct = False
+    selected_aggregate: exp.Expression | None = None
 
     for expr in stmt.expressions:
         target = expr.this if type(expr) is exp.Alias else expr
+        original_target = target
         filter_pred: Predicate | None = None
         if type(target) is exp.Filter:
             if dialect == "tsql":
@@ -486,14 +544,12 @@ def parse_sql(
             if not schema_cols:
                 return ExtractorResult(False, reason="Star")
             for sc in schema_cols:
-                if sc not in projection_cols:
-                    projection_cols.append(sc)
+                projection_cols.append(sc)
         elif type(target) is exp.Column:
             ok, c_name, err = resolve_column(target)
             if not ok:
                 return ExtractorResult(False, reason=err)
-            if c_name not in projection_cols:
-                projection_cols.append(c_name)
+            projection_cols.append(c_name)
         elif type(target) in (exp.Sum, exp.Count, exp.Avg, exp.Min, exp.Max):
             if agg_fn is not None:
                 return ExtractorResult(False, reason="MultipleAggregates")
@@ -505,7 +561,21 @@ def parse_sql(
             if target.args.get("expressions"):
                 return ExtractorResult(False, reason="AggregateArguments")
 
+            selected_aggregate = original_target
+
             inner = target.this
+            if type(inner) is exp.Distinct:
+                if (
+                    type(target) is not exp.Count
+                    or len(inner.expressions) != 1
+                    or type(inner.expressions[0]) is not exp.Column
+                    or any(v for k, v in inner.args.items() if k != "expressions")
+                ):
+                    return ExtractorResult(
+                        False, reason="distinct_aggregate_not_admitted"
+                    )
+                count_distinct = True
+                inner = inner.expressions[0]
             conditional_literal = False
             conditional_value: Any = None
             if type(inner) is exp.Case:
@@ -643,6 +713,84 @@ def parse_sql(
         )
     except (ValueError, TypeError) as exc:
         return ExtractorResult(False, reason=str(exc))
+    having: Predicate | None = None
+    if stmt.args.get("having") is not None:
+        if selected_aggregate is None:
+            return ExtractorResult(False, reason="having_requires_aggregate")
+        if agg_fn in ("min", "max"):
+            return ExtractorResult(False, reason="having_extremum_not_admitted")
+        if agg_fn == "avg":
+            return ExtractorResult(
+                False, reason="having_avg_rounding_profile_unverified"
+            )
+        try:
+            having = _parse_having(
+                stmt.args["having"].this,
+                selected_aggregate,
+                dialect=dialect,
+                text_profile=text_profile,
+            )
+        except (ValueError, TypeError) as exc:
+            return ExtractorResult(False, reason=str(exc))
+    topk = None
+    order_node, limit_node = stmt.args.get("order"), stmt.args.get("limit")
+    if order_node is not None or limit_node is not None:
+        if any(type(expr) is exp.Alias for expr in stmt.expressions):
+            return ExtractorResult(False, reason="topk_projection_alias_not_admitted")
+        if order_node is None or limit_node is None:
+            return ExtractorResult(False, reason="topk_order_and_limit_required")
+        if agg_fn is not None or group_cols_list or having is not None:
+            return ExtractorResult(False, reason="topk_aggregate_not_admitted")
+        # TSQL supports TOP; sqlglot also accepts non-native LIMIT/NULLS syntax.
+        if dialect == "tsql":
+            if not limit_node.meta.get("top"):
+                return ExtractorResult(False, reason="topk_limit_not_native_tsql")
+            tokens = sqlglot.Dialect.get_or_raise(dialect).tokenize(sql)
+            if any(
+                a.text.upper() == "NULLS"
+                and str(a.token_type).endswith(".VAR")
+                and b.text.upper() in ("FIRST", "LAST")
+                for a, b in zip(tokens, tokens[1:])
+            ):
+                return ExtractorResult(False, reason="topk_null_order_not_native_tsql")
+        if any(v for k, v in limit_node.args.items() if k != "expression"):
+            return ExtractorResult(False, reason="topk_limit_modifier")
+        if any(v for k, v in order_node.args.items() if k != "expressions"):
+            return ExtractorResult(False, reason="topk_order_modifier")
+        ok, limit, _ = _extract_literal_value(limit_node.expression)
+        if not ok or type(limit) is not int or limit < 1:
+            return ExtractorResult(False, reason="topk_limit_not_positive_integer")
+        terms = []
+        for term in order_node.expressions:
+            if type(term) is not exp.Ordered or type(term.this) is not exp.Column:
+                return ExtractorResult(
+                    False, reason="topk_order_expression_not_admitted"
+                )
+            if any(
+                v
+                for k, v in term.args.items()
+                if k not in ("this", "desc", "nulls_first")
+            ):
+                return ExtractorResult(False, reason="topk_order_modifier")
+            ok, col, err = resolve_column(term.this)
+            if not ok:
+                return ExtractorResult(False, reason=err)
+            terms.append(
+                OrderTerm(
+                    col, bool(term.args.get("desc")), bool(term.args.get("nulls_first"))
+                )
+            )
+        try:
+            topk = TopKSpec(
+                tuple(projection_cols),
+                tuple(terms),
+                tuple(unique_key),
+                limit,
+                limit if topk_buffer is None else topk_buffer,
+                text_profile,
+            )
+        except (TypeError, ValueError) as exc:
+            return ExtractorResult(False, reason=str(exc))
     is_extremum = agg_fn in ("min", "max")
     supported = (not is_extremum) or bool(allow_extremum)
     reason = (
@@ -657,6 +805,10 @@ def parse_sql(
         group_cols=tuple(group_cols_list),
         predicate=pred,
         aggregate_filter=aggregate_filter,
+        having=having,
+        count_distinct=count_distinct,
+        distinct_text_profile=text_profile,
+        topk=topk,
         projection_cols=frozenset(projection_cols),
         security_cols=frozenset(str(c).lower() for c in security_cols),
         context_bindings=context_bindings,

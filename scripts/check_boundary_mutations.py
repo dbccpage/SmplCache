@@ -21,6 +21,54 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 MUTANTS = [
     (
+        "distinct-value-update-classified-noop",
+        "smplcache.py",
+        "and not shape.count_distinct",
+        "and True",
+    ),
+    (
+        "distinct-count-uses-multiplicity",
+        "smplcache.py",
+        "len(self._distinct_counts.get(g_key, {}))",
+        "sum(self._distinct_counts.get(g_key, {}).values())",
+    ),
+    (
+        "having-membership-filter-removed",
+        "smplcache.py",
+        "if self._having is not None:\n            for key",
+        "if False:\n            for key",
+    ),
+    (
+        "topk-frontier-forgotten",
+        "topk.py",
+        "self._frontier is not None and self._compare(row, self._frontier) >= 0",
+        "False",
+    ),
+    (
+        "topk-exhaustion-ignored",
+        "topk.py",
+        "len(self._rows) < self.spec.limit",
+        "False",
+    ),
+    (
+        "topk-null-order-inverted",
+        "topk.py",
+        "(-1 if term.nulls_first else 1)",
+        "(1 if term.nulls_first else -1)",
+    ),
+    (
+        "topk-restore-identity-forgotten",
+        "topk.py",
+        'raise ValueError("checkpoint topk identity mismatch")',
+        "pass",
+    ),
+    (
+        "topk-alias-shadowing-accepted",
+        "extractor.py",
+        "if any(type(expr) is exp.Alias for expr in stmt.expressions):",
+        "if False:",
+    ),
+    (
         "context-owner-reservation-skipped",
         "context_cache.py",
         "if not self.store.reserve_context_key(key):",
@@ -176,6 +224,8 @@ def main() -> int:
                 "oracle.py",
                 "test_predicate_expansion.py",
                 "test_tenant_context.py",
+                "test_stateful_aggregates.py",
+                "test_topk.py",
             ):
                 shutil.copyfile(
                     ROOT / "tests" / test_file, sandbox / "tests" / test_file
@@ -206,8 +256,10 @@ def main() -> int:
                         "test_review_publication.py",
                         "tests/test_predicate_expansion.py",
                         "tests/test_tenant_context.py",
+                        "tests/test_stateful_aggregates.py",
+                        "tests/test_topk.py",
                         "-k",
-                        "not operator_stream and not context_partition_stream",
+                        "not operator_stream and not context_partition_stream and not stream_oracle",
                     ],
                     cwd=sandbox,
                     env=env,

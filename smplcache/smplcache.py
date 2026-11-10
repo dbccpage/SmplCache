@@ -13,6 +13,7 @@ import re
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
 from smplcache.predicates import AggregateFilter, Predicate as Predicate
+from smplcache.stateful_spec import AGGREGATE_VALUE, TopKSpec, exact_value_key
 
 
 class _NullGroupKey:
@@ -257,6 +258,10 @@ class QueryShape:
     group_cols: tuple[str, ...]
     predicate: Predicate
     aggregate_filter: AggregateFilter | None
+    having: Predicate | None
+    count_distinct: bool
+    distinct_text_profile: str | None
+    topk: TopKSpec | None
     projection_cols: frozenset[str]
     security_cols: frozenset[str]
     context_keys: frozenset[str]
@@ -288,6 +293,10 @@ class QueryShape:
         security_cols: Iterable[str] = frozenset(),
         *,
         aggregate_filter: AggregateFilter | None = None,
+        having: Predicate | None = None,
+        count_distinct: bool = False,
+        distinct_text_profile: str | None = None,
+        topk: TopKSpec | None = None,
         context_keys: Iterable[str] = (),
         context_bindings: Mapping[str, str] | None = None,
         context_identity: str | None = None,
@@ -342,6 +351,24 @@ class QueryShape:
         ):
             supported = False
             reason = reason or "conditional_aggregate_not_admitted"
+        if count_distinct and (resolved_agg_fn != "count" or resolved_agg_col is None):
+            supported = False
+            reason = reason or "distinct_aggregate_not_admitted"
+        if having is not None and (
+            resolved_agg_fn is None or not having.columns <= {AGGREGATE_VALUE}
+        ):
+            supported = False
+            reason = reason or "having_aggregate_not_maintained"
+        if having is not None and resolved_agg_fn in ("avg", "min", "max"):
+            supported = False
+            reason = reason or (
+                "having_avg_rounding_profile_unverified"
+                if resolved_agg_fn == "avg"
+                else "having_extremum_not_admitted"
+            )
+        if topk is not None and (resolved_agg_fn is not None or having is not None):
+            supported = False
+            reason = reason or "topk_aggregate_not_admitted"
 
         if aggregate_cols is not None:
             agg_list = [str(a).lower() for a in aggregate_cols]
@@ -382,7 +409,11 @@ class QueryShape:
                     Cmp(str(col).lower(), "=", ContextParam(key)),
                 )
             )
-        params = context_params(resolved_pred) + context_params(aggregate_filter)
+        params = (
+            context_params(resolved_pred)
+            + context_params(aggregate_filter)
+            + context_params(having)
+        )
         ctx_keys = frozenset(context_keys) | frozenset(p.key for p in params)
         if any(type(k) is not str or not k for k in ctx_keys):
             raise ValueError("Context keys must be nonempty strings")
@@ -396,6 +427,10 @@ class QueryShape:
         object.__setattr__(self, "group_cols", norm_groups)
         object.__setattr__(self, "predicate", resolved_pred)
         object.__setattr__(self, "aggregate_filter", aggregate_filter)
+        object.__setattr__(self, "having", having)
+        object.__setattr__(self, "count_distinct", bool(count_distinct))
+        object.__setattr__(self, "distinct_text_profile", distinct_text_profile)
+        object.__setattr__(self, "topk", topk)
         object.__setattr__(self, "projection_cols", norm_projs)
         object.__setattr__(self, "security_cols", norm_secs)
         object.__setattr__(self, "context_keys", ctx_keys)
@@ -431,8 +466,15 @@ class QueryShape:
         return frozenset({self.agg_col}) if self.agg_col else frozenset()
 
     def dependency_set(self) -> dict[str, frozenset[str]]:
+        topk_cols = (
+            frozenset(self.topk.columns) | frozenset(t.column for t in self.topk.order)
+            if self.topk is not None
+            else frozenset()
+        )
         return {
-            "read_cols": self.aggregate_cols | self._explicit_projection_cols,
+            "read_cols": self.aggregate_cols
+            | self._explicit_projection_cols
+            | topk_cols,
             "join_keys": self._join_cols,
             "filter_cols": self.predicate_cols,
             "group_cols": frozenset(self.group_cols),
@@ -452,6 +494,9 @@ class QueryShape:
 
     def required_evidence(self) -> frozenset[str]:
         cols: set[str] = set()
+        if self.topk is not None:
+            cols.update(self.topk.columns)
+            cols.update(t.column for t in self.topk.order)
         if self.agg_col is not None:
             cols.add(self.agg_col)
         cols.update(self.group_cols)
@@ -587,6 +632,59 @@ class AggregateCache:
         default_factory=dict, init=False, repr=False
     )
     _from_rows: bool = field(default=False, init=False, repr=False)
+    _count_distinct: bool = field(default=False, init=False, repr=False)
+    _distinct_counts: dict[Any, dict[tuple[str, Any], int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _having: Predicate | None = field(default=None, init=False, repr=False)
+    _feature_identity: str | None = field(default=None, init=False, repr=False)
+
+    def _set_shape_profile(self, shape: QueryShape) -> None:
+        from smplcache.context import semantic_identity
+
+        if shape.topk is not None:
+            raise ValueError("topk_requires_auxiliary_state")
+        if (
+            shape.count_distinct or shape.having is not None
+        ) and not shape.is_supported:
+            raise ValueError(shape.unsupported_reason)
+        self._count_distinct = shape.count_distinct
+        self._having = shape.having
+        self._feature_identity = (
+            semantic_identity(shape)
+            if (shape.count_distinct or shape.having is not None)
+            else None
+        )
+
+    def _change_distinct(
+        self, shape: QueryShape, group: Any, row: Mapping[str, Any], delta: int
+    ) -> None:
+        raw = (
+            shape.aggregate_filter.value(row, shape.agg_col)
+            if shape.aggregate_filter
+            else row.get(shape.agg_col or "")
+        )
+        if raw is None:
+            return
+        key = exact_value_key(raw, shape.distinct_text_profile)
+        counts = self._distinct_counts.setdefault(group, {})
+        new_count = counts.get(key, 0) + delta
+        if new_count < 0:
+            raise ValueError("distinct_refcount_underflow")
+        if new_count == 0:
+            counts.pop(key, None)
+            if not counts:
+                self._distinct_counts.pop(group, None)
+        else:
+            counts[key] = new_count
+
+    def _apply_having(self, keys: Iterable[Any] | None = None) -> None:
+        if self._having is not None:
+            for key in list(self.values) if keys is None else keys:
+                if key in self.values and not self._having.matches(
+                    {AGGREGATE_VALUE: self.values[key]}
+                ):
+                    self.values.pop(key)
 
     def __post_init__(self) -> None:
         if not isinstance(self.values, Mapping):
@@ -621,6 +719,7 @@ class AggregateCache:
 
         require_bound(shape)
         cache = cls()
+        cache._set_shape_profile(shape)
         cache._from_rows = True
         if shape.agg_fn is None:
             return cache
@@ -637,6 +736,8 @@ class AggregateCache:
             if not matches:
                 continue
             g_key = shape.extract_group_key(lower_row)
+            if shape.count_distinct:
+                cache._change_distinct(shape, g_key, lower_row, 1)
             s_cur, n_cur, r_cur = cache._group_state.get(g_key, (Decimal(0), 0, 0))
             r_cur += 1
             n_cur += non_null
@@ -645,6 +746,7 @@ class AggregateCache:
 
         for g_key in list(cache._group_state.keys()):
             cache._refresh_group_value(g_key, shape.agg_fn, is_grouped)
+        cache._apply_having()
         return cache
 
     @classmethod
@@ -667,6 +769,10 @@ class AggregateCache:
 
             require_bound(shape)
         cache = cls()
+        if isinstance(shape, QueryShape):
+            cache._set_shape_profile(shape)
+            if shape.count_distinct:
+                raise ValueError("distinct_refcounts_required")
         cache._from_rows = True
         agg_fn: AggFn | None = getattr(shape, "agg_fn", None)
         if agg_fn is None:
@@ -771,6 +877,7 @@ class AggregateCache:
 
         for g_key in list(cache._group_state.keys()):
             cache._refresh_group_value(g_key, agg_fn, is_grouped)
+        cache._apply_having()
         return cache
 
     def _refresh_group_value(
@@ -779,6 +886,7 @@ class AggregateCache:
         s_val, n_cnt, r_cnt = self._group_state.get(g_key, (Decimal(0), 0, 0))
         if is_grouped and r_cnt <= 0:
             self._group_state.pop(g_key, None)
+            self._distinct_counts.pop(g_key, None)
             self.values.pop(g_key, None)
             return
 
@@ -792,13 +900,19 @@ class AggregateCache:
         if agg_fn == "count_star":
             self.values[g_key] = Decimal(r_cnt)
         elif agg_fn == "count":
-            self.values[g_key] = Decimal(n_cnt)
+            self.values[g_key] = Decimal(
+                len(self._distinct_counts.get(g_key, {}))
+                if self._count_distinct
+                else n_cnt
+            )
         elif agg_fn == "sum":
             self.values[g_key] = s_val if n_cnt > 0 else None
         elif agg_fn == "avg":
             self.values[g_key] = (s_val / Decimal(n_cnt)) if n_cnt > 0 else None
 
     def add(self, key: Any, amount: int | float | Decimal) -> None:
+        if self._count_distinct or self._having is not None:
+            raise ValueError("stateful_operator_requires_event")
         norm_k = key if isinstance(key, tuple) else _normalize_group_atom(key)
         d_amt = _to_decimal(amount)
         cur = _to_decimal(self.values.get(norm_k, Decimal(0)) or Decimal(0))
@@ -808,6 +922,8 @@ class AggregateCache:
         self._group_state[norm_k] = (s_cur + d_amt, n_cur + 1, r_cur + 1)
 
     def sub(self, key: Any, amount: int | float | Decimal) -> None:
+        if self._count_distinct or self._having is not None:
+            raise ValueError("stateful_operator_requires_event")
         norm_k = key if isinstance(key, tuple) else _normalize_group_atom(key)
         d_amt = _to_decimal(amount)
         cur = _to_decimal(self.values.get(norm_k, Decimal(0)) or Decimal(0))
@@ -889,6 +1005,9 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
         return Decision.unsupported(
             shape.unsupported_reason or "unsupported_shape", cert
         )
+
+    if shape.topk is not None:
+        return Decision.unsupported("topk_requires_auxiliary_state", cert)
 
     if shape.agg_fn is not None and shape.agg_fn not in (
         "sum",
@@ -1157,7 +1276,11 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
     except (TypeError, ValueError, InvalidOperation):
         return Decision.invalidate("invalid_evidence_type", cert)
 
-    cert.repair_program = f"{shape.agg_fn}_by_group"
+    cert.repair_program = (
+        f"{'count_distinct' if shape.count_distinct else shape.agg_fn}_by_group"
+    )
+    if shape.having is not None:
+        cert.repair_program += "_then_having"
 
     if op == "UPDATE":
         old_group = shape.extract_group_key(old_map)
@@ -1173,6 +1296,7 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
             and _values_equal(old_group, new_group)
             and old_sum == new_sum
             and old_n == new_n
+            and not shape.count_distinct
         ):
             cert.repair_program = None
             return Decision.preserve("noop_update", cert)
@@ -1194,7 +1318,32 @@ def process_event(
     shape: QueryShape, cache: AggregateCache, event: WriteEvent
 ) -> Decision:
     decision = certify_event(shape, event)
+    if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR) and (
+        shape.count_distinct
+        or shape.having is not None
+        or cache._feature_identity is not None
+    ):
+        from smplcache.context import semantic_identity
+
+        if cache._feature_identity != semantic_identity(shape):
+            cache.values.clear()
+            cache._group_state.clear()
+            cache._distinct_counts.clear()
+            cache._from_rows = False
+            return Decision.invalidate("stateful_shape_mismatch", decision.certificate)
+
+        if not cache._from_rows:
+            return Decision.invalidate("missing_aggregate_state", decision.certificate)
+
     if decision.kind != DecisionKind.REPAIR:
+        if (
+            decision.kind in (DecisionKind.INVALIDATE, DecisionKind.UNSUPPORTED)
+            and cache._feature_identity is not None
+        ):
+            cache.values.clear()
+            cache._group_state.clear()
+            cache._distinct_counts.clear()
+            cache._from_rows = False
         return decision
 
     if not cache._from_rows:
@@ -1221,6 +1370,8 @@ def process_event(
 
         if old_in:
             old_group = shape.extract_group_key(old_map)
+            if shape.count_distinct:
+                cache._change_distinct(shape, old_group, old_map, -1)
             if old_group not in cache._group_state and old_group in cache.values:
                 init_v = cache.values[old_group]
                 if shape.agg_fn in ("count", "count_star"):
@@ -1242,6 +1393,8 @@ def process_event(
 
         if new_in:
             new_group = shape.extract_group_key(new_map)
+            if shape.count_distinct:
+                cache._change_distinct(shape, new_group, new_map, 1)
             if new_group not in cache._group_state and new_group in cache.values:
                 init_v = cache.values[new_group]
                 if shape.agg_fn in ("count", "count_star"):
@@ -1264,8 +1417,14 @@ def process_event(
 
         for g_key in touched_groups:
             cache._refresh_group_value(g_key, shape.agg_fn, is_grouped)
+        cache._apply_having(touched_groups)
 
     except (TypeError, ValueError, InvalidOperation, ZeroDivisionError):
+        if shape.count_distinct or shape.having is not None:
+            cache.values.clear()
+            cache._group_state.clear()
+            cache._distinct_counts.clear()
+            cache._from_rows = False
         return Decision.invalidate("repair_type_error", decision.certificate)
 
     return decision

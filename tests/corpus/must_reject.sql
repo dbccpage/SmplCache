@@ -3,9 +3,9 @@ SELECT o.customer_id, SUM(o.amount) FROM orders o LEFT JOIN customers c ON o.cus
 SELECT o.customer_id FROM orders o CROSS JOIN customers c
 SELECT * FROM orders
 SELECT o.* FROM orders o
-SELECT customer_id, SUM(amount) FROM orders GROUP BY customer_id HAVING SUM(amount) > 100
+SELECT customer_id, SUM(amount) FROM orders GROUP BY customer_id HAVING COUNT(*) > 100
 SELECT DISTINCT customer_id FROM orders
-SELECT COUNT(DISTINCT customer_id) FROM orders
+SELECT SUM(DISTINCT customer_id) FROM orders
 SELECT customer_id, amount FROM orders ORDER BY amount DESC
 SELECT customer_id FROM orders LIMIT 10
 SELECT customer_id FROM orders LIMIT 10 OFFSET 5
@@ -40,3 +40,7 @@ SELECT customer_id FROM orders WHERE amount = CAST(1 AS VARCHAR)
 SELECT customer_id FROM orders WHERE (amount = 1 OR NULL) AND TRUE AND random() = 1
 SELECT SUM(amount) FILTER (WHERE random() = 1) FROM orders
 SELECT customer_id FROM orders WHERE status LIKE 'x%' ESCAPE 'ab'
+SELECT id FROM orders ORDER BY amount, id LIMIT 2
+SELECT id FROM orders ORDER BY id + 1 LIMIT 2
+SELECT id FROM orders ORDER BY id LIMIT 0
+SELECT COUNT(DISTINCT customer_id, amount) FROM orders

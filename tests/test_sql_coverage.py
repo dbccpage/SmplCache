@@ -7,7 +7,7 @@ import importlib
 import subprocess
 import sys
 
-from hypothesis import settings
+from hypothesis import Phase, settings
 import pytest
 
 from scripts import check_sql_coverage as coverage
@@ -73,6 +73,30 @@ def test_runtime_budget_drift_is_detected(small_manifest, monkeypatch):
     small_manifest["evidence"]["additive"]["examples"] = 10
     with pytest.raises(coverage.CoverageError, match="1,000-example"):
         coverage.check_manifest(small_manifest)
+
+
+@pytest.mark.parametrize("phases", [(), (Phase.explicit,), (Phase.reuse,)])
+def test_generation_disabled_property_is_not_coverage(manifest, monkeypatch, phases):
+    spec = manifest["evidence"]["additive"]
+    _, function = evidence_function(spec)
+    monkeypatch.setattr(
+        function,
+        "_hypothesis_internal_use_settings",
+        settings(max_examples=spec["examples"], phases=phases),
+    )
+    with pytest.raises(coverage.CoverageError, match="property generation disabled"):
+        coverage.check_evidence(coverage.ROOT, spec)
+
+
+def test_generation_without_reuse_remains_valid_evidence(manifest, monkeypatch):
+    spec = manifest["evidence"]["additive"]
+    _, function = evidence_function(spec)
+    monkeypatch.setattr(
+        function,
+        "_hypothesis_internal_use_settings",
+        settings(max_examples=spec["examples"], phases=(Phase.generate,)),
+    )
+    coverage.check_evidence(coverage.ROOT, spec)
 
 
 @pytest.mark.parametrize("level", ["module", "function"])

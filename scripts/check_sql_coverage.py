@@ -157,7 +157,7 @@ def check_evidence(root: Path, spec: dict[str, Any]) -> None:
         f"variant count drift: {spec['nodeid']} ({variants} != {spec['variants']})",
     )
 
-    from hypothesis import is_hypothesis_test, settings
+    from hypothesis import Phase, is_hypothesis_test, settings
 
     if spec["kind"] == "property":
         require(
@@ -168,6 +168,10 @@ def check_evidence(root: Path, spec: dict[str, Any]) -> None:
         configured = getattr(function, "_hypothesis_internal_use_settings", None)
         if not isinstance(configured, settings):
             raise CoverageError("Hypothesis settings metadata unavailable")
+        require(
+            Phase.generate in configured.phases,
+            f"property generation disabled: {spec['nodeid']}",
+        )
         require(
             configured.max_examples == spec["examples"] and spec["examples"] > 0,
             f"example budget drift: {spec['nodeid']} ({configured.max_examples} != {spec['examples']})",

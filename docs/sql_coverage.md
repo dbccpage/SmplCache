@@ -24,7 +24,8 @@ From a source checkout with the development dependencies installed, run
 The checker also runs in CI and the ordinary test suite.
 
 The check resolves named test functions in this checkout, rejects skip/xfail
-marks, compares Hypothesis settings and parameter counts, resolves reason strings
+marks, requires Hypothesis generation to be enabled, compares configured example
+budgets and parameter counts, resolves reason strings
 in their owning source files, executes the listed SQL admission/refusal examples,
 and detects Markdown drift. Each new REPAIR row must cite a property configured
 for at least 1,000 examples. The inherited extrema campaign retains its smaller

@@ -312,6 +312,37 @@ def test_membership_bad_evidence_never_repairs(damage):
     assert decision.kind == DecisionKind.INVALIDATE, decision.reason
 
 
+@pytest.mark.parametrize("initial_left", [[], [{"id": 2, "k": 2, "active": 0}]])
+def test_membership_validates_witness_predicate_without_visible_left_rows(initial_left):
+    sql = "SELECT COUNT(*) FROM orders o WHERE o.active=1 AND EXISTS (SELECT 1 FROM witnesses w WHERE w.k=o.k AND w.active>1)"
+    shape = parse_join_sql(sql).shape
+    manager = JoinCacheManager(shape, {"orders": initial_left, "witnesses": []})
+    event = WriteEvent("witnesses", new={"id": 1, "k": 2, "active": "bad"})
+    decision = manager.certify(event)
+    assert decision.kind == DecisionKind.INVALIDATE
+    assert decision.reason == "invalid_evidence_type"
+    assert manager.aux.table_rows["witnesses"] == {}
+    decision = manager.process(event)
+    assert decision.kind == DecisionKind.INVALIDATE
+    assert manager.aux.is_invalidated
+    assert manager.aux.table_rows["witnesses"] == {}
+
+
+def test_membership_preserve_mutation_failure_latches_invalid(monkeypatch):
+    shape = shape_for("exists")
+    manager = JoinCacheManager(shape)
+
+    def fail(*args):
+        raise ValueError("injected mutation failure")
+
+    monkeypatch.setattr(manager.aux, "apply_row_mutation", fail)
+    decision = manager.process(
+        WriteEvent("witnesses", new=dict(id=1, k=1, g=1, amount=1, active=1))
+    )
+    assert decision.kind == DecisionKind.INVALIDATE
+    assert manager.aux.is_invalidated and decision.reason == "repair_type_error"
+
+
 def test_membership_shared_pool_refused_and_substrate_rebuild_supported():
     from smplcache import ColdRebuildSubstrate, SharedJoinAuxPool
 

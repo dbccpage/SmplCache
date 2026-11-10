@@ -2065,6 +2065,16 @@ def certify_join_event(
                     shape.membership.key(row[key_col])
             except (TypeError, ValueError, InvalidOperation):
                 return Decision.invalidate("membership_key_profile_mismatch", cert)
+            try:
+                membership_predicate = (
+                    shape.membership.left_predicate
+                    if event_rel == normalize_relation(shape.base_relation)
+                    else shape.membership.right_predicate
+                )
+                if membership_predicate.columns <= row.keys():
+                    membership_predicate.matches(row)
+            except (TypeError, ValueError, InvalidOperation):
+                return Decision.invalidate("invalid_evidence_type", cert)
         if any(isinstance(row.get(col), (bool, float)) for col in group_cols):
             return Decision.invalidate("invalid_evidence_type", cert)
         if agg_col is not None and isinstance(row.get(agg_col), (bool, float)):
@@ -2420,16 +2430,20 @@ def process_join_event(
 
     if decision.kind == DecisionKind.PRESERVE:
         pk_col = aux_state.pk_col_for(event_rel)
-        if decision.reason == "disjoint_columns":
-            if op == "UPDATE" and (pk_col in old_map or pk_col in new_map):
-                aux_state.apply_disjoint_update(event_rel, old_map, new_map)
-            return decision
-        if (
-            (op == "INSERT" and pk_col in new_map)
-            or (op == "DELETE" and pk_col in old_map)
-            or (op == "UPDATE" and (pk_col in old_map or pk_col in new_map))
-        ):
-            aux_state.apply_row_mutation(event_rel, op, old_map, new_map)
+        try:
+            if decision.reason == "disjoint_columns":
+                if op == "UPDATE" and (pk_col in old_map or pk_col in new_map):
+                    aux_state.apply_disjoint_update(event_rel, old_map, new_map)
+                return decision
+            if (
+                (op == "INSERT" and pk_col in new_map)
+                or (op == "DELETE" and pk_col in old_map)
+                or (op == "UPDATE" and (pk_col in old_map or pk_col in new_map))
+            ):
+                aux_state.apply_row_mutation(event_rel, op, old_map, new_map)
+        except (TypeError, ValueError, InvalidOperation, _EvictedJoinKeyError):
+            aux_state.is_invalidated = True
+            return Decision.invalidate("repair_type_error", decision.certificate)
         return decision
 
     try:

@@ -21,6 +21,12 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 MUTANTS = [
     (
+        "membership-empty-left-predicate-unchecked",
+        "join.py",
+        "membership_predicate.matches(row)",
+        "pass",
+    ),
+    (
         "set-invalid-seed-published",
         "store_adapter.py",
         "if isinstance(runtime_state, SetCache) and runtime_state.is_invalidated:",

@@ -1,0 +1,180 @@
+"""Bounded mutation campaign for publication/recovery regressions.
+
+This is a named, curated campaign, not a whole-project mutation score. A mutant
+counts as killed only by a test assertion/error-free pytest run with exit 1;
+collection failures, timeouts, skipped tests and broken tooling fail the campaign.
+The checked-out sources are never modified. Each mutant gets an isolated copy.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[1]
+MUTANTS = [
+    ("watermark-watch-removed", "store_adapter.py", "pipe.watch(wm_key)", "pass"),
+    (
+        "old-receipt-reapplied",
+        "store_adapter.py",
+        "return _clone_certificate(cert)\n\n            # 3. Snapshot values",
+        "pass\n\n            # 3. Snapshot values",
+    ),
+    ("redis-watch-removed", "store_adapter.py", "pipe.watch(*keys)", "pass"),
+    ("decimal-rounded", "store_adapter.py", '"v": str(val)', '"v": str(float(val))'),
+    (
+        "null-group-stringified",
+        "store_adapter.py",
+        '"t": "null_group", "v": None',
+        '"t": "str", "v": "NULL"',
+    ),
+    (
+        "foreign-stream-accepted",
+        "debezium.py",
+        'if state.get("stream_id", self.stream_id) != self.stream_id:',
+        "if False:",
+    ),
+    (
+        "restore-publishes-before-validation",
+        "debezium.py",
+        "staged = copy(self)",
+        "staged = self",
+    ),
+    (
+        "sqlite-snapshot-not-opened",
+        "substrate.py",
+        'self.conn.execute("BEGIN DEFERRED")',
+        "pass",
+    ),
+    (
+        "snapshot-commit-not-checked",
+        "substrate.py",
+        'self.conn.execute("COMMIT")',
+        "pass",
+    ),
+    (
+        "metadata-namespace-unprotected",
+        "store_adapter.py",
+        'if key.startswith("smpl:"):',
+        "if False:",
+    ),
+    (
+        "wrong-checkpoint-type-accepted",
+        "debezium.py",
+        'if cache_state.get("type") != type(target_cache).__name__:',
+        "if False:",
+    ),
+]
+
+
+def main() -> int:
+    output = ROOT / ".review-results" / "mutation"
+    output.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for name, filename, old, new in [("baseline", "", "", ""), *MUTANTS]:
+        with tempfile.TemporaryDirectory(prefix="smpl-mutation-") as directory:
+            sandbox = Path(directory)
+            shutil.copytree(
+                ROOT / "smplcache",
+                sandbox / "smplcache",
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
+            shutil.copyfile(
+                ROOT / "tests/test_review_publication.py",
+                sandbox / "test_review_publication.py",
+            )
+            if filename:
+                source = sandbox / "smplcache" / filename
+                original = source.read_text(encoding="utf-8")
+                if old not in original:
+                    raise RuntimeError(f"{name}: mutation anchor missing")
+                source.write_text(original.replace(old, new), encoding="utf-8")
+            env = dict(os.environ)
+            # Avoid importing the installed editable checkout instead of the mutant.
+            env["PYTHONPATH"] = str(sandbox) + os.pathsep + str(ROOT / ".review-deps")
+            env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            report = sandbox / "junit.xml"
+            try:
+                run = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "-p",
+                        "no:cacheprovider",
+                        "-q",
+                        "--tb=short",
+                        f"--junitxml={report}",
+                        "test_review_publication.py",
+                    ],
+                    cwd=sandbox,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                (output / f"{name}.log").write_text(
+                    run.stdout + run.stderr, encoding="utf-8"
+                )
+                suites = ET.parse(report).getroot().findall("testsuite")
+                errors = sum(int(s.get("errors", 0)) for s in suites)
+                failures = sum(int(s.get("failures", 0)) for s in suites)
+                skipped = sum(int(s.get("skipped", 0)) for s in suites)
+                tests = sum(int(s.get("tests", 0)) for s in suites)
+                valid = tests > 0 and errors == 0 and skipped == 0
+                status = (
+                    (
+                        "pass"
+                        if run.returncode == 0 and failures == 0 and valid
+                        else "invalid"
+                    )
+                    if name == "baseline"
+                    else (
+                        "killed"
+                        if run.returncode == 1 and failures > 0 and valid
+                        else "survived" if run.returncode == 0 and valid else "invalid"
+                    )
+                )
+                row = {
+                    "name": name,
+                    "status": status,
+                    "tests": tests,
+                    "failures": failures,
+                    "errors": errors,
+                    "exit": run.returncode,
+                }
+            except (subprocess.TimeoutExpired, OSError, ET.ParseError) as exc:
+                row = {"name": name, "status": "invalid", "error": str(exc)}
+            rows.append(row)
+            print(json.dumps(row), flush=True)
+            if name == "baseline" and row["status"] != "pass":
+                break
+    evidence = {
+        "scope": "curated publication/recovery boundaries only",
+        "source_sha256": {
+            p: hashlib.sha256((ROOT / "smplcache" / p).read_bytes()).hexdigest()
+            for p in sorted({m[1] for m in MUTANTS})
+        },
+        "results": rows,
+    }
+    (output / "results.json").write_text(
+        json.dumps(evidence, indent=2) + "\n", encoding="utf-8"
+    )
+    return (
+        0
+        if len(rows) == len(MUTANTS) + 1
+        and rows[0]["status"] == "pass"
+        and all(r["status"] == "killed" for r in rows[1:])
+        else 1
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

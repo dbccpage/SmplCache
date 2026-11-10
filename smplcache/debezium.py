@@ -8,6 +8,7 @@ and transaction/schema-evolution stream harness for SmplCache.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from copy import copy, deepcopy
 from decimal import Decimal, InvalidOperation
 import json
 import re
@@ -907,7 +908,7 @@ def _serialize_join_aux_state(aux: JoinAuxState) -> dict[str, Any]:
             {
                 "rel": rel,
                 "rows": [
-                    {"pk": _encode_typed_item(pk), "row": dict(row)}
+                    {"pk": _encode_typed_item(pk), "row": _encode_typed_item(dict(row))}
                     for pk, row in rows.items()
                 ],
             }
@@ -1082,6 +1083,31 @@ class WalStreamProcessor:
     def restore_checkpoint(
         self, state: Mapping[str, Any], target_cache: Any = None
     ) -> Any:
+        """Decode privately; a malformed or foreign checkpoint publishes nothing."""
+        if state.get("stream_id", self.stream_id) != self.stream_id:
+            raise ValueError("checkpoint stream identity mismatch")
+        cache_state = state.get("cache_state")
+        if target_cache is not None and isinstance(cache_state, Mapping):
+            if cache_state.get("type") != type(target_cache).__name__:
+                raise ValueError("checkpoint cache type mismatch")
+        staged = copy(self)
+        for name, value in self.__dict__.items():
+            if isinstance(value, (dict, list, set)) or name == "aux_state":
+                setattr(staged, name, deepcopy(value))
+        staged_target = deepcopy(target_cache)
+        staged._restore_checkpoint(state, staged_target)
+        if target_cache is not None:
+            target_cache.__dict__.update(staged_target.__dict__)
+            if isinstance(target_cache, JoinCacheManager):
+                staged.aux_state = target_cache.aux_state
+            elif isinstance(target_cache, JoinAuxState):
+                staged.aux_state = target_cache
+        self.__dict__.update(staged.__dict__)
+        return target_cache
+
+    def _restore_checkpoint(
+        self, state: Mapping[str, Any], target_cache: Any = None
+    ) -> Any:
         """
         Restore processor state from a `checkpoint_state()` dictionary and
         discard any uncommitted in-flight transaction buffers or savepoints.
@@ -1177,13 +1203,6 @@ class WalStreamProcessor:
         self._active_tx_id = None
         self._tx_buffer.clear()
         self._savepoints.clear()
-        if (
-            self.watermark_lsn is not None
-            and self.watermark_store is not None
-            and hasattr(self.watermark_store, "set_watermark")
-        ):
-            self.watermark_store.set_watermark(self.watermark_lsn, self.stream_id)
-
         cache_state = state.get("cache_state")
         if target_cache is not None and isinstance(cache_state, Mapping):
             from smplcache.store_adapter import (
@@ -1273,7 +1292,9 @@ class WalStreamProcessor:
                 if "table_rows" in cache_state:
                     target_cache.table_rows = {
                         entry["rel"]: {
-                            _decode_typed_item(r["pk"]): dict(r["row"])
+                            _decode_typed_item(r["pk"]): dict(
+                                _decode_typed_item(r["row"])
+                            )
                             for r in entry["rows"]
                         }
                         for entry in cache_state["table_rows"]
@@ -1337,7 +1358,9 @@ class WalStreamProcessor:
                     if "table_rows" in a_st:
                         inner_aux.table_rows = {
                             entry["rel"]: {
-                                _decode_typed_item(r["pk"]): dict(r["row"])
+                                _decode_typed_item(r["pk"]): dict(
+                                    _decode_typed_item(r["row"])
+                                )
                                 for r in entry["rows"]
                             }
                             for entry in a_st["table_rows"]
@@ -1374,6 +1397,12 @@ class WalStreamProcessor:
                         inner_aux.is_invalidated = bool(a_st["is_invalidated"])
                     self.aux_state = inner_aux
 
+        if (
+            self.watermark_lsn is not None
+            and self.watermark_store is not None
+            and hasattr(self.watermark_store, "set_watermark")
+        ):
+            self.watermark_store.set_watermark(self.watermark_lsn, self.stream_id)
         return target_cache
 
     def _advance_boundary_clock(self, candidate: str | None = None) -> str:

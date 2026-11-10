@@ -52,6 +52,8 @@ def run_node_harness(script: str) -> dict:
         cwd=ROOT_DIR,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        timeout=30,
     )
     if proc.returncode != 0:
         raise RuntimeError(

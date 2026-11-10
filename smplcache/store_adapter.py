@@ -39,6 +39,7 @@ from smplcache.smplcache import (
     Certificate,
     Decision,
     DecisionKind,
+    NULL_GROUP_KEY,
     QueryShape,
     WriteEvent,
     certify_event,
@@ -87,6 +88,8 @@ def _effective_certificate(
 
 
 def _encode_typed_item(val: Any) -> dict[str, Any]:
+    if val is NULL_GROUP_KEY:
+        return {"t": "null_group", "v": None}
     if val is None:
         return {"t": "null", "v": None}
     if isinstance(val, bool):
@@ -103,13 +106,22 @@ def _encode_typed_item(val: Any) -> dict[str, Any]:
         return {"t": "tuple", "v": [_encode_typed_item(x) for x in val]}
     if isinstance(val, list):
         return {"t": "list", "v": [_encode_typed_item(x) for x in val]}
-    return {"t": "str", "v": str(val)}
+    if isinstance(val, dict):
+        return {
+            "t": "dict",
+            "v": [
+                [_encode_typed_item(k), _encode_typed_item(v)] for k, v in val.items()
+            ],
+        }
+    raise TypeError(f"Unsupported cache wire type: {type(val).__name__}")
 
 
 def _decode_typed_item(item: Any) -> Any:
     if not isinstance(item, dict) or "t" not in item:
         return item
     t, v = item.get("t"), item.get("v")
+    if t == "null_group":
+        return NULL_GROUP_KEY
     if t == "null" or v is None:
         return None
     if t == "bool":
@@ -130,6 +142,8 @@ def _decode_typed_item(item: Any) -> Any:
         return list(
             _decode_typed_item(x) for x in (v if isinstance(v, (list, tuple)) else [])
         )
+    if t == "dict":
+        return {_decode_typed_item(k): _decode_typed_item(value) for k, value in v}
     return v
 
 
@@ -305,10 +319,15 @@ class InMemoryStoreAdapter(SmplCacheStore):
         is_known_evt = bool(cert.event_id and str(cert.event_id) != "unknown")
 
         if is_known_evt and receipt_id in self._receipt_index:
-            if self._receipt_index[receipt_id] != sig:
+            if (
+                self._receipt_index[receipt_id] != sig
+                or self._receipt_certs.get(receipt_id) != cert
+            ):
                 raise StoreApplicationError(
                     f"conflicting receipt for key={key!r}, event_id={cert.event_id!r}"
                 )
+            # A historical receipt is not permission to publish an old value again.
+            return _clone_certificate(self._receipt_certs[receipt_id])
         else:
             if len(self._certificates) >= self._max_certificates:
                 raise StoreApplicationError(
@@ -460,6 +479,25 @@ class RedisStoreAdapter(SmplCacheStore):
         lsn_str = str(lsn).strip()
         if not lsn_str:
             return
+        if self.redis is not None and callable(getattr(self.redis, "pipeline", None)):
+            wm_key = f"smpl:watermark:{stream_id}"
+            try:
+                with self.redis.pipeline() as pipe:
+                    pipe.watch(wm_key)
+                    raw = pipe.get(wm_key)
+                    current = json.loads(raw) if raw is not None else None
+                    if current is not None and is_lsn_at_or_below_watermark(
+                        lsn_str, current
+                    ):
+                        return
+                    pipe.multi()
+                    pipe.set(wm_key, json.dumps(lsn_str))
+                    pipe.execute()
+                return
+            except Exception as exc:
+                raise StoreApplicationError(
+                    "watermark publication failed; recover from store"
+                ) from exc
         current = self.get_watermark(stream_id)
         if current is not None and is_lsn_at_or_below_watermark(lsn_str, current):
             return
@@ -477,6 +515,8 @@ class RedisStoreAdapter(SmplCacheStore):
         *,
         repaired_value: Any = _UNSET,
     ) -> Certificate:
+        if self.redis is not None and callable(getattr(self.redis, "pipeline", None)):
+            return self._apply_transaction(key, decision, repaired_value)
         epoch = getattr(decision, "epoch", None)
         has_repaired = repaired_value is not _UNSET
         cert = _effective_certificate(decision, has_repaired_value=has_repaired)
@@ -538,13 +578,15 @@ class RedisStoreAdapter(SmplCacheStore):
                 if isinstance(existing_raw, bytes):
                     existing_raw = existing_raw.decode("utf-8")
                 existing = json.loads(existing_raw)
-                if (
-                    existing.get("decision") != cert.decision_kind.value
-                    or existing.get("reason") != cert.reason_code
-                ):
+                expected = asdict(cert)
+                expected.update(
+                    decision=cert.decision_kind.value, reason=cert.reason_code
+                )
+                if any(existing.get(k) != v for k, v in expected.items()):
                     raise StoreApplicationError(
                         f"conflicting receipt for key={key!r}, event_id={cert.event_id!r}"
                     )
+                return _clone_certificate(cert)
 
             # 3. Snapshot values
             prev_raw_value = self._raw_get(key)
@@ -628,6 +670,55 @@ class RedisStoreAdapter(SmplCacheStore):
             ) from exc
 
         return _clone_certificate(cert)
+
+    def _apply_transaction(
+        self, key: str, decision: Decision, repaired_value: Any
+    ) -> Certificate:
+        """Publish one watched generation; never compensate over another writer.
+
+        Redis clients use WATCH/MULTI/EXEC. The dictionary implementation above
+        is the deterministic staging model, not a distributed transaction.
+        An EXEC transport failure is an unknown outcome: callers must recover
+        from the receipt/store rather than assume rollback or blindly replay.
+        """
+        if key.startswith("smpl:"):
+            raise StoreApplicationError("cache key uses reserved metadata namespace")
+        cert = _effective_certificate(
+            decision, has_repaired_value=repaired_value is not _UNSET
+        )
+        keys = [
+            key,
+            f"smpl:cert:{key}:{cert.event_id}",
+            f"smpl:epoch:{key}",
+            "smpl:watermark:default",
+        ]
+        try:
+            with self.redis.pipeline() as pipe:
+                pipe.watch(*keys)
+                staged = RedisStoreAdapter()
+                for name in keys:
+                    raw = pipe.get(name)
+                    if raw is not None:
+                        staged._mock_memory[name] = (
+                            raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                        )
+                result = staged.apply_certified_decision(
+                    key, decision, repaired_value=repaired_value
+                )
+                pipe.multi()
+                for name in keys:
+                    if name in staged._mock_memory:
+                        pipe.set(name, staged._mock_memory[name])
+                    else:
+                        pipe.delete(name)
+                pipe.execute()
+                return result
+        except StoreApplicationError:
+            raise
+        except Exception as exc:
+            raise StoreApplicationError(
+                "atomic publication failed or outcome unknown; recover from store"
+            ) from exc
 
 
 class RegisteredShapesRegistry:

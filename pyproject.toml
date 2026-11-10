@@ -30,6 +30,9 @@ smplcache = "smplcache.cli:main"
 "Bug Tracker" = "https://github.com/dbccpage/smplcache/issues"
 
 [project.optional-dependencies]
+browser = [
+    "playwright>=1.48",
+]
 numpy = [
     "numpy>=1.24",
 ]
@@ -54,6 +57,7 @@ live = [
     "redis>=5.0.0",
 ]
 dev = [
+    "fakeredis>=2.23",
     "pytest>=7.0",
     "hypothesis>=6.0",
     "black",

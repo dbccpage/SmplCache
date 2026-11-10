@@ -160,13 +160,12 @@ class ColdRebuildSubstrate:
             in_tx = getattr(self.conn, "in_transaction", False)
             we_started = False
             if not in_tx:
-                try:
-                    self.conn.execute("BEGIN DEFERRED")
-                    we_started = True
-                except Exception:
-                    we_started = False
+                self.conn.execute("BEGIN DEFERRED")
+                we_started = True
             try:
                 yield
+                if we_started:
+                    self.conn.execute("COMMIT")
             except BaseException:
                 if we_started:
                     try:
@@ -174,21 +173,14 @@ class ColdRebuildSubstrate:
                     except Exception:
                         pass
                 raise
-            else:
-                if we_started:
-                    try:
-                        self.conn.execute("COMMIT")
-                    except Exception:
-                        pass
         elif self.backend == "duckdb":
             we_started = False
-            try:
-                self.conn.execute("BEGIN TRANSACTION")
-                we_started = True
-            except Exception:
-                we_started = False
+            self.conn.execute("BEGIN TRANSACTION")
+            we_started = True
             try:
                 yield
+                if we_started:
+                    self.conn.execute("COMMIT")
             except BaseException:
                 if we_started:
                     try:
@@ -196,14 +188,8 @@ class ColdRebuildSubstrate:
                     except Exception:
                         pass
                 raise
-            else:
-                if we_started:
-                    try:
-                        self.conn.execute("COMMIT")
-                    except Exception:
-                        pass
         else:
-            yield
+            raise ValueError(f"Unsupported snapshot backend: {self.backend!r}")
 
     def _ensure_watermark_table(self) -> None:
         if not self._watermarks_initialized:

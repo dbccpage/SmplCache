@@ -2,6 +2,13 @@
 
 SmplCache is a source-available, proprietary diagnostic library and incremental cache-maintenance engine (Copyright © 2026 Jeremy H. Carroll, All Rights Reserved) that tests the repairability of cached database workloads under streaming CDC (Change Data Capture) updates.
 
+**Runtime boundary:** use one serialized processor owner per source stream. Redis
+publication now watches and commits one cache value with its receipt, epoch metadata
+and default watermark; it is not a transaction-wide checkpoint/lease protocol or
+Redis Cluster implementation. Checkpoint identity and read-freshness obligations
+remain with the caller. See the [PR 27 review and validation contract](docs/reviews/pr27-publication-and-testing.md)
+before treating the diagnostic engine as a production cache service.
+
 Unlike traditional heuristic caches that flush everything or rely on logical replication guessing, SmplCache executes explicit boundary testing. The model is analyzed on paper for a finite relational fragment; single-relation `SUM`, `COUNT`, `COUNT(*)`, `AVG`, and projection shapes are implemented and checked against a brute-force SQLite oracle.
 
 ---

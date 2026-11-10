@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Sequence
 
@@ -19,6 +19,7 @@ from smplcache.production import (
     Identity,
     ProductionError,
     Publisher,
+    _postgres_decimal,
     binary_fingerprint,
     digest,
     encode,
@@ -33,6 +34,22 @@ from smplcache.smplcache import (
 )
 from smplcache.store_adapter import _extract_runtime_values
 from smplcache.topk import TopKCache
+
+
+def _numeric_constants(value: Any) -> None:
+    """Check constants before typed fingerprints turn them into strings."""
+    if isinstance(value, Decimal) or type(value) is int:
+        _postgres_decimal(Decimal(value))
+    elif is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            _numeric_constants(getattr(value, field.name))
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            _numeric_constants(key)
+            _numeric_constants(item)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            _numeric_constants(item)
 
 
 def lsn_text(offset: int) -> str:
@@ -66,6 +83,9 @@ class Binding:
                 self.shape.bound_context_key is None,
                 "supply_unbound_registration_shape",
             )
+        _numeric_constants(self.shape)
+        _numeric_constants(self.context)
+        _numeric_constants(self.bound_shape)
 
     @property
     def bound_shape(self) -> Any:

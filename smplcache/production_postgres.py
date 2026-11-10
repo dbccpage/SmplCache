@@ -97,6 +97,10 @@ class PostgresSource:
             "source_primary_required",
         )
         require(
+            conn.execute("SHOW server_encoding").fetchone()[0] == "UTF8",
+            "utf8_source_required",
+        )
+        require(
             conn.execute("SHOW wal_level").fetchone()[0] == "logical",
             "logical_wal_required",
         )

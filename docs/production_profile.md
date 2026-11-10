@@ -60,7 +60,9 @@ invent row effects for missing WAL. A dedicated replication origin excludes
 SmplCache control transactions from its own feed, preventing a publication
 feedback loop. Only the control connection may use that origin.
 
-The admitted source tables are persistent ordinary tables with nondeferrable primary keys,
+The source database must use UTF-8; other encodings can change binary text order
+relative to Python strings and require origin. Admitted source tables are
+persistent ordinary tables with nondeferrable primary keys,
 `REPLICA IDENTITY FULL`, no inheritance, RLS or generated columns, and the checked integer,
 finite NUMERIC, Boolean, or binary-collated text/varchar types. Text columns
 use the built-in `pg_catalog."C"`/`"POSIX"` collation identities, not an arbitrary
@@ -150,7 +152,9 @@ The default limits are 8 MiB encoded control state, 100,000 wire nodes, depth 40
 The exact typed codec rejects unsupported/nonfinite values, duplicate keys and
 corrupt digests. Decimal values, including aggregate outputs and auxiliary sums,
 must fit PostgreSQL NUMERIC's 131,072 integer digits and 16,383 fractional digits;
-an overflow refuses publication without acknowledging its transaction.
+an overflow refuses publication without acknowledging its transaction. Query
+literals and bound context constants receive the same checks at registration,
+before empty-source results or fingerprints can hide an out-of-range constant.
 Limits include outputs **and** auxiliary/snapshot/receipt state.
 Redis retains one generation per namespace, with an expiry; configure a bounded
 Redis `maxmemory` and a bounded number of namespaces. Run workers with an OS or

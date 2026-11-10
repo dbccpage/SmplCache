@@ -583,6 +583,34 @@ def test_production_native_idle_wal_advances_without_losing_open_transaction():
         }
 
 
+def test_production_native_non_utf8_binary_order_is_refused():
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
+        pytest.skip("Explicit production native services are not enabled")
+    dsn = os.environ["SMPL_TEST_PG_DSN"]
+    database = "smpl_encoding_" + uuid.uuid4().hex[:12]
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(
+            sql.SQL(
+                "CREATE DATABASE {} TEMPLATE template0 ENCODING 'EUC_JP' LC_COLLATE 'C' LC_CTYPE 'C'"
+            ).format(sql.Identifier(database))
+        )
+        try:
+            foreign = make_conninfo(dsn, dbname=database)
+            with psycopg.connect(foreign, autocommit=True) as conn:
+                assert "α" < "あ"
+                assert not conn.execute(
+                    'SELECT %s::text COLLATE "C" < %s::text', ("α", "あ")
+                ).fetchone()[0]
+            with pytest.raises(ProductionError, match="utf8_source_required"):
+                PostgresSource(foreign, "unused", {"public.items"}).inspect()
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
+
+
 def test_production_native_builtin_collation_identity_required():
     with native() as s:
         s["conn"].execute(
@@ -624,6 +652,21 @@ def test_production_native_avg_origin_required():
             ProductionError, match="postgres_avg_rounding_profile_unverified"
         ):
             Binding("average", parsed.shape, s["contexts"][0])
+
+
+@pytest.mark.parametrize("literal", ["1e-20000", "1e131072"])
+def test_production_native_out_of_range_query_literal_refused(literal):
+    import psycopg
+
+    with native() as s:
+        sql = f'SELECT COUNT(*) FROM {s["schema"]}.items WHERE amount > {literal}'
+        s["conn"].execute(f'DELETE FROM "{s["schema"]}".items')
+        with pytest.raises(psycopg.errors.NumericValueOutOfRange):
+            s["conn"].execute(sql)
+        parsed = parse_sql(sql)
+        assert parsed.is_supported
+        with pytest.raises(ProductionError, match="postgres_numeric_range_exceeded"):
+            Binding("out", parsed.shape, s["contexts"][0])
 
 
 def test_production_native_numeric_sum_overflow_refuses_without_ack():

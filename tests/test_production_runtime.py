@@ -56,6 +56,33 @@ def test_postgres_average_requires_an_explicit_division_profile(joined):
         Binding("average", parsed.shape, ReadContext({}, source_id="pg"))
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COUNT(*) FROM public.items WHERE amount > 1e-20000",
+        "SELECT SUM(amount) FILTER (WHERE amount > 1e-20000) FROM public.items",
+        "SELECT SUM(CASE WHEN tenant_id=1 THEN 1e-20000 ELSE 0 END) FROM public.items",
+        "SELECT SUM(amount) FROM public.items HAVING SUM(amount) > 1e-20000",
+        "SELECT SUM(o.amount) FROM public.items o JOIN public.labels l ON o.tenant_id=l.id WHERE o.amount > 1e-20000",
+    ],
+)
+def test_out_of_range_query_literals_are_refused_before_empty_seed(sql):
+    parsed = parse_join_sql(sql) if "JOIN" in sql else parse_sql(sql)
+    assert parsed.is_supported, parsed.reason
+    with pytest.raises(ProductionError, match="postgres_numeric_range_exceeded"):
+        Binding("out", parsed.shape, ReadContext({}, source_id="pg"))
+
+
+def test_out_of_range_context_constant_is_refused():
+    parsed = parse_sql("SELECT COUNT(*) FROM public.items")
+    with pytest.raises(ProductionError, match="postgres_numeric_range_exceeded"):
+        Binding(
+            "out",
+            parsed.shape,
+            ReadContext({"threshold": Decimal("1e-20000")}, source_id="pg"),
+        )
+
+
 def setup(path, cat=None):
     cat = cat or catalog()
     identity = Identity(

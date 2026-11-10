@@ -899,7 +899,11 @@ class JoinAuxState:
         return sum(len(rows) for rows in self.table_rows.values())
 
     def total_tombstones(self) -> int:
-        return sum(len(pks) for pks in self.evicted_pks.values())
+        if self.tombstone_overflowed and self.max_tombstones is not None:
+            return self.max_tombstones
+        return sum(len(pks) for pks in self.evicted_pks.values()) + sum(
+            len(bks) for bks in self.evicted_fk_buckets.values()
+        )
 
     def is_pk_evicted(self, relation: str, pk_val: Any) -> bool:
         if self.tombstone_overflowed:
@@ -918,17 +922,43 @@ class JoinAuxState:
                     return int(v)
         return None
 
+    def _latch_overflow(self, rel: str | None = None) -> None:
+        self.tombstone_overflowed = True
+        if rel is not None:
+            self._overflowed_relations.add(normalize_relation(rel))
+        for pks in self.evicted_pks.values():
+            pks.clear()
+        for bks in self.evicted_fk_buckets.values():
+            bks.clear()
+
     def _record_tombstone(self, rel: str, norm_pk: Any) -> None:
+        if self.tombstone_overflowed:
+            return
         ev_set = self.evicted_pks.setdefault(rel, set())
         if norm_pk not in ev_set:
             if (
                 self.max_tombstones is not None
                 and self.total_tombstones() >= self.max_tombstones
             ):
-                self.tombstone_overflowed = True
-                self._overflowed_relations.add(rel)
+                self._latch_overflow(rel)
             else:
                 ev_set.add(norm_pk)
+
+    def _record_fk_tombstone(
+        self, child_relation: str, fk_col: str, norm_fk: Any
+    ) -> None:
+        if self.tombstone_overflowed:
+            return
+        key_pair = (normalize_relation(child_relation), fk_col.lower())
+        ev_set = self.evicted_fk_buckets.setdefault(key_pair, set())
+        if norm_fk not in ev_set:
+            if (
+                self.max_tombstones is not None
+                and self.total_tombstones() >= self.max_tombstones
+            ):
+                self._latch_overflow(child_relation)
+            else:
+                ev_set.add(norm_fk)
 
     def evict_row(self, relation: str, pk_val: Any) -> bool:
         """
@@ -948,14 +978,15 @@ class JoinAuxState:
             self._row_inserted_at[rel].pop(norm_pk, None)
         existing = self.table_rows.get(rel, {}).pop(norm_pk, None)
         if existing is not None:
-            for child_rel, fk_col in self.fk_index:
-                if child_rel == rel:
-                    raw_fk = existing.get(fk_col)
-                    if raw_fk is not None:
-                        norm_fk = _normalize_group_atom(raw_fk)
-                        self.evicted_fk_buckets.setdefault(
-                            (child_rel, fk_col), set()
-                        ).add(norm_fk)
+            if not self.tombstone_overflowed:
+                for child_rel, fk_col in self.fk_index:
+                    if child_rel == rel:
+                        raw_fk = existing.get(fk_col)
+                        if raw_fk is not None:
+                            norm_fk = _normalize_group_atom(raw_fk)
+                            self._record_fk_tombstone(child_rel, fk_col, norm_fk)
+                            if self.tombstone_overflowed:
+                                break
             self._unindex_row_fks(rel, norm_pk, existing)
             return True
         return False
@@ -967,10 +998,10 @@ class JoinAuxState:
         """
         key_pair = (normalize_relation(child_relation), fk_col.lower())
         norm_fk = _normalize_group_atom(fk_val)
-        self.evicted_fk_buckets.setdefault(key_pair, set()).add(norm_fk)
         bucket_map = self.fk_index.get(key_pair)
         if bucket_map is not None:
             bucket_map.pop(norm_fk, None)
+        self._record_fk_tombstone(child_relation, fk_col, norm_fk)
 
     def _enforce_capacity_bounds(self, preferred_rel: str | None = None) -> None:
         for rel, rows_map in list(self.table_rows.items()):

@@ -33,26 +33,30 @@ Relational theory normalizes data at rest (`smplcache.normal_forms`). SmplCache 
 
 ---
 
-## How SmplCache Compares
+## Architectural Patterns for Repeated SQL Results
 
-| Capability / Boundary | **Look-Aside TTL Caches** *(Redis, Valkey, Memcached)* | **SQL Query Proxies** *(ProxySQL, PolyScale, PgBouncer)* | **Native DB Views** *(SQL Server Indexed Views, PG MatViews)* | **Streaming IVM Clusters** *(Materialize, RisingWave, ReadySet)* | **SmplCache + Simplex Normal Forms** |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Disjoint-Column Write** (`UPDATE orders SET notes=...`) | Drops cached key or serves stale TTL value | Flushes cached queries touching `orders` | Updates/locks view index or requires manual `REFRESH` | Propagates event through dataflow graph | **`KEEP` (`preserve`) in $O(1)$** — 0 DB queries |
-| **Aggregate Value Delta** (`UPDATE orders SET amount=...`) | Drops key → full SQL re-execution on read | Drops query → full SQL re-execution on read | Synchronous write-path lock overhead or full `REFRESH` | Incremental update (requires cluster state) | **`FIX IN PLACE` (`repair`) in $O(1)$** — exact arithmetic delta |
-| **Multi-Table Join State Overhead** | Output-only (cannot repair joins in place) | Output-only (cannot repair joins in place) | Full index footprint inside primary OLTP DB | **Unbounded** (retains full base tables in memory/state) | **Bounded (`W-TinyLFU` `SharedJoinAuxPool`)** — retains hot working set with `max_total_rows` & `max_tombstones` |
-| **Incomplete CDC / Missing Before-Image** | Silent stale cache risk | Coarse table invalidation | N/A (internal to DB engine) | Requires `REPLICA IDENTITY FULL` or fails | **Three-Valued Boundary Certificate** — safely latches to `REREAD` (`invalidate`) with reason code |
-| **Fixes Un-Cacheable "Gravity Well" Schemas** | No | No | No | No | **Yes (`smplcache.normal_forms`)** — 3NF/BCNF decomposition checked by Tableau Chase + Postgres/MSSQL DDL |
-| **Deployment Footprint** | External KV store | Network proxy hop | Primary OLTP CPU & lock manager | Stateful distributed streaming cluster | **Embedded Python library / sidecar** (pairs with Redis, DuckDB, PostgreSQL 16, SQL Server 2022, MongoDB 7) |
+> Architecture choices for a repeated SQL result. These are patterns, not measured vendor benchmarks. Product behavior varies by query, configuration and deployment.
+
+| Question | Application-managed cache-aside | Native materialized/indexed views | Streaming/incremental query systems | SmplCache today |
+| --- | --- | --- | --- | --- |
+| Who decides when a result changes? | Application invalidation and/or TTL policy | Database refresh/maintenance mechanism | Supported query dataflow/replication mechanism | Dependency/evidence checks for admitted shapes |
+| Can this result change incrementally? | Possible with application-specific logic | Depends on database and view type | Yes for supported queries/configurations | Yes for supported aggregates/joins when evidence and state suffice |
+| What state is retained? | Keys/values and application metadata | Database-managed structures | System-managed state; limits/eviction depend on product | Output groups plus auxiliary rows, indexes, tombstones and frequency metadata; auxiliary row cap is not a total RAM cap |
+| What happens if required change evidence is missing? | Integration must define its policy | Database-specific | Source/product-specific | Refuse repair and invalidate; integration must withhold/rebuild at a consistent boundary |
+| Schema advice | Separate tools or application work | Database tooling | Product-specific tooling | Declared-FD normalization, chase checks and advisory DDL |
+| Best evaluation | Measure your app policy | Measure write/refresh cost and SQL coverage | Measure supported-query freshness/resource behavior | Replay the real workload, compare with source SQL, test refusal/recovery and memory |
 
 ---
 
-## 15-Minute Adoption Quickstart
+## Licensed Source Checkout & Evaluation
 
-Get started with SmplCache in under 15 minutes:
+Source code is available for inspection under a restricted proprietary license. Commercial or internal-business evaluation and CLI execution require the appropriate written permission.
+
+In a licensed evaluation checkout, from the repository root:
 
 ```bash
-# 1. Install package in editable mode
-pip install -e ".[dev,demo]"
+# 1. Install package in editable mode from licensed source checkout
+python -m pip install -e ".[dev,demo]"
 
 # 2. Run the workload advisor on the example schema
 python -m smplcache.cli report examples/workload.common.json
@@ -76,7 +80,7 @@ python -m pytest
 uvicorn demo.api.app:app --host 0.0.0.0 --port 8000
 ```
 
-For the complete walk-through and terminal output logs, refer to the [15-Minute Adoption Guide](docs/quickstart_15_minute_adoption.md).
+Note: SmplCache is not published as an open-source PyPI package. `pip install smplcache` is not supported. For adoption guidance and terminal output logs, refer to the [Adoption Guide](docs/quickstart_15_minute_adoption.md).
 
 ---
 
@@ -147,7 +151,7 @@ SmplCache organizes developer onboarding into 8 progressive cognitive levels:
 - **Level 1 (Coordinate Anchoring):** Anchoring queries as geometric coordinate regions in $C^1$.
 - **Level 2 (Refusal Assurance):** Enforcing Theorem 7: fail-closed refusal when CDC evidence is incomplete.
 - **Level 3 (In-Place Delta Repair):** Applying incremental aggregate updates with sufficient group state.
-- **Level 4 (Auxiliary Semi-Join Tracking):** Tracking foreign-key fanout in `JoinAuxState` with $O(1)$ primary and secondary key indices.
+- **Level 4 (Auxiliary Semi-Join Tracking):** Tracking foreign-key fanout in `JoinAuxState` with hash-indexed primary-key and secondary foreign-key tables.
 - **Level 5 (Capacity Bounds & Skew Eviction):** Enforcing hard row and tombstone limits with W-TinyLFU retention under Zipfian skew.
 - **Level 6 (Multi-Tenant Isolation):** Exploring tenant-aware boundaries; production isolation is not established by these synthetic tests.
 - **Level 7 (Systemic Workload Diagnosis & Schema Lift):** Workload pathology analysis and 3NF/BCNF synthesis with `smplcache doctor` and `smplcache normalize`.
@@ -160,7 +164,7 @@ See [8-Level Curriculum](docs/pedagogical_8_level_curriculum.md) for full detail
 
 1. Shape-driven preserve, repair, invalidate, and unsupported decisions for the admitted SQL fragment.
 2. Incremental `SUM`, `COUNT`, `COUNT(*)`, and `AVG` state (plus bounded-window `MIN`/`MAX` via `SortedMultisetExtremumCache`), including group and predicate changes and external group-state seeding via `AggregateCache.from_group_state` and `ColdRebuildSubstrate`.
-3. Foreign-key join maintenance with $O(1)$ primary-key and secondary foreign-key indices, W-TinyLFU auxiliary row limits (`max_total_rows`), bounded tombstone tracking (`max_tombstones`), and explicit fallback after evidence eviction.
+3. Foreign-key join maintenance with hash-indexed primary-key and secondary foreign-key tables, W-TinyLFU auxiliary row limits (`max_total_rows`), bounded tombstone tracking (`max_tombstones`), and explicit fallback after evidence eviction.
 4. Relational normalization engine (`smplcache.normal_forms`): functional dependency closure, minimal cover, candidate keys, 1NF/2NF/3NF/EKNF/BCNF classification, Bernstein 3NF synthesis, Tsou-Fischer BCNF decomposition, Tableau Chase losslessness verification with counterexample tuple generation, FD-redundant `GROUP BY` reduction, and PostgreSQL 16 / SQL Server 2022 DDL generation.
 5. Decoded Debezium/wal2json event replay, transaction buffering, LSN/txId `boundary_clock` propagation, and live containerized verification against PostgreSQL 16, SQL Server 2022, and MongoDB 7.
 6. Interactive **SmplCache Live** web demonstration (`demo/`) with side-by-side table-invalidation baseline comparison, interactive Schema Normalizer & Doctor tab (`/api/normalize`), independent native SQLite verification, and reproducible decision traces.

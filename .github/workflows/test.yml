@@ -182,3 +182,35 @@ jobs:
         MONGO_PORT: "27017"
       run: |
         REQUIRE_LIVE_DB_TESTS=1 pytest tests/test_live_containers.py -v
+
+    - name: Build and validate hardened Dockerfile image
+      run: |
+        docker build --build-arg SMPLCACHE_COMMIT="${GITHUB_SHA}" -t smplcache-demo:ci .
+        WHOAMI=$(docker run --rm smplcache-demo:ci whoami | tr -d '\r\n')
+        echo "Container user: ${WHOAMI}"
+        test "$WHOAMI" = "smplcache"
+        docker run -d --name smplcache-demo-ci -p 18080:8000 smplcache-demo:ci
+        READY=0
+        for i in $(seq 1 30); do
+          if curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1; then
+            READY=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "$READY" -ne 1 ]; then
+          docker logs smplcache-demo-ci || true
+          docker rm -f smplcache-demo-ci || true
+          exit 1
+        fi
+        curl -fsS http://127.0.0.1:18080/api/health | grep -q '"status":"ok"'
+        DOCS_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/docs)
+        test "$DOCS_CODE" = "404"
+        TUNING_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/api/tuning)
+        test "$TUNING_CODE" = "503"
+        HEADERS=$(curl -fsSI http://127.0.0.1:18080/)
+        echo "$HEADERS" | grep -qi "content-security-policy:"
+        echo "$HEADERS" | grep -qi "strict-transport-security:"
+        echo "$HEADERS" | grep -qi "x-frame-options: DENY"
+        docker rm -f smplcache-demo-ci
+

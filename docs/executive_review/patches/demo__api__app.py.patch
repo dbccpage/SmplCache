@@ -1,0 +1,225 @@
+--- a/demo/api/app.py
++++ b/demo/api/app.py
+@@ -8,6 +8,9 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import base64
++import hashlib
++import re
+ from dataclasses import asdict
+ import ipaddress
+ import os
+@@ -63,9 +66,10 @@
+ )
+ 
+ MAX_REQUEST_BODY_BYTES = 16 * 1024
+-MAX_CONCURRENT_RUNS = 8
++MAX_CONCURRENT_RUNS = 2
+ RATE_LIMIT_WINDOW_SECONDS = 60.0
+-RATE_LIMIT_MAX_REQUESTS = 120
++RATE_LIMIT_MAX_REQUESTS = 30
++MAX_RATE_LIMIT_CLIENTS = 4096
+ 
+ NORMALIZE_PRESETS: dict[str, dict[str, Any]] = {
+     "orders_2nf_lift": {
+@@ -440,6 +444,14 @@
+         now = time.monotonic()
+         cutoff = now - self.window_seconds
+         with self._lock:
++            if client_key not in self._hits and len(self._hits) >= MAX_RATE_LIMIT_CLIENTS:
++                self._hits = {
++                    key: hits
++                    for key, hits in self._hits.items()
++                    if hits and hits[-1] >= cutoff
++                }
++                if len(self._hits) >= MAX_RATE_LIMIT_CLIENTS:
++                    return False  # Saturation is fail-closed, with bounded memory.
+             bucket = [t for t in self._hits.get(client_key, []) if t >= cutoff]
+             if len(bucket) >= self.max_requests:
+                 self._hits[client_key] = bucket
+@@ -453,7 +465,7 @@
+     web_dist_dir: Path | None = None, *, trust_render_edge: bool | None = None
+ ) -> FastAPI:
+     if trust_render_edge is None:
+-        trust_render_edge = os.environ.get("RENDER") == "true"
++        trust_render_edge = os.environ.get("SMPLCACHE_TRUST_RENDER_EDGE") == "true"
+     application = FastAPI(
+         title="SmplCache Live API",
+         description=(
+@@ -461,11 +473,31 @@
+             "Self-contained deterministic execution and independent SQLite verification."
+         ),
+         version="1.0.0",
+-        docs_url="/api/docs",
+-        openapi_url="/api/openapi.json",
+-    )
+-
+-    run_semaphore = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
++        docs_url=None,
++        redoc_url=None,
++        openapi_url=None,
++    )
++
++    # Submit at most two workers; requests do not queue behind a semaphore.
++    run_slots = threading.BoundedSemaphore(MAX_CONCURRENT_RUNS)
++
++    async def run_bounded(function: Any, argument: Any) -> Any:
++        if not run_slots.acquire(blocking=False):
++            raise HTTPException(status_code=503, detail="Demo busy; retry later.")
++
++        def worker() -> Any:
++            try:
++                return function(argument)
++            finally:
++                # Cancellation of the HTTP request must not release a running job's slot.
++                run_slots.release()
++
++        try:
++            future = asyncio.get_running_loop().run_in_executor(None, worker)
++        except BaseException:
++            run_slots.release()
++            raise
++        return await asyncio.shield(future)
+     rate_limiter = _ProcessRateLimiter(
+         window_seconds=RATE_LIMIT_WINDOW_SECONDS,
+         max_requests=RATE_LIMIT_MAX_REQUESTS,
+@@ -495,18 +527,22 @@
+                     status_code=400,
+                     content={"detail": "Invalid Content-Length header."},
+                 )
+-        chunks: list[bytes] = []
+-        size = 0
+-        async for chunk in request.stream():
+-            size += len(chunk)
+-            if size > MAX_REQUEST_BODY_BYTES:
+-                return JSONResponse(
+-                    status_code=413,
+-                    content={"detail": "Request payload exceeds 16 KB limit."},
+-                )
+-            chunks.append(chunk)
+-        # Starlette's cached request replays this bounded body to downstream code.
+-        request._body = b"".join(chunks)
++        async def bounded_body() -> bytes:
++            chunks: list[bytes] = []
++            size = 0
++            async for chunk in request.stream():
++                size += len(chunk)
++                if size > MAX_REQUEST_BODY_BYTES:
++                    raise ValueError("Request payload exceeds 16 KB limit.")
++                chunks.append(chunk)
++            return b"".join(chunks)
++
++        try:
++            request._body = await asyncio.wait_for(bounded_body(), timeout=5.0)
++        except asyncio.TimeoutError:
++            return JSONResponse(status_code=408, content={"detail": "Request body deadline exceeded."})
++        except ValueError as exc:
++            return JSONResponse(status_code=413, content={"detail": str(exc)})
+         response = await call_next(request)
+         if request.url.path.startswith("/api/"):
+             response.headers["Cache-Control"] = "no-store"
+@@ -553,9 +589,14 @@
+                 status_code=429,
+                 detail="Rate limit exceeded for /api/normalize; please wait briefly.",
+             )
++        # Emergency public containment: no caller-defined FD graphs or SQL parsing.
++        if payload.preset_id == "custom" or payload.model_fields_set - {"preset_id", "dialect"}:
++            raise HTTPException(
++                status_code=422,
++                detail="Public normalizer currently accepts preset_id and dialect only; use the local CLI for custom schemas.",
++            )
+         try:
+-            async with run_semaphore:
+-                return await asyncio.to_thread(_execute_normalize, payload)
++            return await run_bounded(_execute_normalize, payload)
+         except ValueError as exc:
+             raise HTTPException(status_code=422, detail=str(exc)) from exc
+ 
+@@ -578,23 +619,10 @@
+     async def api_tuning_run(
+         payload: TuningRequestPayload, request: Request
+     ) -> dict[str, Any]:
+-        client_host = request.client.host if request.client else "local"
+-        if trust_render_edge:
+-            candidate = request.headers.get("cf-connecting-ip", "")
+-            try:
+-                client_host = str(ipaddress.ip_address(candidate))
+-            except ValueError:
+-                client_host = "render-unknown-client"
+-        if not rate_limiter.allow(client_host):
+-            raise HTTPException(
+-                status_code=429,
+-                detail="Rate limit exceeded for /api/tuning; please wait briefly.",
+-            )
+-        try:
+-            async with run_semaphore:
+-                return await asyncio.to_thread(_execute_tuning, payload)
+-        except ValueError as exc:
+-            raise HTTPException(status_code=422, detail=str(exc)) from exc
++        raise HTTPException(
++            status_code=503,
++            detail="Public tuning is temporarily disabled; run smplcache tune locally.",
++        )
+ 
+     @application.post("/api/runs")
+     async def api_runs(payload: RunRequestPayload, request: Request) -> dict[str, Any]:
+@@ -625,9 +653,7 @@
+             evidence_mode=payload.evidence_mode,
+             defer_rebuild=payload.defer_rebuild,
+         )
+-        async with run_semaphore:
+-            result = await asyncio.to_thread(execute_scenario_run, cfg)
+-        return result
++        return await run_bounded(execute_scenario_run, cfg)
+ 
+     @application.api_route(
+         "/api/{unmatched_path:path}",
+@@ -701,7 +727,47 @@
+             status_code=200,
+         )
+ 
++    hashes: list[str] = []
++    home = resolved_dist / "index.html"
++    if home.is_file():
++        html = home.read_text(encoding="utf-8")
++        for inline in re.findall(r"<script(?:\s[^>]*)?>([\s\S]*?)</script>", html):
++            digest = base64.b64encode(hashlib.sha256(inline.encode("utf-8")).digest()).decode("ascii")
++            hashes.append(f"'sha256-{digest}'")
++    csp = (
++        "default-src 'self'; script-src 'self' " + " ".join(hashes) + "; "
++        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
++        "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; "
++        "connect-src 'self'; object-src 'none'; base-uri 'none'; "
++        "frame-ancestors 'none'; form-action 'self'"
++    )
++    application.add_middleware(_SecurityHeadersMiddleware, csp=csp)
+     return application
+ 
+ 
++class _SecurityHeadersMiddleware:
++    def __init__(self, app: Any, csp: str) -> None:
++        self.app = app
++        self.headers = {
++            "content-security-policy": csp,
++            "strict-transport-security": "max-age=31536000",
++            "permissions-policy": "camera=(), microphone=(), geolocation=()",
++            "cross-origin-opener-policy": "same-origin",
++            "referrer-policy": "strict-origin-when-cross-origin",
++            "x-content-type-options": "nosniff",
++            "x-frame-options": "DENY",
++        }
++
++    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
++        async def secured_send(message: Any) -> None:
++            if message["type"] == "http.response.start":
++                headers = list(message.get("headers", []))
++                names = set(self.headers)
++                headers = [(key, value) for key, value in headers if key.decode("latin-1").lower() not in names]
++                headers.extend((key.encode("ascii"), value.encode("ascii")) for key, value in self.headers.items())
++                message = {**message, "headers": headers}
++            await send(message)
++        await self.app(scope, receive, secured_send)
++
++
+ app = create_app()

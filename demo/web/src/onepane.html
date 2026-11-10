@@ -124,6 +124,227 @@ th.id, td.id { width: 48px; font-family: var(--mono); color: var(--ink-2); }
   .an-brand__tool { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { td.hit { transition: none; } }
+
+:root {
+  --sc-focus: #0d5b58;
+  --sc-space: clamp(1rem, 2vw, 1.75rem);
+}
+/* Hero: existing /lab/ markup and existing / main header. */
+.hero-banner,
+body.an main.wrap > header {
+  padding: clamp(1.25rem, 3vw, 2.25rem);
+  border: 1px solid var(--an-line-strong);
+  border-radius: var(--an-radius);
+  background: var(--an-surface);
+  display: grid;
+  gap: 1.25rem;
+  align-items: start;
+}
+.hero-copy { max-width: 65ch; }
+.hero-copy h1,
+body.an main.wrap > header h1 {
+  max-width: 24ch;
+  font-size: clamp(1.65rem, 3.8vw, 2.65rem);
+  line-height: 1.13;
+  letter-spacing: -.025em;
+  margin: 0;
+}
+.hero-copy p,
+body.an main.wrap > header .lede {
+  margin-top: .85rem;
+  max-width: 66ch;
+  font-size: 1rem;
+  line-height: 1.65;
+  color: var(--an-ink-2);
+}
+.hero-actions { align-items: center; gap: .65rem; }
+.btn, .an-btn, .scenario-tab, .step-pill,
+button.change, .reset, .copy-btn {
+  min-height: 44px;
+  touch-action: manipulation;
+}
+.btn-primary, a.an-btn--primary {
+  color: var(--an-accent-ink);
+  background: var(--an-accent);
+  border-color: var(--an-accent);
+}
+.btn-primary:hover:not(:disabled), a.an-btn--primary:hover {
+  color: var(--an-accent-ink);
+  background: var(--an-accent-hover);
+  border-color: var(--an-accent-hover);
+}
+/* Focus remains visible in forced-colors environments. */
+.btn:focus-visible, .an-btn:focus-visible, .scenario-tab:focus-visible,
+.step-pill:focus-visible, button.change:focus-visible,
+.reset:focus-visible, .copy-btn:focus-visible,
+.cmp-box:focus-visible, .orders-table-wrap:focus-visible {
+  outline: 3px solid var(--sc-focus);
+  outline-offset: 3px;
+  box-shadow: none;
+}
+/* Three moves: retain visible words, not color alone. */
+.decision-badge,
+.moves > div > b {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: .35rem .6rem;
+  font: 600 .8125rem/1.35 var(--an-sans);
+  letter-spacing: .025em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.badge-preserve, .badge-keep, .moves > .k > b {
+  color: var(--an-accent);
+  background: var(--an-accent-soft);
+}
+.badge-repair, .moves > .f > b {
+  color: var(--an-ok);
+  background: var(--an-ok-soft);
+}
+.badge-invalidate, .moves > .r > b {
+  color: var(--an-warn);
+  background: var(--an-warn-soft);
+}
+.badge-unsupported {
+  color: var(--an-ink-2);
+  background: var(--an-mute-soft);
+}
+.badge-mismatch { color: var(--an-bad); background: var(--an-bad-soft); }
+.moves { gap: 0; }
+.moves > div { align-items: center; padding: .85rem 1rem; gap: .6rem; }
+.moves > div > span { font-size: .875rem; line-height: 1.5; }
+button.change { padding: .8rem; gap: .25rem .6rem; }
+button.change .t { font-size: .9375rem; line-height: 1.4; }
+button.change code { font-size: .8125rem; line-height: 1.5; }
+button.change.done {
+  opacity: 1;
+  background: var(--an-mute-soft);
+  border-style: dashed;
+}
+/* Diff and arithmetic: readable JSON and aligned numeric changes. */
+.diff-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.diff-box {
+  min-width: 0;
+  padding: 1rem;
+  background: var(--an-surface);
+  border: 1px solid var(--an-line-strong);
+  border-top: 3px solid var(--an-accent);
+  font-size: .875rem;
+  line-height: 1.6;
+}
+.diff-box-title { font-size: .75rem; color: var(--an-ink-2); margin-bottom: .5rem; }
+.diff-box > div:not(.diff-box-title) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.event-reason-box, #w-us { line-height: 1.65; }
+.event-reason-box { padding: .85rem 1rem; }
+.total-money, .metric-tile-val, td.num, td.q { font-variant-numeric: tabular-nums; }
+td .delta { font-weight: 600; padding: .2rem .4rem; }
+.withheld-notice { border-left-width: 4px; line-height: 1.6; }
+.strip-sub, .metric-tile-note, .policy-sub { font-size: .8125rem; line-height: 1.5; }
+.strip-label, .metric-tile-label { font-size: .75rem; line-height: 1.45; }
+.src td.wrap {
+  display: table-cell;
+  max-width: none;
+  margin: 0;
+  padding: .5rem;
+  white-space: normal;
+}
+/* Comparison matrices stay tables and scroll inside their own region. */
+.cmp-box, .orders-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-gutter: stable;
+}
+.cmp-box > table[aria-label*="rchitectural"],
+.orders-table[aria-label="Architectural comparison matrix"] {
+  min-width: 62rem;
+}
+.cmp th, .cmp td,
+.orders-table[aria-label="Architectural comparison matrix"] th,
+.orders-table[aria-label="Architectural comparison matrix"] td {
+  padding: .8rem;
+  font-size: .875rem;
+  line-height: 1.5;
+  vertical-align: top;
+}
+.cmp th,
+.orders-table[aria-label="Architectural comparison matrix"] th {
+  color: var(--an-ink-2);
+  background: var(--an-mute-soft);
+  font-size: .75rem;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.cmp tbody tr + tr td { border-top: 1px solid var(--an-line); }
+.cmp tr.us td { background: var(--an-accent-soft); }
+.cmp td.who { width: auto; min-width: 10rem; }
+.cmp td.what { min-width: 14rem; }
+.cmp td.q { min-width: 6rem; }
+/* Optional new install and CTA markup is provided in product-markup.html. */
+.sc-install {
+  display: grid;
+  gap: .8rem;
+  padding: var(--sc-space);
+  border: 1px solid var(--an-line-strong);
+  border-radius: var(--an-radius);
+  background: var(--an-surface);
+}
+.sc-install h2, .sc-cta h2 { margin: 0; font-size: 1.25rem; line-height: 1.3; }
+.sc-install p, .sc-cta p { margin: 0; max-width: 70ch; line-height: 1.6; }
+.sc-install pre {
+  margin: 0;
+  padding: 1rem;
+  overflow-x: auto;
+  background: var(--an-bg);
+  border: 1px solid var(--an-line);
+  border-radius: var(--an-radius);
+  font: .875rem/1.65 var(--an-mono);
+}
+.sc-cta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.25rem;
+  padding: var(--sc-space);
+  margin-top: 1.5rem;
+  border: 1px solid var(--an-line-strong);
+  border-left: 4px solid var(--an-accent);
+  border-radius: var(--an-radius);
+  background: var(--an-accent-soft);
+}
+.sc-cta__copy, .sc-cta__actions { display: grid; gap: .65rem; }
+.sc-cta__actions { justify-items: start; }
+.sc-disclosure { color: var(--an-ink-2); font-size: .875rem; line-height: 1.6; }
+.sc-onboarding { margin-top: 1rem; line-height: 1.6; }
+@media (max-width: 820px) {
+  .hero-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .hero-actions .btn { width: 100%; }
+  .hero-actions .btn-primary { grid-column: 1 / -1; }
+  .moves { grid-template-columns: minmax(0, 1fr); }
+  .moves > div + div { border-left: 0; border-top: 1px solid var(--an-line); }
+}
+@media (max-width: 640px) {
+  .diff-grid { grid-template-columns: minmax(0, 1fr); }
+  .sc-cta__actions, .sc-cta__actions .an-btn { width: 100%; }
+  .sc-cta { margin-top: 1rem; }
+}
+@media (max-width: 480px) {
+  .an-header__in { min-height: var(--an-header-h); height: auto; flex-wrap: wrap; gap: .5rem; padding-block: .75rem; }
+  .an-nav.an-nav--inline { display: flex; flex-wrap: wrap; margin-left: 0; gap: .75rem; }
+  .an-nav.an-nav--inline a { min-height: 44px; display: inline-flex; align-items: center; }
+  .hero-actions { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn, .an-btn, td.hit { transition: none; animation: none; }
+}
+@media (forced-colors: active) {
+  .decision-badge, .moves > div > b, .sc-cta, .diff-box { border-color: CanvasText; }
+  .btn:focus-visible, .an-btn:focus-visible, button.change:focus-visible { outline-color: Highlight; }
+}
 </style>
 </head>
 <body class="an">
@@ -139,17 +360,25 @@ th.id, td.id { width: 48px; font-family: var(--mono); color: var(--ink-2); }
   </header>
   <main class="wrap">
   <header>
-    <h1>Change one row. The cached answer fixes itself, or says why it won't.</h1>
-    <p class="lede">Redis holds the answer but not which rows it came from, so every write throws it away. SmplCache makes one of three moves per change, and never guesses.</p>
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;flex-wrap:wrap;">
+      <span class="an-chip an-chip--mute">Illustrated example</span>
+      <span style="font-size:12px;color:var(--ink-2);font-weight:500;">Browser simulation · Not connected to live database</span>
+    </div>
+    <h1>See which writes need a reread. Repair the ones with enough evidence.</h1>
+    <p class="lede">SmplCache is a Python library and CLI for a declared SQL fragment. It can keep an unaffected cached answer, apply a supported delta, or refuse repair when required change evidence is missing. Explore this illustrated example, then inspect a seeded engine trace checked against SQLite in the <a href="/lab/">full walkthrough</a>.</p>
   </header>
 
   <div class="card moves">
-    <div class="k"><b>KEEP</b><span>Changed column isn't in the query.</span></div>
-    <div class="f"><b>FIX IN PLACE</b><span>Log has old and new value: add the difference.</span></div>
-    <div class="r"><b>REREAD</b><span>Log can't show the difference: read again.</span></div>
+    <div class="k"><b>KEEP</b><span>Answer is unaffected (e.g. changed column is outside query dependency set). No query needed.</span></div>
+    <div class="f"><b>FIX IN PLACE</b><span>Evidence supports a delta: old and new values present. Apply difference to cached group.</span></div>
+    <div class="r"><b>REREAD</b><span>Evidence is missing or join state absent: refuse repair and reread from authoritative source.</span></div>
   </div>
 
   <div class="query"><b>Cached query</b>SELECT r.name, SUM(o.amount_cents) FROM orders o JOIN customers c ON o.customer_id = c.id JOIN regions r ON c.region_id = r.id WHERE o.status = 'paid' GROUP BY r.name</div>
+
+  <aside class="an-callout sc-disclosure" aria-label="Browser simulation disclosure" style="margin-block:6px;padding:8px 12px;background:var(--accent-soft);border-left:3px solid var(--accent);border-radius:4px;font-size:12.5px;line-height:1.5;color:var(--ink-2);">
+    <strong style="color:var(--ink);">Illustrated Example Disclosure:</strong> This front-page example models four changes in your browser. The <a href="/lab/">full walkthrough</a> runs the Python engine on seeded data and shows separate SQLite verification queries. Neither is a production benchmark.
+  </aside>
 
   <div class="pane">
     <section class="col" aria-label="Make a change">
@@ -198,70 +427,99 @@ th.id, td.id { width: 48px; font-family: var(--mono); color: var(--ink-2); }
           <tbody>
             <tr><td class="who">Redis-style cache</td><td class="what" id="w-redis">Drops the key on every write. The next read reruns the whole query.</td><td class="q idle" id="redis">no change yet</td></tr>
             <tr><td class="who">Postgres materialized view</td><td class="what" id="w-mv">Keeps the old totals until someone runs REFRESH, which reruns the whole query.</td><td class="q idle" id="mv">no change yet</td></tr>
-            <tr class="us"><td class="who">SmplCache</td><td class="what" id="w-us" aria-live="polite">Pick a change on the left. Every result is checked against the database.</td><td class="q idle" id="ours">no change yet</td></tr>
+            <tr class="us"><td class="who">SmplCache</td><td class="what" id="w-us" aria-live="polite">Pick a change on the left to inspect the illustrated decision and arithmetic.</td><td class="q idle" id="ours">no change yet</td></tr>
           </tbody>
         </table>
       </div>
     </section>
   </div>
 
-  <div class="label" style="margin-top:4px;">Architectural Comparison Across Caching &amp; IVM Categories</div>
-  <div class="card cmp-box">
-    <table class="cmp" aria-label="Architectural comparison across caching and incremental view maintenance categories">
+  <div class="label" style="margin-top:8px;">Architectural Comparison Across Caching &amp; IVM Categories</div>
+  <p class="sc-disclosure" style="font-size:12px;color:var(--ink-2);margin:2px 0 8px;line-height:1.5;">
+    Architecture choices for a repeated SQL result. Comparing application-managed cache-aside (such as Redis), SQL Query Proxies (ProxySQL / PolyScale), native materialized/indexed views, and Streaming IVM Clusters (Materialize / ReadySet). These are patterns, not measured vendor benchmarks. Product behavior varies by query, configuration and deployment.
+  </p>
+  <div class="card cmp-box" tabindex="0" role="region" aria-label="Architectural comparison, scroll horizontally">
+    <table class="cmp" aria-label="Architectural comparison matrix">
       <thead>
         <tr>
-          <th>Boundary / Capability</th>
-          <th>Redis / Look-Aside TTL</th>
-          <th>SQL Query Proxies (ProxySQL / PolyScale)</th>
-          <th>Native DB Views (Indexed / MatViews)</th>
-          <th>Streaming IVM Clusters (Materialize / ReadySet)</th>
-          <th>SmplCache + Simplex Normal Forms</th>
+          <th scope="col" style="min-width:11rem;">Question</th>
+          <th scope="col" style="min-width:13rem;">Application-managed cache-aside</th>
+          <th scope="col" style="min-width:13rem;">Native materialized/indexed views</th>
+          <th scope="col" style="min-width:14rem;">Streaming/incremental query systems</th>
+          <th scope="col" style="min-width:14rem;">SmplCache today</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td class="who">Disjoint column write</td>
-          <td class="what">Drops key or serves stale TTL</td>
-          <td class="what">Flushes table query cache</td>
-          <td class="what">Locks index or awaits REFRESH</td>
-          <td class="what">Propagates through dataflow</td>
-          <td class="what"><span class="word kept">KEEP</span>O(1) boundary check (0 DB reads)</td>
+          <td class="who">Who decides when a result changes?</td>
+          <td class="what">Application invalidation and/or TTL policy</td>
+          <td class="what">Database refresh/maintenance mechanism</td>
+          <td class="what">Supported query dataflow/replication mechanism</td>
+          <td class="what"><strong>Dependency/evidence checks</strong> for admitted shapes</td>
         </tr>
         <tr>
-          <td class="who">Aggregate value delta</td>
-          <td class="what">Drops key → full SQL rerun</td>
-          <td class="what">Drops query → full SQL rerun</td>
-          <td class="what">OLTP write lock or full REFRESH</td>
-          <td class="what">Incremental (requires cluster)</td>
-          <td class="what"><span class="word fixed">FIX IN PLACE</span>O(1) arithmetic delta</td>
+          <td class="who">Can this result change incrementally?</td>
+          <td class="what">Possible with application-specific logic</td>
+          <td class="what">Depends on database and view type</td>
+          <td class="what">Yes for supported queries/configurations</td>
+          <td class="what"><strong>Yes for supported aggregates/joins</strong> when evidence and state suffice</td>
         </tr>
         <tr>
-          <td class="who">Multi-table join state</td>
-          <td class="what">Output-only (no join repair)</td>
-          <td class="what">Output-only (no join repair)</td>
-          <td class="what">Full index in OLTP engine</td>
-          <td class="what">Unbounded base-table state</td>
-          <td class="what"><span class="word rebuilt">BOUNDED</span>W-TinyLFU SharedJoinAuxPool</td>
+          <td class="who">What state is retained?</td>
+          <td class="what">Keys/values and application metadata</td>
+          <td class="what">Database-managed structures</td>
+          <td class="what">System-managed state; limits/eviction depend on product</td>
+          <td class="what"><strong>Output groups plus auxiliary rows, indexes, tombstones</strong> and frequency metadata; auxiliary row cap is not a total RAM cap</td>
         </tr>
         <tr>
-          <td class="who">Incomplete CDC log</td>
-          <td class="what">Silent stale cache risk</td>
-          <td class="what">Coarse table flush</td>
-          <td class="what">Internal to DB engine</td>
-          <td class="what">Requires full replica identity</td>
-          <td class="what"><span class="word refused">REREAD</span>Fail-closed certificate &amp; DuckDB/SQL rebuild</td>
+          <td class="who">What happens if required change evidence is missing?</td>
+          <td class="what">Integration must define its policy</td>
+          <td class="what">Database-specific</td>
+          <td class="what">Source/product-specific</td>
+          <td class="what"><strong>Refuse repair and invalidate</strong>; integration must withhold/rebuild at a consistent boundary</td>
+        </tr>
+        <tr>
+          <td class="who">Schema advice</td>
+          <td class="what">Separate tools or application work</td>
+          <td class="what">Database tooling</td>
+          <td class="what">Product-specific tooling</td>
+          <td class="what"><strong>Declared-FD normalization, chase checks</strong> and advisory DDL (<a href="/lab/">Open /lab/ normalizer</a>)</td>
         </tr>
         <tr class="us">
-          <td class="who">Gravity-well schema fix</td>
-          <td class="what">None</td>
-          <td class="what">None</td>
-          <td class="what">None</td>
-          <td class="what">None</td>
-          <td class="what"><b>3NF / BCNF + Tableau Chase + Auto-DDL</b> (<a href="/lab/">Open /lab/ normalizer</a>)</td>
+          <td class="who">Best evaluation</td>
+          <td class="what">Measure your app policy</td>
+          <td class="what">Measure write/refresh cost and SQL coverage</td>
+          <td class="what">Measure supported-query freshness/resource behavior</td>
+          <td class="what"><strong>Replay real workload</strong>, compare with source SQL, test refusal/recovery and memory</td>
         </tr>
       </tbody>
     </table>
   </div>
+
+  <section class="sc-install" aria-labelledby="sc-install-heading" style="margin-top:12px;">
+    <h2 id="sc-install-heading">Explore the source and request a CLI evaluation.</h2>
+    <p>SmplCache is available for inspection under a restricted proprietary license.
+      Request written permission for your evaluation before using the CLI on business workloads.</p>
+    <pre><code># In a licensed evaluation checkout, from the repository root:
+python -m pip install -e .
+smplcache doctor examples/workload.common.json
+smplcache normalize examples/ecommerce_before.json --dialect postgres --format markdown</code></pre>
+    <p class="sc-disclosure">These commands inspect supplied files and emit advice.
+      Declared dependencies and generated DDL need review; this is not an automatic production migration.</p>
+    <a class="an-btn an-btn--primary" href="https://anomalon.com/contact/">Request a licensed evaluation</a>
+  </section>
+
+  <section class="sc-cta" aria-labelledby="sc-cta-heading">
+    <div class="sc-cta__copy">
+      <h2 id="sc-cta-heading">Have one expensive query and a representative change sample?</h2>
+      <p>Start with a bounded workload assessment. Agree on query coverage,
+        source semantics, verification and recovery criteria before a production pilot.</p>
+    </div>
+    <div class="sc-cta__actions">
+      <a class="an-btn an-btn--primary" href="https://anomalon.com/contact/">Request a licensed evaluation</a>
+      <a href="https://github.com/dbccpage/smplcache">Inspect the source and tests</a>
+    </div>
+  </section>
 
   <p class="foot">Numbers come from the SmplCache demo data (1,000 orders, 250 customers). Query counts are this demo only, not a benchmark. The materialized view is counted as refreshed after each change.</p>
 </main>

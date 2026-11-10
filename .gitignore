@@ -16,3 +16,4 @@ node_modules/
 .hypothesis/
 .coverage
 htmlcov/
+.agents/

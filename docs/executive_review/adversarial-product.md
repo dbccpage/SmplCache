@@ -1,0 +1,19 @@
+# Orchestrator's adversarial review of Product & Marketing
+
+Reviewed November 9, 2026 against baseline `2b8e97ae48a277488c37d71cac59d198bed0e5a0`. The orchestrator independently read the Product report, proposed CSS/markup, actual root HTML/CSS, shared styles, build script, and cited client model paths. This review did not deploy changes or infer that a build verifies browser behavior.
+
+## Challenges and disposition
+
+| Challenge | Evidence and disposition |
+|---|---|
+| Does the install copy promise an unavailable package or license grant? | The report distinguishes current licensed-checkout instructions from a held PyPI variant and explicitly says the examples must be distributed separately. Current LICENSE is more restrictive than the prompt's free-CLI assumption; that conflict is disclosed rather than silently changing rights. Accept. |
+| Does “verified walkthrough” conflate landing arithmetic with actual oracle execution? | The source audit identifies default local simulation, copying oracle values into both displayed columns, and green pending UI. Marketing copy includes an illustration disclosure and scopes SQLite verification to the server lab. Proposed copy requires those labeling fixes before shipping. Accept as draft copy; current production claims remain findings. |
+| Is the CSS really drop-in for both entrypoints? | The root loads shared CSS and its own inline style; the lab loads shared+local CSS. Instructions correctly append after the relevant style on each page. Existing selectors match inspected markup, and new `.sc-*` rules have complete paired markup. Shared tokens are present on both entrypoints. Accept as a syntactically reviewable candidate, not browser-certified CSS. |
+| Does the CSS hide failures or claim to fix semantics? | The report explicitly leaves loading/error/replay/clipboard correctness to TS changes, and requires real keyboard, mobile, zoom, assistive-technology and failed-API checks. No CSS can validate those flows. Those checks remain release gates. |
+| Are matrix claims supported by actual competitor evidence? | The replacement matrix describes architecture-dependent behavior, not universal Redis/IVM failings or measured superiority. It retains the integration's responsibility for reread/withholding and warns row bounds are not total RAM bounds. Accept. |
+| Is the recommended production timeline consistent with finance? | Initial finance base activated a license by day 90 while Product's production pilot begins week 18 after recovery/security/soak work. Corrected finance base has zero licenses at day 90, three at day 180. Earlier upside activations are now explicitly an accelerated, fully gated sensitivity. Resolved. |
+| Do live observations establish parent infrastructure or mobile conformance? | Product limits browser observations to visited screens. Security separately found different response infrastructure for parent and subdomain. Mobile/AT QA is expressly unverified. Do not extend this to uptime, billing, all routes, or full accessibility conformance. Accept. |
+
+The independent disposable frontend check passed strict TypeScript and current build execution. Its generated files match the current checkout after LF normalization; raw differences are Windows line endings, not demonstrated bundle drift. See [frontend-build.json](evidence/frontend-build.json). This validates the existing build, not the proposed CSS or frontend fixes. No current browser E2E CI gate exists.
+
+Role 2 coverage is complete as a review deliverable: ICP and cross-promotion; contiguous full CSS-file coverage map; complete hero/move/diff/matrix/CTA CSS with matching new markup; all requested landing/lab/parent/channel copy; and 24 individually specified rollout weeks. Publishing, broader license rights, PyPI release and production CSS/browser acceptance are future actions, not outcomes claimed by this audit.

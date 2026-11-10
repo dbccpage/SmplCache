@@ -1,0 +1,21 @@
+{
+  "source_commit": "2b8e97ae48a277488c37d71cac59d198bed0e5a0",
+  "node": "v25.3.0",
+  "typecheck_exit": 0,
+  "typecheck_output": "",
+  "build_exit": 0,
+  "build_output": "Built demo/web/dist: /assets/app-0bd4fdaecd.js, /assets/styles-4162b377c3.css, /assets/anomalon-0106bfaf67.css\n",
+  "original_dist_unchanged": true,
+  "generated_matches_checkout_dist_bytes": true,
+  "generated_matches_checkout_dist_after_lf_normalization": true,
+  "generated_files": {
+    "assets/anomalon-0106bfaf67.css": "0106bfaf67f0e917de11aa9093f2252b5b32318bc5fd432a3db3bf28239e274a",
+    "assets/app-0bd4fdaecd.js": "0bd4fdaecd206ac77bbc5f843652155a252edc3b21b5521a6864dd4c916a6fc1",
+    "assets/styles-4162b377c3.css": "4162b377c31b692e51dbdf9bb49ef94bec3fc68b6caa93b07020bd138ff70bf7",
+    "index.html": "9ed4ca6d4250758c3102c6e44715bbcb09871f9b38913849d9feb2097560fad1",
+    "lab/index.html": "df09e81978fbc04a7f479fd6bb2fc6380e684e2f5cee4661822991acb76ce5e0"
+  },
+  "limits": [
+    "No browser E2E, mobile/AT/CSP execution, or upgrade CSS rendering verified by this build check"
+  ]
+}

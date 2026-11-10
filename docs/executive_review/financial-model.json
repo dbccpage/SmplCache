@@ -1,0 +1,236 @@
+{
+  "currency": "USD",
+  "basis": "planning assumptions, 30-day months, no actual sales data",
+  "monthly_costs_lean_funded": {
+    "hosting": [
+      7,
+      50
+    ],
+    "domain_dns": [
+      2,
+      5
+    ],
+    "ci": [
+      25,
+      150
+    ],
+    "benchmark_compute": [
+      100,
+      1000
+    ],
+    "monitoring": [
+      25,
+      150
+    ],
+    "legal_ip_reserve": [
+      300,
+      2000
+    ],
+    "books_insurance": [
+      150,
+      600
+    ],
+    "commercial_operator": [
+      1000,
+      7000
+    ],
+    "founder_draw": [
+      3000,
+      8000
+    ],
+    "engineering_contractor": [
+      0,
+      12000
+    ]
+  },
+  "monthly_burn": {
+    "lean": 4609,
+    "funded": 30955
+  },
+  "setup": {
+    "lean": 4000,
+    "funded": 15000
+  },
+  "rows": [
+    {
+      "scenario": "conservative",
+      "day": 30,
+      "partners": 1,
+      "qualified": 2,
+      "audits": 0,
+      "licenses": 0,
+      "cash_collected": 0,
+      "recognized_revenue": 0,
+      "contracted_arr": 0,
+      "lean_cash_spend": 8609,
+      "lean_net_cash_before_financing": -8609,
+      "funded_cash_spend": 45955,
+      "funded_net_cash_before_financing": -45955
+    },
+    {
+      "scenario": "conservative",
+      "day": 60,
+      "partners": 2,
+      "qualified": 4,
+      "audits": 0,
+      "licenses": 0,
+      "cash_collected": 0,
+      "recognized_revenue": 0,
+      "contracted_arr": 0,
+      "lean_cash_spend": 13218,
+      "lean_net_cash_before_financing": -13218,
+      "funded_cash_spend": 76910,
+      "funded_net_cash_before_financing": -76910
+    },
+    {
+      "scenario": "conservative",
+      "day": 90,
+      "partners": 3,
+      "qualified": 6,
+      "audits": 1,
+      "licenses": 0,
+      "cash_collected": 5000,
+      "recognized_revenue": 5000,
+      "contracted_arr": 0,
+      "lean_cash_spend": 17827,
+      "lean_net_cash_before_financing": -12827,
+      "funded_cash_spend": 107865,
+      "funded_net_cash_before_financing": -102865
+    },
+    {
+      "scenario": "conservative",
+      "day": 180,
+      "partners": 4,
+      "qualified": 10,
+      "audits": 2,
+      "licenses": 1,
+      "cash_collected": 22000,
+      "recognized_revenue": 10000,
+      "contracted_arr": 12000,
+      "lean_cash_spend": 31654,
+      "lean_net_cash_before_financing": -9654,
+      "funded_cash_spend": 200730,
+      "funded_net_cash_before_financing": -178730
+    },
+    {
+      "scenario": "base",
+      "day": 30,
+      "partners": 2,
+      "qualified": 3,
+      "audits": 0,
+      "licenses": 0,
+      "cash_collected": 0,
+      "recognized_revenue": 0,
+      "contracted_arr": 0,
+      "lean_cash_spend": 8609,
+      "lean_net_cash_before_financing": -8609,
+      "funded_cash_spend": 45955,
+      "funded_net_cash_before_financing": -45955
+    },
+    {
+      "scenario": "base",
+      "day": 60,
+      "partners": 4,
+      "qualified": 6,
+      "audits": 1,
+      "licenses": 0,
+      "cash_collected": 5000,
+      "recognized_revenue": 5000,
+      "contracted_arr": 0,
+      "lean_cash_spend": 13218,
+      "lean_net_cash_before_financing": -8218,
+      "funded_cash_spend": 76910,
+      "funded_net_cash_before_financing": -71910
+    },
+    {
+      "scenario": "base",
+      "day": 90,
+      "partners": 6,
+      "qualified": 9,
+      "audits": 2,
+      "licenses": 0,
+      "cash_collected": 10000,
+      "recognized_revenue": 10000,
+      "contracted_arr": 0,
+      "lean_cash_spend": 17827,
+      "lean_net_cash_before_financing": -7827,
+      "funded_cash_spend": 107865,
+      "funded_net_cash_before_financing": -97865
+    },
+    {
+      "scenario": "base",
+      "day": 180,
+      "partners": 10,
+      "qualified": 15,
+      "audits": 5,
+      "licenses": 3,
+      "cash_collected": 61000,
+      "recognized_revenue": 25000,
+      "contracted_arr": 36000,
+      "lean_cash_spend": 31654,
+      "lean_net_cash_before_financing": 29346,
+      "funded_cash_spend": 200730,
+      "funded_net_cash_before_financing": -139730
+    },
+    {
+      "scenario": "upside",
+      "day": 30,
+      "partners": 3,
+      "qualified": 4,
+      "audits": 1,
+      "licenses": 0,
+      "cash_collected": 5000,
+      "recognized_revenue": 5000,
+      "contracted_arr": 0,
+      "lean_cash_spend": 8609,
+      "lean_net_cash_before_financing": -3609,
+      "funded_cash_spend": 45955,
+      "funded_net_cash_before_financing": -40955
+    },
+    {
+      "scenario": "upside",
+      "day": 60,
+      "partners": 6,
+      "qualified": 8,
+      "audits": 2,
+      "licenses": 1,
+      "cash_collected": 22000,
+      "recognized_revenue": 10000,
+      "contracted_arr": 12000,
+      "lean_cash_spend": 13218,
+      "lean_net_cash_before_financing": 8782,
+      "funded_cash_spend": 76910,
+      "funded_net_cash_before_financing": -54910
+    },
+    {
+      "scenario": "upside",
+      "day": 90,
+      "partners": 10,
+      "qualified": 16,
+      "audits": 4,
+      "licenses": 2,
+      "cash_collected": 44000,
+      "recognized_revenue": 21000,
+      "contracted_arr": 24000,
+      "lean_cash_spend": 17827,
+      "lean_net_cash_before_financing": 26173,
+      "funded_cash_spend": 107865,
+      "funded_net_cash_before_financing": -63865
+    },
+    {
+      "scenario": "upside",
+      "day": 180,
+      "partners": 20,
+      "qualified": 32,
+      "audits": 8,
+      "licenses": 8,
+      "cash_collected": 136000,
+      "recognized_revenue": 47000,
+      "contracted_arr": 96000,
+      "lean_cash_spend": 31654,
+      "lean_net_cash_before_financing": 104346,
+      "funded_cash_spend": 200730,
+      "funded_net_cash_before_financing": -64730
+    }
+  ]
+}

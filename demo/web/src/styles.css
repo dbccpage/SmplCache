@@ -269,6 +269,12 @@ a:focus-visible {
   background: var(--an-bad-soft);
 }
 
+.strip-card.status-neutral {
+  border-color: var(--border-subtle);
+  border-left: 3px solid var(--an-line-strong);
+  background: var(--an-surface);
+}
+
 .strip-label {
   font-size: 0.72rem;
   text-transform: uppercase;
@@ -279,7 +285,8 @@ a:focus-visible {
 
 .strip-card.status-verified .strip-label,
 .strip-card.status-withheld .strip-label,
-.strip-card.status-mismatch .strip-label {
+.strip-card.status-mismatch .strip-label,
+.strip-card.status-neutral .strip-label {
   color: var(--text-secondary);
 }
 
@@ -847,4 +854,225 @@ a:focus-visible {
 
 @media (max-width: 400px) {
   .an-brand__tool { display: none; }
+}
+
+:root {
+  --sc-focus: #0d5b58;
+  --sc-space: clamp(1rem, 2vw, 1.75rem);
+}
+/* Hero: existing /lab/ markup and existing / main header. */
+.hero-banner,
+body.an main.wrap > header {
+  padding: clamp(1.25rem, 3vw, 2.25rem);
+  border: 1px solid var(--an-line-strong);
+  border-radius: var(--an-radius);
+  background: var(--an-surface);
+  display: grid;
+  gap: 1.25rem;
+  align-items: start;
+}
+.hero-copy { max-width: 65ch; }
+.hero-copy h1,
+body.an main.wrap > header h1 {
+  max-width: 24ch;
+  font-size: clamp(1.65rem, 3.8vw, 2.65rem);
+  line-height: 1.13;
+  letter-spacing: -.025em;
+  margin: 0;
+}
+.hero-copy p,
+body.an main.wrap > header .lede {
+  margin-top: .85rem;
+  max-width: 66ch;
+  font-size: 1rem;
+  line-height: 1.65;
+  color: var(--an-ink-2);
+}
+.hero-actions { align-items: center; gap: .65rem; }
+.btn, .an-btn, .scenario-tab, .step-pill,
+button.change, .reset, .copy-btn {
+  min-height: 44px;
+  touch-action: manipulation;
+}
+.btn-primary, a.an-btn--primary {
+  color: var(--an-accent-ink);
+  background: var(--an-accent);
+  border-color: var(--an-accent);
+}
+.btn-primary:hover:not(:disabled), a.an-btn--primary:hover {
+  color: var(--an-accent-ink);
+  background: var(--an-accent-hover);
+  border-color: var(--an-accent-hover);
+}
+/* Focus remains visible in forced-colors environments. */
+.btn:focus-visible, .an-btn:focus-visible, .scenario-tab:focus-visible,
+.step-pill:focus-visible, button.change:focus-visible,
+.reset:focus-visible, .copy-btn:focus-visible,
+.cmp-box:focus-visible, .orders-table-wrap:focus-visible {
+  outline: 3px solid var(--sc-focus);
+  outline-offset: 3px;
+  box-shadow: none;
+}
+/* Three moves: retain visible words, not color alone. */
+.decision-badge,
+.moves > div > b {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: .35rem .6rem;
+  font: 600 .8125rem/1.35 var(--an-sans);
+  letter-spacing: .025em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.badge-preserve, .badge-keep, .moves > .k > b {
+  color: var(--an-accent);
+  background: var(--an-accent-soft);
+}
+.badge-repair, .moves > .f > b {
+  color: var(--an-ok);
+  background: var(--an-ok-soft);
+}
+.badge-invalidate, .moves > .r > b {
+  color: var(--an-warn);
+  background: var(--an-warn-soft);
+}
+.badge-unsupported {
+  color: var(--an-ink-2);
+  background: var(--an-mute-soft);
+}
+.badge-mismatch { color: var(--an-bad); background: var(--an-bad-soft); }
+.moves { gap: 0; }
+.moves > div { align-items: center; padding: .85rem 1rem; gap: .6rem; }
+.moves > div > span { font-size: .875rem; line-height: 1.5; }
+button.change { padding: .8rem; gap: .25rem .6rem; }
+button.change .t { font-size: .9375rem; line-height: 1.4; }
+button.change code { font-size: .8125rem; line-height: 1.5; }
+button.change.done {
+  opacity: 1;
+  background: var(--an-mute-soft);
+  border-style: dashed;
+}
+/* Diff and arithmetic: readable JSON and aligned numeric changes. */
+.diff-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.diff-box {
+  min-width: 0;
+  padding: 1rem;
+  background: var(--an-surface);
+  border: 1px solid var(--an-line-strong);
+  border-top: 3px solid var(--an-accent);
+  font-size: .875rem;
+  line-height: 1.6;
+}
+.diff-box-title { font-size: .75rem; color: var(--an-ink-2); margin-bottom: .5rem; }
+.diff-box > div:not(.diff-box-title) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.event-reason-box, #w-us { line-height: 1.65; }
+.event-reason-box { padding: .85rem 1rem; }
+.total-money, .metric-tile-val, td.num, td.q { font-variant-numeric: tabular-nums; }
+td .delta { font-weight: 600; padding: .2rem .4rem; }
+.withheld-notice { border-left-width: 4px; line-height: 1.6; }
+.strip-sub, .metric-tile-note, .policy-sub { font-size: .8125rem; line-height: 1.5; }
+.strip-label, .metric-tile-label { font-size: .75rem; line-height: 1.45; }
+.src td.wrap {
+  display: table-cell;
+  max-width: none;
+  margin: 0;
+  padding: .5rem;
+  white-space: normal;
+}
+/* Comparison matrices stay tables and scroll inside their own region. */
+.cmp-box, .orders-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-gutter: stable;
+}
+.cmp-box > table[aria-label*="rchitectural"],
+.orders-table[aria-label="Architectural comparison matrix"] {
+  min-width: 62rem;
+}
+.cmp th, .cmp td,
+.orders-table[aria-label="Architectural comparison matrix"] th,
+.orders-table[aria-label="Architectural comparison matrix"] td {
+  padding: .8rem;
+  font-size: .875rem;
+  line-height: 1.5;
+  vertical-align: top;
+}
+.cmp th,
+.orders-table[aria-label="Architectural comparison matrix"] th {
+  color: var(--an-ink-2);
+  background: var(--an-mute-soft);
+  font-size: .75rem;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.cmp tbody tr + tr td { border-top: 1px solid var(--an-line); }
+.cmp tr.us td { background: var(--an-accent-soft); }
+.cmp td.who { width: auto; min-width: 10rem; }
+.cmp td.what { min-width: 14rem; }
+.cmp td.q { min-width: 6rem; }
+/* Optional new install and CTA markup is provided in product-markup.html. */
+.sc-install {
+  display: grid;
+  gap: .8rem;
+  padding: var(--sc-space);
+  border: 1px solid var(--an-line-strong);
+  border-radius: var(--an-radius);
+  background: var(--an-surface);
+}
+.sc-install h2, .sc-cta h2 { margin: 0; font-size: 1.25rem; line-height: 1.3; }
+.sc-install p, .sc-cta p { margin: 0; max-width: 70ch; line-height: 1.6; }
+.sc-install pre {
+  margin: 0;
+  padding: 1rem;
+  overflow-x: auto;
+  background: var(--an-bg);
+  border: 1px solid var(--an-line);
+  border-radius: var(--an-radius);
+  font: .875rem/1.65 var(--an-mono);
+}
+.sc-cta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.25rem;
+  padding: var(--sc-space);
+  margin-top: 1.5rem;
+  border: 1px solid var(--an-line-strong);
+  border-left: 4px solid var(--an-accent);
+  border-radius: var(--an-radius);
+  background: var(--an-accent-soft);
+}
+.sc-cta__copy, .sc-cta__actions { display: grid; gap: .65rem; }
+.sc-cta__actions { justify-items: start; }
+.sc-disclosure { color: var(--an-ink-2); font-size: .875rem; line-height: 1.6; }
+.sc-onboarding { margin-top: 1rem; line-height: 1.6; }
+@media (max-width: 820px) {
+  .hero-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .hero-actions .btn { width: 100%; }
+  .hero-actions .btn-primary { grid-column: 1 / -1; }
+  .moves { grid-template-columns: minmax(0, 1fr); }
+  .moves > div + div { border-left: 0; border-top: 1px solid var(--an-line); }
+}
+@media (max-width: 640px) {
+  .diff-grid { grid-template-columns: minmax(0, 1fr); }
+  .sc-cta__actions, .sc-cta__actions .an-btn { width: 100%; }
+  .sc-cta { margin-top: 1rem; }
+}
+@media (max-width: 480px) {
+  .an-header__in { min-height: var(--an-header-h); height: auto; flex-wrap: wrap; gap: .5rem; padding-block: .75rem; }
+  .an-nav.an-nav--inline { display: flex; flex-wrap: wrap; margin-left: 0; gap: .75rem; }
+  .an-nav.an-nav--inline a { min-height: 44px; display: inline-flex; align-items: center; }
+  .hero-actions { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn, .an-btn, td.hit { transition: none; animation: none; }
+}
+@media (forced-colors: active) {
+  .decision-badge, .moves > div > b, .sc-cta, .diff-box { border-color: CanvasText; }
+  .btn:focus-visible, .an-btn:focus-visible, button.change:focus-visible { outline-color: Highlight; }
 }

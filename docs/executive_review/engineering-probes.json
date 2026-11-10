@@ -1,0 +1,86 @@
+{
+  "source_commit": "2b8e97ae48a277488c37d71cac59d198bed0e5a0",
+  "scope": "local in-process probes, mock Redis, no production requests",
+  "admission": {
+    "left_join": {
+      "supported": true,
+      "reason": ""
+    },
+    "count_distinct": {
+      "supported": false,
+      "reason": "Distinct"
+    },
+    "having": {
+      "supported": false,
+      "reason": "Having"
+    },
+    "or": {
+      "supported": false,
+      "reason": "Or"
+    },
+    "date_trunc": {
+      "supported": false,
+      "reason": "TimestampTrunc"
+    },
+    "chain": {
+      "supported": true,
+      "reason": ""
+    },
+    "count_star": {
+      "supported": true,
+      "reason": ""
+    },
+    "min_default": {
+      "supported": false,
+      "reason": "min_max_requires_auxiliary_state"
+    }
+  },
+  "decimal_input": "0.12345678901234567890123456789",
+  "decimal_serialized": 0.12345678901234568,
+  "redis_typed_key_roundtrip": {
+    "1": 20
+  },
+  "bounded_aux": {
+    "rows": 0,
+    "pk_tombstones": 1,
+    "overflowed": true,
+    "fk_tombstones": 20
+  },
+  "cli_stream": {
+    "sql": "SELECT SUM(amount) FROM orders",
+    "total_wal_messages": 2,
+    "total_decisions": 2,
+    "decision_counts": {
+      "preserve": 0,
+      "repair": 1,
+      "invalidate": 1,
+      "unsupported": 0
+    },
+    "preserve_count": 0,
+    "repair_count": 1,
+    "invalidate_count": 1,
+    "unsupported_count": 0,
+    "last_boundary_clock": "0/20",
+    "final_cache_values": {
+      "()": "100"
+    },
+    "certificates": [
+      {
+        "shape": "stream_shape",
+        "event_id": "0/10",
+        "relation": "orders",
+        "decision": "repair",
+        "reason": "value_change",
+        "boundary_clock": "0/10"
+      },
+      {
+        "shape": "stream_shape",
+        "event_id": "0/20",
+        "relation": "orders",
+        "decision": "invalidate",
+        "reason": "missing_evidence_for_repair",
+        "boundary_clock": "0/20"
+      }
+    ]
+  }
+}

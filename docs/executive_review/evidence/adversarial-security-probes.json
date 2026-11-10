@@ -1,0 +1,32 @@
+{
+  "audited_head": "2b8e97ae48a277488c37d71cac59d198bed0e5a0",
+  "patch_sha256": "333ec53a8c5e50e70e88296055d36d75fb77ad4cd29f3b8623b99bf08107187b",
+  "probes": {
+    "live_revenue": {
+      "status": 200,
+      "boundaries": 7,
+      "mismatches": 0
+    },
+    "customers_and_regions": {
+      "status": 200,
+      "boundaries": 7,
+      "mismatches": 0
+    },
+    "missing_evidence": {
+      "status": 200,
+      "boundaries": 6,
+      "mismatches": 0
+    },
+    "join_1000_cap60": {
+      "status": 200,
+      "mismatches": 0
+    },
+    "orders_2nf_lift/postgres": 200,
+    "orders_2nf_lift/mssql": 200,
+    "supplier_bcnf_split/postgres": 200,
+    "supplier_bcnf_split/mssql": 200,
+    "root_inline_csp_hashes": 1,
+    "unhandled500_has_csp": false,
+    "scope": "TestClient preserved public scenarios/preset payloads and CSP hash agreement; no browser CSP execution or live deployment"
+  }
+}

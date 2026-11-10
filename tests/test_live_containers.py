@@ -3102,6 +3102,8 @@ def test_ci_workflow_live_containers_contract() -> None:
     assert "SMPL_TEST_MYSQL_DSN" in wf_text
     assert "SMPL_TEST_REDIS_URL" in wf_text
     assert "pytest tests/test_live_containers.py" in wf_text
+    assert "docker build --build-arg SMPLCACHE_COMMIT=" in wf_text
+    assert "smplcache-demo:ci" in wf_text
 
     pyproject_path = REPO_ROOT / "pyproject.toml"
     assert pyproject_path.is_file()

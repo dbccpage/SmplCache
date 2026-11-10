@@ -1,0 +1,54 @@
+--- a/smplcache/normal_forms.py
++++ b/smplcache/normal_forms.py
+@@ -1066,11 +1066,9 @@
+ 
+ 
+ def _sanitize_sql_ident(name: str) -> str:
+-    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", str(name).strip())
+-    if not cleaned:
+-        return "col"
+-    if cleaned[0].isdigit():
+-        return f"t_{cleaned}"
++    cleaned = str(name).strip()
++    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", cleaned):
++        raise ValueError(f"Unsupported SQL identifier: {name!r}; use 1-63 ASCII identifier characters")
+     return cleaned.lower()
+ 
+ 
+@@ -1081,13 +1079,19 @@
+ ) -> str:
+     if explicit_types and col_name in explicit_types:
+         raw_t = explicit_types[col_name].upper().strip()
++        # Types are SQL syntax, not bindable values. Never concatenate arbitrary text.
++        simple = {"INT", "INTEGER", "BIGINT", "SMALLINT", "TEXT", "BOOLEAN", "BOOL", "DATE", "TIMESTAMP", "DATETIME2", "REAL", "FLOAT", "DOUBLE PRECISION", "VARCHAR", "CHARACTER VARYING", "CHAR VARYING"}
++        sized = re.fullmatch(r"(N?VARCHAR|N?CHAR)\(([1-9][0-9]{0,3})\)", raw_t)
++        numeric = re.fullmatch(r"(NUMERIC|DECIMAL)\(([1-9][0-9]?),\s*([0-9]{1,2})\)", raw_t)
++        if raw_t not in simple and not (sized and int(sized[2]) <= 4000) and not (numeric and 1 <= int(numeric[2]) <= 38 and int(numeric[3]) <= int(numeric[2])):
++            raise ValueError(f"Unsupported explicit SQL column type: {raw_t!r}")
+         if dialect == "mssql" and "TEXT" in raw_t:
+             return "NVARCHAR(128)"
+         if dialect == "mysql" and (
+             "TEXT" in raw_t or raw_t in ("VARCHAR", "CHARACTER VARYING", "CHAR VARYING")
+         ):
+             return "VARCHAR(128)"
+-        return explicit_types[col_name]
++        return raw_t
+     lower = col_name.lower()
+     if lower == "id" or lower.endswith("_id"):
+         return "INTEGER" if dialect == "postgres" else "INT"
+@@ -1145,6 +1149,15 @@
+     if dialect not in ("postgres", "mssql", "mysql"):
+         raise ValueError(f"Unsupported SQL dialect: {dialect!r}")
+ 
++    table_names = [_sanitize_sql_ident(rel.name) for rel in relations]
++    if len(set(table_names)) != len(table_names):
++        raise ValueError("SQL relation names collide after case normalization")
++    for rel in relations:
++        columns = [_sanitize_sql_ident(col) for col in rel.attributes]
++        if len(set(columns)) != len(columns):
++            raise ValueError("SQL attribute names collide after case normalization")
++        if any(not (fd.determinant | fd.dependent) <= rel.attributes for fd in rel.functional_dependencies):
++            raise ValueError("Functional dependency references unknown attributes")
+     table_meta: list[dict[str, Any]] = []
+     for rel in relations:
+         t_name = _sanitize_sql_ident(rel.name)

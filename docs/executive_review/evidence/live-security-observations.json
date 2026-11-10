@@ -1,0 +1,54 @@
+{
+  "observed_at_utc": "2026-11-10T01:16:21Z",
+  "observed_at_user_timezone": "2026-11-09T20:16:21-05:00",
+  "method": "three ordinary HTTPS GETs using Python urllib; no attack traffic",
+  "responses": [
+    {
+      "url": "https://smplcache.anomalon.com/",
+      "status": 200,
+      "server": "cloudflare",
+      "origin": "uvicorn",
+      "present": {
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY"
+      },
+      "absent": [
+        "content-security-policy",
+        "strict-transport-security",
+        "permissions-policy",
+        "cross-origin-opener-policy"
+      ]
+    },
+    {
+      "url": "https://smplcache.anomalon.com/healthz",
+      "status": 200,
+      "json": {
+        "status": "ok",
+        "service": "smplcache-live",
+        "api_version": "1.0.0",
+        "app_commit": "2b8e97ae48a2",
+        "engine_commit": "2b8e97ae48a2"
+      }
+    },
+    {
+      "url": "https://anomalon.com/",
+      "status": 200,
+      "server": "Vercel",
+      "present": {
+        "strict-transport-security": "max-age=63072000"
+      },
+      "absent": [
+        "content-security-policy",
+        "permissions-policy",
+        "cross-origin-opener-policy",
+        "x-content-type-options",
+        "x-frame-options"
+      ]
+    }
+  ],
+  "limits": [
+    "single observation; not a platform/account configuration audit",
+    "absence of CSP is hardening gap, not proof of XSS",
+    "parent infrastructure not owned by this repository"
+  ]
+}

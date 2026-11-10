@@ -28,6 +28,8 @@ and the oracle counts them).
 
 from __future__ import annotations
 
+from smplcache.predicates import predicate_sql
+
 from dataclasses import dataclass, field
 from decimal import Decimal
 import random
@@ -525,15 +527,14 @@ def shape_sql(shape: QueryShape) -> str:
         "min": f"MIN({shape.agg_col})",
         "max": f"MAX({shape.agg_col})",
     }[shape.agg_fn]
-    if shape.agg_fn == "avg":
+    if shape.aggregate_filter is not None:
+        input_sql = shape.aggregate_filter.to_sql(shape.agg_col)
+        agg = f"{shape.agg_fn.upper()}({input_sql})"
+    if shape.agg_fn == "avg" and shape.aggregate_filter is None:
         agg = f"SUM({shape.agg_col}) * 1.0 / COUNT({shape.agg_col})"
     parts.append(agg)
     sql = f"SELECT {', '.join(parts)} FROM {shape.relation}"
-    if shape.predicate.terms:
-        sql += " WHERE " + " AND ".join(
-            f"{c} {'=' if op in ('=', '==') else op} {repr(lit) if isinstance(lit, str) else lit}"
-            for c, op, lit in shape.predicate.terms
-        )
+    sql += " WHERE " + predicate_sql(shape.predicate.expression)
     if shape.group_cols:
         sql += " GROUP BY " + ", ".join(shape.group_cols)
     return sql

@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 import re
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import sqlglot
 from sqlglot import exp
@@ -28,6 +28,22 @@ from smplcache.normal_forms import (
     extract_schema_primary_keys,
 )
 from smplcache.smplcache import AggFn, Predicate, QueryShape, normalize_relation
+from smplcache.predicates import (
+    AggregateFilter,
+    And,
+    Or,
+    Not,
+    Cmp,
+    In,
+    NotIn,
+    Between,
+    Like,
+    ILike,
+    IsNull,
+    IsNotNull,
+    Constant,
+    Expr,
+)
 
 ALLOWED_AST_NODE_TYPES = {
     exp.Select,
@@ -58,6 +74,25 @@ ALLOWED_AST_NODE_TYPES = {
 }
 
 ALLOWED_JOIN_AST_NODE_TYPES = (ALLOWED_AST_NODE_TYPES - {exp.Min, exp.Max}) | {exp.Join}
+
+# The join extractor retains its original, independently checked predicate fragment.
+ALLOWED_AST_NODE_TYPES |= {
+    exp.Or,
+    exp.Not,
+    exp.In,
+    exp.Between,
+    exp.Like,
+    exp.ILike,
+    exp.Escape,
+    exp.Is,
+    exp.Null,
+    exp.Boolean,
+    exp.Cast,
+    exp.DataType,
+    exp.Case,
+    exp.If,
+    exp.Filter,
+}
 
 COMPARISON_NODE_TYPES = (
     exp.EQ,
@@ -97,6 +132,22 @@ def _has_sql_comment_outside_strings(sql: str) -> bool:
 
 
 def _extract_literal_value(node: Any) -> tuple[bool, Any, str]:
+    if type(node) is exp.Null:
+        return True, None, ""
+    if type(node) is exp.Boolean:
+        return True, bool(node.this), ""
+    if type(node) is exp.Cast:
+        target = node.args.get("to")
+        if type(target) is not exp.DataType or target.args.get("expressions"):
+            return False, None, "cast_semantics_unverified"
+        dtype = str(target.this).rsplit(".", 1)[-1]
+        ok, value, _ = _extract_literal_value(node.this)
+        widths = {"SMALLINT": 16, "INT": 32, "BIGINT": 64}
+        if ok and type(value) is int and dtype in widths:
+            width = widths[dtype]
+            if -(2 ** (width - 1)) <= value < 2 ** (width - 1):
+                return True, value, ""
+        return False, None, "cast_semantics_unverified"
     if type(node) is exp.Neg:
         inner = node.this
         if type(inner) is not exp.Literal or not inner.is_number:
@@ -104,7 +155,7 @@ def _extract_literal_value(node: Any) -> tuple[bool, Any, str]:
         raw_num = str(inner.this)
         try:
             if "." in raw_num or "e" in raw_num.lower():
-                return True, -Decimal(raw_num), ""
+                return True, Decimal(raw_num).copy_negate(), ""
             return True, -int(raw_num), ""
         except (ValueError, InvalidOperation):
             return False, None, "Literal"
@@ -122,6 +173,103 @@ def _extract_literal_value(node: Any) -> tuple[bool, Any, str]:
                 return False, None, "Literal"
 
     return False, None, type(node).__name__
+
+
+def _parse_predicate(
+    node: Any,
+    resolve: Callable[[exp.Column], tuple[bool, str, str]],
+    *,
+    dialect: str,
+    text_profile: str | None,
+) -> Expr:
+    def recurse(child: Any) -> Expr:
+        return _parse_predicate(
+            child, resolve, dialect=dialect, text_profile=text_profile
+        )
+
+    def column(child: Any) -> str:
+        if type(child) is not exp.Column:
+            raise ValueError("predicate_operand_not_column")
+        ok, name, error = resolve(child)
+        if not ok:
+            raise ValueError(error)
+        return name
+
+    def literal(child: Any) -> Any:
+        while type(child) is exp.Paren:
+            child = child.this
+        ok, value, error = _extract_literal_value(child)
+        if not ok:
+            raise ValueError(error)
+        return value
+
+    while type(node) is exp.Paren:
+        node = node.this
+    if type(node) in (exp.And, exp.Or):
+        return (And if type(node) is exp.And else Or)(
+            recurse(node.left), recurse(node.right)
+        )
+    if type(node) is exp.Not:
+        child = recurse(node.this)
+        if type(child) is In:
+            return NotIn(child.col, child.literals)
+        if type(child) is IsNull:
+            return IsNotNull(child.col)
+        return Not(child)
+    if isinstance(node, COMPARISON_NODE_TYPES):
+        left, right = node.left, node.right
+        while type(left) is exp.Paren:
+            left = left.this
+        while type(right) is exp.Paren:
+            right = right.this
+        op = _comparison_op_symbol(node)
+        if type(left) is exp.Column:
+            return Cmp(column(left), op, literal(right))
+        if type(right) is exp.Column:
+            return Cmp(column(right), FLIP_OP[op], literal(left))
+        raise ValueError("NonColumnComparison")
+    if type(node) is exp.In:
+        if any(v for k, v in node.args.items() if k not in ("this", "expressions")):
+            raise ValueError("in_subquery_not_admitted")
+        return In(column(node.this), tuple(literal(x) for x in node.expressions))
+    if type(node) is exp.Between:
+        if node.args.get("symmetric"):
+            raise ValueError("between_symmetric_not_admitted")
+        return Between(
+            column(node.this),
+            literal(node.args.get("low")),
+            literal(node.args.get("high")),
+        )
+    if type(node) is exp.Is:
+        if type(node.expression) is not exp.Null:
+            raise ValueError("is_operand_not_null")
+        return (IsNotNull if node.args.get("negate") else IsNull)(column(node.this))
+    if type(node) in (exp.Like, exp.ILike, exp.Escape):
+        if text_profile not in ("ascii_binary", "ascii_ci"):
+            raise ValueError("text_collation_unverified")
+        escape = "\\" if dialect == "postgres" else ""
+        if type(node) is exp.Escape:
+            escape = literal(node.expression)
+            node = node.this
+        if type(node) not in (exp.Like, exp.ILike):
+            raise ValueError("escape_operand_not_like")
+        pattern = literal(node.expression)
+        if not isinstance(pattern, str) or (dialect == "tsql" and "[" in pattern):
+            raise ValueError("like_pattern_outside_profile")
+        if type(node) is exp.ILike and dialect == "tsql":
+            raise ValueError("ilike_not_native_tsql")
+        if any(
+            v for k, v in node.args.items() if k not in ("this", "expression", "negate")
+        ):
+            raise ValueError("like_modifier_not_admitted")
+        cls = ILike if type(node) is exp.ILike or text_profile == "ascii_ci" else Like
+        match = cls(column(node.this), pattern, escape)
+        return Not(match) if node.args.get("negate") else match
+    if type(node) is exp.Boolean:
+        return Constant(bool(node.this))
+    if type(node) is exp.Null:
+        return Constant(None)
+    raise ValueError(type(node).__name__)
 
 
 def _comparison_op_symbol(node: exp.Expression) -> str:
@@ -182,6 +330,7 @@ def parse_sql(
     name: str = "extracted_shape",
     security_cols: Iterable[str] = (),
     allow_extremum: bool = False,
+    text_profile: str | None = None,
 ) -> ExtractorResult:
     if not sql or not isinstance(sql, str) or not sql.strip():
         return ExtractorResult(False, reason="EmptyStatement")
@@ -288,9 +437,31 @@ def parse_sql(
     agg_fn: AggFn | None = None
     agg_col: str | None = None
     projection_cols: list[str] = []
+    aggregate_filter: AggregateFilter | None = None
 
     for expr in stmt.expressions:
         target = expr.this if type(expr) is exp.Alias else expr
+        filter_pred: Predicate | None = None
+        if type(target) is exp.Filter:
+            if dialect == "tsql":
+                return ExtractorResult(False, reason="filter_not_native_tsql")
+            clause = target.expression
+            if type(clause) is not exp.Where:
+                return ExtractorResult(False, reason="filter_not_where")
+            try:
+                filter_pred = Predicate(
+                    expression=_parse_predicate(
+                        clause.this,
+                        resolve_column,
+                        dialect=dialect,
+                        text_profile=text_profile,
+                    )
+                )
+            except (ValueError, TypeError) as exc:
+                return ExtractorResult(False, reason=str(exc))
+            target = target.this
+            if type(target) not in (exp.Sum, exp.Count, exp.Avg):
+                return ExtractorResult(False, reason="filter_aggregate_not_admitted")
 
         if type(target) is exp.Star or (
             type(target) is exp.Column and type(target.this) is exp.Star
@@ -322,7 +493,73 @@ def parse_sql(
                 return ExtractorResult(False, reason="AggregateArguments")
 
             inner = target.this
-            if type(target) is exp.Count and type(inner) is exp.Star:
+            conditional_literal = False
+            conditional_value: Any = None
+            if type(inner) is exp.Case:
+                arms = inner.args.get("ifs") or []
+                default = inner.args.get("default")
+                if (
+                    filter_pred is not None
+                    or inner.this is not None
+                    or len(arms) != 1
+                    or type(arms[0]) is not exp.If
+                ):
+                    return ExtractorResult(
+                        False, reason="conditional_aggregate_not_admitted"
+                    )
+                arm = arms[0]
+                try:
+                    condition = Predicate(
+                        expression=_parse_predicate(
+                            arm.this,
+                            resolve_column,
+                            dialect=dialect,
+                            text_profile=text_profile,
+                        )
+                    )
+                except (ValueError, TypeError) as exc:
+                    return ExtractorResult(False, reason=str(exc))
+                then = arm.args.get("true")
+                if type(target) is exp.Sum:
+                    ok, zero, _ = _extract_literal_value(default)
+                    if not ok or type(zero) is not int or zero != 0:
+                        return ExtractorResult(
+                            False, reason="sum_case_requires_else_zero"
+                        )
+                    if type(then) is not exp.Column:
+                        ok, conditional_value, _ = _extract_literal_value(then)
+                        if not ok or type(conditional_value) not in (int, Decimal):
+                            return ExtractorResult(
+                                False, reason="case_value_not_exact_numeric"
+                            )
+                        conditional_literal = True
+                elif type(target) is exp.Count:
+                    ok, one, _ = _extract_literal_value(then)
+                    if (
+                        not ok
+                        or type(one) is not int
+                        or one != 1
+                        or (default is not None and type(default) is not exp.Null)
+                    ):
+                        return ExtractorResult(
+                            False, reason="count_case_requires_one_and_null"
+                        )
+                    conditional_literal, conditional_value = True, 1
+                else:
+                    return ExtractorResult(
+                        False, reason="conditional_aggregate_not_admitted"
+                    )
+                aggregate_filter = AggregateFilter(
+                    condition,
+                    conditional_literal,
+                    conditional_value,
+                    type(target) is exp.Sum,
+                )
+                inner = then
+            if conditional_literal:
+                agg_fn = "sum" if type(target) is exp.Sum else "count"
+                agg_col = None
+            elif type(target) is exp.Count and type(inner) is exp.Star:
                 agg_fn = "count_star"
                 agg_col = None
             elif type(inner) is exp.Column:
@@ -347,6 +584,13 @@ def parse_sql(
                 )
         else:
             return ExtractorResult(False, reason=type(target).__name__)
+        if filter_pred is not None:
+            is_star = agg_fn == "count_star"
+            aggregate_filter = AggregateFilter(
+                filter_pred, is_star, 1 if is_star else None
+            )
+            if is_star:
+                agg_fn = "count"
 
     group_cols_list: list[str] = []
     group_node = stmt.args.get("group")
@@ -370,53 +614,22 @@ def parse_sql(
     if agg_fn is not None and not (set(projection_cols) <= set(group_cols_list)):
         return ExtractorResult(False, reason="UngroupedProjectionInAggregate")
 
-    pred_terms: list[tuple[str, str, Any]] = []
     where_node = stmt.args.get("where")
-    if where_node is not None:
-
-        def parse_where_expr(w_expr: Any) -> tuple[bool, str]:
-            while type(w_expr) is exp.Paren:
-                w_expr = w_expr.this
-            if type(w_expr) is exp.And:
-                ok_l, err_l = parse_where_expr(w_expr.left)
-                if not ok_l:
-                    return False, err_l
-                return parse_where_expr(w_expr.right)
-            if isinstance(w_expr, COMPARISON_NODE_TYPES):
-                left = w_expr.left
-                right = w_expr.right
-                while type(left) is exp.Paren:
-                    left = left.this
-                while type(right) is exp.Paren:
-                    right = right.this
-                op_sym = _comparison_op_symbol(w_expr)
-
-                if type(left) is exp.Column:
-                    ok_c, c_name, err_c = resolve_column(left)
-                    if not ok_c:
-                        return False, err_c
-                    ok_lit, lit_val, err_lit = _extract_literal_value(right)
-                    if not ok_lit:
-                        return False, err_lit
-                    pred_terms.append((c_name, op_sym, lit_val))
-                    return True, ""
-                if type(right) is exp.Column:
-                    ok_c, c_name, err_c = resolve_column(right)
-                    if not ok_c:
-                        return False, err_c
-                    ok_lit, lit_val, err_lit = _extract_literal_value(left)
-                    if not ok_lit:
-                        return False, err_lit
-                    pred_terms.append((c_name, FLIP_OP[op_sym], lit_val))
-                    return True, ""
-                return False, "NonColumnComparison"
-            return False, type(w_expr).__name__
-
-        ok_w, err_w = parse_where_expr(where_node.this)
-        if not ok_w:
-            return ExtractorResult(False, reason=err_w)
-
-    pred = Predicate(terms=tuple(pred_terms))
+    try:
+        pred = (
+            Predicate(
+                expression=_parse_predicate(
+                    where_node.this,
+                    resolve_column,
+                    dialect=dialect,
+                    text_profile=text_profile,
+                )
+            )
+            if where_node is not None
+            else Predicate()
+        )
+    except (ValueError, TypeError) as exc:
+        return ExtractorResult(False, reason=str(exc))
     is_extremum = agg_fn in ("min", "max")
     supported = (not is_extremum) or bool(allow_extremum)
     reason = (
@@ -430,6 +643,7 @@ def parse_sql(
         agg_col=agg_col,
         group_cols=tuple(group_cols_list),
         predicate=pred,
+        aggregate_filter=aggregate_filter,
         projection_cols=frozenset(projection_cols),
         security_cols=frozenset(str(c).lower() for c in security_cols),
         name=name,
@@ -440,7 +654,7 @@ def parse_sql(
     return ExtractorResult(
         is_supported=supported,
         relation=shape.relation,
-        predicate_cols=set(pred.columns),
+        predicate_cols=set(shape.predicate_cols),
         aggregate_cols={agg_col} if agg_col is not None else set(),
         group_cols=set(group_cols_list),
         projection_cols=set(projection_cols),

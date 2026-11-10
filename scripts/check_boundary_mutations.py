@@ -1,4 +1,4 @@
-"""Bounded mutation campaign for publication/recovery regressions.
+"""Bounded mutation campaign for publication/recovery and SQL regressions.
 
 This is a named, curated campaign, not a whole-project mutation score. A mutant
 counts as killed only by a test assertion/error-free pytest run with exit 1;
@@ -71,6 +71,43 @@ MUTANTS = [
         'if cache_state.get("type") != type(target_cache).__name__:',
         "if False:",
     ),
+    (
+        "sql-not-loses-unknown",
+        "predicates.py",
+        "return None if value is None else not value",
+        "return not value",
+    ),
+    (
+        "sql-or-becomes-and",
+        "predicates.py",
+        "return sql_or(self.left.evaluate(row), self.right.evaluate(row))",
+        "return sql_and(self.left.evaluate(row), self.right.evaluate(row))",
+    ),
+    (
+        "sql-dependency-dropped",
+        "predicates.py",
+        "return self.left.columns | self.right.columns",
+        "return self.left.columns",
+    ),
+    (
+        "aggregate-filter-becomes-where",
+        "smplcache.py",
+        "matches = shape.predicate.matches(row)",
+        "matches = shape.predicate.matches(row) and (shape.aggregate_filter is None or shape.aggregate_filter.predicate.matches(row))",
+    ),
+    (
+        "case-zero-becomes-null",
+        "predicates.py",
+        "return 0 if self.else_zero else None",
+        "return None",
+    ),
+    ("like-profile-not-checked", "predicates.py", "not value.isascii()", "False"),
+    (
+        "is-not-null-negation-lost",
+        "extractor.py",
+        '(IsNotNull if node.args.get("negate") else IsNull)',
+        "IsNull",
+    ),
 ]
 
 
@@ -90,6 +127,13 @@ def main() -> int:
                 ROOT / "tests/test_review_publication.py",
                 sandbox / "test_review_publication.py",
             )
+            (sandbox / "tests").mkdir()
+            (sandbox / "tests" / "__init__.py").touch()
+            for test_file in ("oracle.py", "test_predicate_expansion.py"):
+                shutil.copyfile(
+                    ROOT / "tests" / test_file, sandbox / "tests" / test_file
+                )
+            shutil.copytree(ROOT / "tests" / "corpus", sandbox / "tests" / "corpus")
             if filename:
                 source = sandbox / "smplcache" / filename
                 original = source.read_text(encoding="utf-8")
@@ -113,6 +157,9 @@ def main() -> int:
                         "--tb=short",
                         f"--junitxml={report}",
                         "test_review_publication.py",
+                        "tests/test_predicate_expansion.py",
+                        "-k",
+                        "not operator_stream",
                     ],
                     cwd=sandbox,
                     env=env,
@@ -157,7 +204,7 @@ def main() -> int:
             if name == "baseline" and row["status"] != "pass":
                 break
     evidence = {
-        "scope": "curated publication/recovery boundaries only",
+        "scope": "curated publication/recovery and SQL boundaries only; property streams run separately",
         "source_sha256": {
             p: hashlib.sha256((ROOT / "smplcache" / p).read_bytes()).hexdigest()
             for p in sorted({m[1] for m in MUTANTS})

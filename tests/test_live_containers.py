@@ -74,6 +74,91 @@ REQUIRE_LIVE = os.environ.get("REQUIRE_LIVE_DB_TESTS", "0") == "1"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.mark.parametrize("dialect", ["postgres", "tsql"])
+def test_live_row_local_predicates_and_conditional_aggregates(dialect: str) -> None:
+    """Native dialect evidence under explicitly selected text collations."""
+    from tests.test_predicate_expansion import FILTERS, AGGREGATES
+
+    if dialect == "postgres":
+        host = os.environ.get("PGHOST", "127.0.0.1")
+        port = int(os.environ.get("PGPORT", "5432"))
+        if not _check_tcp(host, port):
+            _skip_or_fail("PostgreSQL unavailable for row-local native oracle")
+        import psycopg
+
+        conn: Any = psycopg.connect(
+            host=host,
+            port=port,
+            user=os.environ.get("PGUSER", "postgres"),
+            password=os.environ.get("PGPASSWORD", "postgres"),
+            dbname=os.environ.get("PGDATABASE", "postgres"),
+            autocommit=True,
+        )
+        text_type = 'TEXT COLLATE "C"'
+    else:
+        host = os.environ.get("MSSQL_HOST", "127.0.0.1")
+        port = int(os.environ.get("MSSQL_PORT", "1433"))
+        if not _check_tcp(host, port):
+            _skip_or_fail("SQL Server unavailable for row-local native oracle")
+        import pymssql
+
+        conn = pymssql.connect(
+            server=host,
+            port=str(port),
+            user=os.environ.get("MSSQL_USER", "sa"),
+            password=os.environ.get("MSSQL_SA_PASSWORD", "SmplCache!StrongPass2026"),
+            database="tempdb",
+            autocommit=True,
+        )
+        text_type = "NVARCHAR(64) COLLATE Latin1_General_100_BIN2"
+    table = "smpl_phase1_native"
+    rows = [
+        dict(g="east", x=1, y=None, txt="a_b", amount=4),
+        dict(g="west", x=None, y=3, txt=None, amount=None),
+        dict(g="east", x=0, y=2, txt="ABC", amount=-2),
+        dict(g="west", x=3, y=1, txt="a_ ", amount=0),
+    ]
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {table}")
+            cur.execute(
+                f"CREATE TABLE {table} (g VARCHAR(16), x INT, y INT, txt {text_type}, amount DECIMAL(18,4))"
+            )
+            for row in rows:
+                cur.execute(
+                    f"INSERT INTO {table} (g,x,y,txt,amount) VALUES (%s,%s,%s,%s,%s)",
+                    tuple(row[k] for k in ("g", "x", "y", "txt", "amount")),
+                )
+            queries = [
+                f"SELECT g, SUM(amount) FROM {table} WHERE {pred} GROUP BY g"
+                for key, pred in FILTERS.items()
+                if dialect == "postgres" or key not in ("ilike", "boolean", "unknown")
+            ]
+            queries += [
+                f"SELECT g, {agg} FROM {table} GROUP BY g"
+                for key, agg in AGGREGATES.items()
+                if dialect == "postgres" or not key.endswith("filter")
+            ]
+            for sql in queries:
+                parsed = parse_sql(sql, dialect=dialect, text_profile="ascii_binary")
+                assert parsed.is_supported, (sql, parsed.reason)
+                assert parsed.shape is not None
+                cur.execute(sql)
+                expected = {
+                    group: None if value is None else Decimal(value)
+                    for group, value in cur.fetchall()
+                }
+                assert (
+                    AggregateCache.from_rows(parsed.shape, rows).values == expected
+                ), sql
+    finally:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"DROP TABLE IF EXISTS {table}")
+        finally:
+            conn.close()
+
+
 def _check_tcp(host: str, port: int, timeout: float = 1.5) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):

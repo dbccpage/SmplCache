@@ -309,16 +309,16 @@ def get_rejected_sql_examples() -> list[dict[str, Any]]:
             ),
         },
         {
-            "id": "or_disjunction",
-            "label": "Disjunctive WHERE predicate (OR)",
+            "id": "volatile_predicate",
+            "label": "Volatile expression inside a WHERE predicate",
             "parser": "parse_sql",
             "sql": (
                 "SELECT region, SUM(amount_cents) FROM orders "
-                "WHERE status = 'paid' OR status = 'settled' GROUP BY region"
+                "WHERE status = 'paid' OR random() > 0.5 GROUP BY region"
             ),
             "explanation": (
-                "The v1 predicate allowlist admits conjunctions (AND) of column-literal "
-                "comparisons and rejects OR trees."
+                "Row-local OR is supported. A volatile function has no stable "
+                "before/after contribution and remains outside the admitted fragment."
             ),
         },
         {

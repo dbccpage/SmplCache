@@ -101,3 +101,38 @@ Because smplcache sees both query shapes and CDC invalidation streams, it can ma
 > "Your cache is being destroyed by `orders.status`.\n> This column participates in:\n> - Recent Orders\n> - Revenue Dashboard\n> - Fulfillment Queue\n> \n> **Recommendation**: Split the frequently-changing `status` into a narrow relation or materialize status-specific shapes to improve global cache stability."
 
 This shifts smplcache from a proxy into an automated Workload Advisor.
+
+
+## Phase 1: executable row-local boundaries
+
+The earlier product descriptions are not a complete implementation contract.
+Use `sql_coverage.md` and `row_local_predicates.md` for tested admission scope.
+
+| Reason | Boundary |
+| --- | --- |
+| `old_image_incomplete` | An extended predicate/aggregate filter may be affected and its before image lacks required predicate columns; invalidate. |
+| `invalid_evidence_type` | Existing runtime refusal also covers floats/non-finite numbers, incompatible types and LIKE evidence outside the declared ASCII profile. |
+| `text_collation_unverified` | No explicit supported LIKE text profile was supplied; extraction refuses. |
+| `like_pattern_outside_profile` | Unverified pattern/type, including SQL Server bracket classes; extraction refuses. |
+| `cast_semantics_unverified` | A cast is outside bounded integer-literal casts or overflows its target. |
+| `conditional_aggregate_not_admitted` | The aggregate/CASE combination is outside the proved local-contribution fragment. |
+| `sum_case_requires_else_zero` | SUM CASE must have exactly the admitted zero fallback. |
+| `count_case_requires_one_and_null` | COUNT CASE must contribute one or NULL. |
+| `case_value_not_exact_numeric` | A SUM CASE literal is not an admitted exact number. |
+| `filter_not_native_tsql` / `ilike_not_native_tsql` | Syntax is not claimed as native SQL Server SQL. |
+| `filter_not_where` / `filter_aggregate_not_admitted` | FILTER clause/aggregate is outside admission. |
+| `in_subquery_not_admitted` / `between_symmetric_not_admitted` | These require semantics outside the row-local fragment. |
+| `predicate_operand_not_column` / `is_operand_not_null` | An expression operand is outside the admitted shape. |
+| `escape_operand_not_like` / `like_modifier_not_admitted` | Unverified pattern syntax is refused. |
+
+Other pre-existing parser/node rejection reasons remain in force. Source schema,
+collation and coercion contracts must be established separately from AST admission.
+
+
+Review corrections to the phase-1 boundary:
+
+- `substrate_decimal_not_exactly_representable`: cold-source seeding or a write
+  is refused before a Decimal is rounded by the configured backend storage type.
+  This is an adapter exception, not a new SQL DecisionKind.
+- Failed filtered-extremum reconstruction clears readable state and latches
+  `is_invalidated`; it cannot expose a partially rebuilt cache as valid.

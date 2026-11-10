@@ -113,16 +113,20 @@ class PostgresSource:
                 "inherited_table_origin_required",
             )
             cols = conn.execute(
-                "SELECT a.attname, t.typname, a.atttypmod, a.attnotnull, a.attgenerated, coalesce(c.collname, '') FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid LEFT JOIN pg_collation c ON c.oid=a.attcollation WHERE a.attrelid=%s AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum",
+                "SELECT a.attname, t.typname, a.atttypmod, a.attnotnull, a.attgenerated, coalesce(c.collname, ''), a.attnum, t.oid::bigint FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid LEFT JOIN pg_collation c ON c.oid=a.attcollation WHERE a.attrelid=%s AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum",
                 (row[0],),
             ).fetchall()
             require(bool(cols), "source_columns_required")
-            for name, typ, _, _, generated, collation in cols:
+            for name, typ, _, _, generated, collation, _, type_oid in cols:
                 require(
                     bool(re.fullmatch(r"[a-z_][a-z0-9_]*", name)),
                     "source_column_identifier_unverified",
                 )
                 require(not generated, "generated_column_origin_required")
+                require(
+                    type_oid in (16, 20, 21, 23, 25, 1043, 1700),
+                    "source_type_identity_unverified",
+                )
                 require(
                     typ
                     in ("int2", "int4", "int8", "numeric", "bool", "text", "varchar"),

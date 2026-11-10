@@ -272,6 +272,7 @@ def test_production_native_dml_effects(operation):
     [
         "truncate",
         "schema_change",
+        "drop_readd_column",
         "partition",
         "inheritance",
         "rls",
@@ -285,6 +286,10 @@ def test_production_unobserved_effects_gate_reads(operation):
             s["conn"].execute(f"TRUNCATE {table}")
         elif operation == "schema_change":
             s["conn"].execute(f"ALTER TABLE {table} ADD COLUMN extra INTEGER")
+        elif operation == "drop_readd_column":
+            with s["conn"].transaction():
+                s["conn"].execute(f"ALTER TABLE {table} DROP COLUMN amount")
+                s["conn"].execute(f"ALTER TABLE {table} ADD COLUMN amount NUMERIC")
         elif operation == "partition":
             s["conn"].execute(
                 f'CREATE TABLE "{s["schema"]}".parent (LIKE {table} INCLUDING ALL) PARTITION BY RANGE(id)'
@@ -526,6 +531,18 @@ def test_production_native_exported_snapshot_alignment_and_fencing():
             s["client"].delete(mirror.prefix + "current")
 
 
+def test_production_native_external_slot_advance_gates_reads():
+    with native() as s:
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+73')
+        s["conn"].execute(
+            "SELECT pg_replication_slot_advance(%s, pg_current_wal_lsn())", (s["slot"],)
+        )
+        assert not s["reader"].read("tenant-1", grant(s)).hit
+        with pytest.raises(ProductionError, match="source_offset_gap"):
+            s["worker"].poll()
+        assert s["authority"].view()[0]["status"] == "blocked"
+
+
 def test_production_redis_cluster_failover_and_stale_copy():
     import redis
 
@@ -551,6 +568,16 @@ def test_production_redis_cluster_failover_and_stale_copy():
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             try:
+                if replica.execute_command("ROLE")[0] != b"master":
+                    time.sleep(0.1)
+                    continue
+                owners = control.execute_command("CLUSTER", "SLOTS")
+                if not any(
+                    record[0] <= slot <= record[1] and record[2][1] == port
+                    for record in owners
+                ):
+                    time.sleep(0.1)
+                    continue
                 s["publisher"].recover()
                 if s["reader"].read("tenant-1", grant(s)).hit:
                     break
@@ -563,7 +590,16 @@ def test_production_redis_cluster_failover_and_stale_copy():
         assert not s["reader"].read("tenant-1", grant(s)).hit
         s["publisher"].recover()
         assert_oracle(s)
-        assert len(s["client"].keys(mirror.prefix + "*")) == 1
+        with redis.RedisCluster(
+            host="127.0.0.1", port=7000, socket_timeout=3
+        ) as topology:
+            # KEYS defaults to a single node. Check the logical key union across
+            # primaries and replicas after a confirmed promotion instead.
+            assert set(
+                topology.keys(
+                    mirror.prefix + "*", target_nodes=redis.RedisCluster.ALL_NODES
+                )
+            ) == {key.encode()}
         control.close()
         replica.close()
 

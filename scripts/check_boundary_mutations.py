@@ -21,6 +21,42 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 MUTANTS = [
     (
+        "window-old-partition-ignored",
+        "windows.py",
+        "images = [r for r in (old, new) if r]",
+        "images = [r for r in (new,) if r] or [old]",
+    ),
+    (
+        "window-other-partitions-evicted",
+        "windows.py",
+        "if affected is None or atom in affected:",
+        "if True:",
+    ),
+    (
+        "window-stale-reread-accepted",
+        "windows.py",
+        "self._epoch += 1\n                self._loads.clear()\n                self._load_parts.clear()",
+        "pass",
+    ),
+    (
+        "window-failed-owner-readable",
+        "windows.py",
+        "if self._failed:",
+        "if False:",
+    ),
+    (
+        "window-partition-evidence-preserved",
+        "windows.py",
+        'Decision.invalidate("window_partition_evidence_missing", cert)',
+        'Decision.preserve("window_partition_evidence_missing", cert)',
+    ),
+    (
+        "recursive-reread-preserved",
+        "recursion.py",
+        'Decision.invalidate("recursive_cte_reread", cert)',
+        'Decision.preserve("recursive_cte_reread", cert)',
+    ),
+    (
         "membership-empty-left-predicate-unchecked",
         "join.py",
         "membership_predicate.matches(row)",
@@ -303,6 +339,7 @@ def main() -> int:
                 "test_membership.py",
                 "test_setops.py",
                 "test_relational_integration.py",
+                "test_windows_recursion.py",
             ):
                 shutil.copyfile(
                     ROOT / "tests" / test_file, sandbox / "tests" / test_file
@@ -339,6 +376,7 @@ def main() -> int:
                         "tests/test_membership.py",
                         "tests/test_setops.py",
                         "tests/test_relational_integration.py",
+                        "tests/test_windows_recursion.py",
                         "-k",
                         "not operator_stream and not context_partition_stream and not stream_oracle and not near_cancellation",
                     ],

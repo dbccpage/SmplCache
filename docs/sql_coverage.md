@@ -35,7 +35,8 @@ and the bounded SQLite oracle are different evidence.
 | IN/EXISTS and NOT IN/NOT EXISTS subqueries | separate join extractor | yes | exact witness counts | missing anti-state reread | one membership conjunct; complete unshared state; no context/composite correlation | `tests/test_membership.py::test_membership_stream_oracle` (9 × 1,000) |
 | UNION ALL / UNION / INTERSECT / EXCEPT | separate set extractor | yes | signed branch counts | missing evidence reread | two projection/filter branches; declared common types; no nested operators or ALL intersection/difference | `tests/test_setops.py::test_setop_stream_oracle` (8 × 1,000); `tests/test_setops.py::test_setop_near_cancellation_oracle` (4 × 1,000) |
 | Other subqueries / relational compositions | no | no | no | no | rejected at extraction | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
-| Windows / recursive CTEs | no | no | no | no | rejected at extraction | `tests/regressions/test_fail_open_rows.py::test_must_reject_corpus` |
+| Partitioned windows | separate window extractor | unaffected partitions | no | affected partitions reread | single table, same projected partition columns, dedicated owner; no context or general frames | `tests/test_windows_recursion.py::test_window_partition_stream_oracle` (9 × 1,000) |
+| Recursive CTEs | separate bounded read-only extractor | no | no | always reread | one anchor/recursive UNION ALL; no incremental recursion or termination claim | `tests/test_windows_recursion.py::test_recursive_original_sql_reread_oracle` |
 | INSERT/UPDATE/DELETE CDC | event adapters | yes | admitted query fragment | incomplete evidence reread | not arbitrary DML/trigger/transaction compatibility | `tests/test_oracle_props.py::test_evidence_necessity` |
 | TRUNCATE/schema change/unknown operation | event adapters | unrelated relations only | no | affected result reread | no repair claim | `tests/test_cdc_store_integration.py` |
 
@@ -77,3 +78,9 @@ Phase 4: [relational profiles, arithmetic and recovery limits](relational_rewrit
 The operator campaigns total 24,000 generated examples, plus deterministic
 admission, recovery, owner and mutation cases. The ordinary single-table API
 still refuses membership/set SQL; use the explicitly typed runtimes above.
+
+Phase 5: [window ownership, reread fences and recursive boundaries](windows_and_recursion.md).
+The 9,000 generated window examples check retained partitions against original
+SQL. They introduce no repair rule. The ordinary aggregate extractor keeps its
+window rejection; the original SQL is also retained verbatim as a positive fixture
+for the explicitly separate window extractor.

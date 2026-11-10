@@ -1,6 +1,19 @@
 # License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
 # Copyright: Copyright 2026 Jeremy Carroll
 from smplcache.topk import TopKCache
+from smplcache.windows import (
+    WindowShape,
+    WindowExtractorResult,
+    WindowPartitionedCache,
+    WindowLoadTicket,
+    parse_window_sql,
+    window_affected_partitions,
+)
+from smplcache.recursion import (
+    RecursiveShape,
+    RecursiveExtractorResult,
+    parse_recursive_sql,
+)
 from smplcache.membership import MembershipSpec
 from smplcache.setops import (
     SetBranch,
@@ -150,6 +163,15 @@ from smplcache.store_adapter import (
 from smplcache.substrate import ColdRebuildAdapter, ColdRebuildSubstrate, HAS_DUCKDB
 
 __all__ = [
+    "WindowShape",
+    "WindowExtractorResult",
+    "WindowPartitionedCache",
+    "WindowLoadTicket",
+    "parse_window_sql",
+    "window_affected_partitions",
+    "RecursiveShape",
+    "RecursiveExtractorResult",
+    "parse_recursive_sql",
     "MembershipSpec",
     "SetBranch",
     "SetOperationShape",

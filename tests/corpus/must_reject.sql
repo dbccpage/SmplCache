@@ -17,7 +17,7 @@ SELECT customer_id FROM orders WHERE status = 'paid' OR random() = 1
 SELECT customer_id FROM orders WHERE NOT random() = 1
 SELECT customer_id FROM orders WHERE status IN (SELECT status FROM other)
 SELECT customer_id FROM orders WHERE status IS TRUE
-SELECT customer_id, SUM(amount) OVER (PARTITION BY customer_id) FROM orders
+SELECT customer_id, SUM(amount) OVER (PARTITION BY customer_id + 1) FROM orders
 SELECT customer_id FROM orders WHERE amount > (SELECT AVG(amount) FROM orders)
 SELECT customer_id FROM (SELECT customer_id FROM orders) sub
 WITH paid AS (SELECT customer_id, SUM(amount) AS amount FROM orders GROUP BY customer_id) SELECT customer_id, SUM(amount) FROM paid GROUP BY customer_id
@@ -48,3 +48,12 @@ SELECT COUNT(*) FROM orders o WHERE EXISTS (SELECT random() FROM witnesses w)
 SELECT x FROM a UNION SELECT x FROM b ORDER BY x
 SELECT x FROM a INTERSECT ALL SELECT x FROM b
 SELECT x FROM a EXCEPT ALL SELECT x FROM b
+SELECT g, SUM(random()) OVER (PARTITION BY g) FROM orders
+SELECT g, ROW_NUMBER() OVER (PARTITION BY g) FROM orders
+SELECT g, RANK() OVER (PARTITION BY g) FROM orders
+SELECT g, DENSE_RANK() OVER (PARTITION BY g) FROM orders
+SELECT g, SUM(x) OVER (PARTITION BY g ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM orders
+WITH RECURSIVE r(id) AS (DELETE FROM orders RETURNING id UNION ALL SELECT id FROM r) SELECT id FROM r
+WITH RECURSIVE r(id) AS MATERIALIZED (SELECT id FROM orders UNION ALL SELECT id FROM r) SELECT id FROM r
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+random() FROM r WHERE n<3) SELECT n FROM r
+WITH RECURSIVE r(n) AS (SELECT 3 UNION ALL SELECT n-random() FROM r WHERE n>1) SELECT n FROM r

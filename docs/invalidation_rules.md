@@ -203,3 +203,24 @@ Except `context_column_changed`, the named context boundaries above are admissio
 or application exceptions, not invented additional DecisionKind values. Existing
 `security_column_changed` remains in force. See `tenant_context.md` for the
 trusted caller, source identity and recovery obligations.
+
+## Phase 5: partition invalidation and recursion
+
+| Reason / exception | Boundary |
+| --- | --- |
+| `window_partition_changed` | Old and new partitions are invalidated; unaffected registered partitions receive PRESERVE/`window_other_partition`. |
+| `window_partition_evidence_missing` | Missing, explicitly incomplete or unavailable partition images invalidate every registered partition. |
+| `window_partition_type_unverified` | A partition key is outside the exact numeric/declared ASCII text domain; invalidate all. |
+| `window_global_change` | Schema change, truncate, transaction violation or other non-row operation invalidates all. |
+| `recursive_cte_reread` | Every event on an admitted recursive shape requires a source reread. No repair or termination claim. |
+| `window_stale_or_foreign_load` | Reread ticket is outdated, already consumed, superseded or belongs to another owner. |
+| `window_result_partition_mismatch` / `window_result_value_not_admitted` | Refuse malformed, cross-partition or inexact loaded results before publication. |
+| `window_event_identity_required` / `window_conflicting_event` | Event identity cannot support replay custody; stop owner reads. |
+| `window_publication_recovery_required` | Failed publication or invalid event custody latched the owner; a coordinated cold restart is required. |
+
+The `window_*_not_admitted`, `window_*_required`, `recursive_*_not_admitted` and
+`recursive_*_required` extraction reasons identify the bounded syntax described
+in `windows_and_recursion.md`. `window_partition_arity` and
+`window_partition_type_mismatch` refuse invalid caller keys. Existing
+`ambiguous_relation`, `invalid_event_payload` and `security_column_changed` also
+apply. Application/admission exceptions are not extra DecisionKind values.

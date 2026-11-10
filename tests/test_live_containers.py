@@ -3755,3 +3755,133 @@ def test_live_cte_membership_and_set_streams(dialect: str) -> None:
                     cur.execute(f"DROP TABLE IF EXISTS {rel}")
         finally:
             conn.close()
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "tsql"])
+def test_live_window_partition_invalidation_and_recursive_reread(dialect: str) -> None:
+    from collections import Counter
+    from smplcache import WindowPartitionedCache, parse_window_sql, parse_recursive_sql
+
+    if dialect == "postgres":
+        host, port = os.environ.get("PGHOST", "127.0.0.1"), int(
+            os.environ.get("PGPORT", "5432")
+        )
+        if not _check_tcp(host, port):
+            _skip_or_fail("PostgreSQL unavailable for window native oracle")
+        import psycopg
+
+        conn: Any = psycopg.connect(
+            host=host,
+            port=port,
+            user=os.environ.get("PGUSER", "postgres"),
+            password=os.environ.get("PGPASSWORD", "postgres"),
+            dbname=os.environ.get("PGDATABASE", "postgres"),
+            autocommit=True,
+        )
+    else:
+        host, port = os.environ.get("MSSQL_HOST", "127.0.0.1"), int(
+            os.environ.get("MSSQL_PORT", "1433")
+        )
+        if not _check_tcp(host, port):
+            _skip_or_fail("SQL Server unavailable for window native oracle")
+        import pymssql
+
+        conn = pymssql.connect(
+            server=host,
+            port=str(port),
+            user=os.environ.get("MSSQL_USER", "sa"),
+            password=os.environ.get("MSSQL_SA_PASSWORD", "SmplCache!StrongPass2026"),
+            database="tempdb",
+            autocommit=True,
+        )
+    table = "smpl_phase5_windows"
+    rows = {
+        1: dict(id=1, g=1, x=Decimal("1.1250"), parent=None),
+        2: dict(id=2, g=1, x=Decimal("2.2500"), parent=1),
+        3: dict(id=3, g=2, x=None, parent=2),
+    }
+    cols = ("id", "g", "x", "parent")
+    sqls = [
+        f"SELECT g,id,{fn} OVER (PARTITION BY g{order}) AS value FROM {table}"
+        for fn, order in [
+            ("SUM(x)", ""),
+            ("COUNT(x)", ""),
+            ("ROW_NUMBER()", " ORDER BY id"),
+            ("RANK()", " ORDER BY x"),
+            ("DENSE_RANK()", " ORDER BY x"),
+            ("SUM(x)", " ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW"),
+        ]
+    ]
+    owners = [
+        WindowPartitionedCache(
+            parse_window_sql(sql, dialect=dialect, unique_key=["id"]).shape
+        )
+        for sql in sqls
+    ]
+    recursive = f"WITH {'RECURSIVE ' if dialect == 'postgres' else ''}walk(id) AS (SELECT id FROM {table} WHERE parent IS NULL UNION ALL SELECT n.id FROM {table} n JOIN walk w ON n.parent=w.id) SELECT id FROM walk"
+    recursive_shape = parse_recursive_sql(recursive, dialect=dialect).shape
+    assert recursive_shape is not None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {table}")
+            cur.execute(
+                f"CREATE TABLE {table} (id INT PRIMARY KEY,g INT,x DECIMAL(18,4),parent INT)"
+            )
+            for row in rows.values():
+                cur.execute(
+                    f"INSERT INTO {table} VALUES (%s,%s,%s,%s)",
+                    tuple(row[c] for c in cols),
+                )
+            groups = [None, 1, 2]
+
+            def check_and_load():
+                for owner, sql in zip(owners, sqls):
+                    cur.execute(sql)
+                    fetched = [tuple(r) for r in cur.fetchall()]
+                    for group in groups:
+                        expected = [r for r in fetched if r[0] == group]
+                        current = owner.get((group,))
+                        if current is None:
+                            owner.finish_load(owner.begin_load((group,)), expected)
+                        else:
+                            assert Counter(current) == Counter(expected)
+                        assert Counter(owner.get((group,))) == Counter(expected)
+
+            check_and_load()
+            cur.execute(recursive)
+            assert {r[0] for r in cur.fetchall()} == {1, 2, 3}
+            for index, (pk, new) in enumerate(
+                [
+                    (2, dict(rows[2], g=2, x=Decimal("5.5000"))),
+                    (4, dict(id=4, g=None, x=Decimal("-0.1250"), parent=1)),
+                    (2, None),
+                ]
+            ):
+                old = rows.pop(pk, {})
+                cur.execute(f"DELETE FROM {table} WHERE id=%s", (pk,))
+                if new:
+                    rows[pk] = new
+                    cur.execute(
+                        f"INSERT INTO {table} VALUES (%s,%s,%s,%s)",
+                        tuple(new[c] for c in cols),
+                    )
+                event = WriteEvent(
+                    table, old=old, new=new or {}, event_id=f"phase5-{index}"
+                )
+                for owner in owners:
+                    decisions = owner.apply(event)
+                    assert all(
+                        d.kind != DecisionKind.REPAIR for d in decisions.values()
+                    )
+                    for group in {r["g"] for r in (old, new) if r}:
+                        assert owner.get((group,)) is None
+                assert recursive_shape.certify(event).reason == "recursive_cte_reread"
+                check_and_load()
+            cur.execute(recursive)
+            assert {r[0] for r in cur.fetchall()} == {1, 4}
+    finally:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"DROP TABLE IF EXISTS {table}")
+        finally:
+            conn.close()

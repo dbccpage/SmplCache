@@ -1069,12 +1069,16 @@ class ColdRebuildSubstrate:
             manager.cache._from_rows = False
         with self.consistent_snapshot():
             tables = {
-                rel: self.fetch_table_rows(
-                    rel,
-                    preserve_types=membership,
-                    typed_columns=manager.shape.table_required_evidence(
-                        rel, manager.aux_state.pk_col_for(rel)
-                    ),
+                rel: (
+                    self.fetch_table_rows(
+                        rel,
+                        preserve_types=True,
+                        typed_columns=manager.shape.table_required_evidence(
+                            rel, manager.aux_state.pk_col_for(rel)
+                        ),
+                    )
+                    if membership
+                    else self.fetch_table_rows(rel)
                 )
                 for rel in manager.shape.relations()
             }

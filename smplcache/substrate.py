@@ -240,9 +240,16 @@ class ColdRebuildSubstrate:
         # and from any other connection through ``PRAGMA data_version``, and
         # revokes exact-decimal SUM eligibility everywhere, for good: the lost
         # source types cannot be recovered, only refused. DuckDB has neither
-        # counter, so there the guarantee covers adapter writes only.
+        # counter, so there the audit compares per-table row counts: direct
+        # inserts and deletes are caught, an in-place UPDATE of an existing
+        # row is not (document, do not rely on it).
         self._observed_changes: int = 0
         self._observed_data_version: int | None = None
+        self._observed_row_counts: dict[str, int] = {}
+        # Integer-affinity columns whose source types an unobserved write may
+        # have rewritten (``1.0`` and ``'20'`` both become integers). Sticky
+        # until the table is reseeded; refused for SUM, group keys, MIN/MAX.
+        self._table_unverified_cols: dict[str, set[str]] = {}
         self._table_untyped_null_cols: dict[str, set[str]] = {}
         self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
@@ -269,17 +276,42 @@ class ColdRebuildSubstrate:
         """
         self._observed_changes = int(getattr(self.conn, "total_changes", 0) or 0)
         self._observed_data_version = self._data_version()
+        self._observed_row_counts = self._row_counts()
 
-    def _audit_unobserved_writes(self) -> None:
-        """Revoke exact-decimal eligibility if rows changed behind the adapter."""
+    def _row_counts(self) -> dict[str, int]:
+        if self.backend != "duckdb":
+            return {}
+        counts: dict[str, int] = {}
+        for rel in self._table_columns:
+            try:
+                row = self.conn.execute(
+                    f"SELECT COUNT(*) FROM {_quote_ident(rel)}"
+                ).fetchone()
+            except Exception:
+                continue
+            counts[rel] = int(row[0]) if row else 0
+        return counts
+
+    def _unobserved_write_detected(self) -> bool:
+        if self.backend == "duckdb":
+            return self._row_counts() != self._observed_row_counts
         changes = getattr(self.conn, "total_changes", None)
         if self.backend != "sqlite" or changes is None:
-            return
+            return False
         version = self._data_version()
-        if int(changes) == self._observed_changes and (
-            self._observed_data_version is None
-            or version == self._observed_data_version
-        ):
+        return int(changes) != self._observed_changes or (
+            self._observed_data_version is not None
+            and version != self._observed_data_version
+        )
+
+    def _audit_unobserved_writes(self) -> None:
+        """Revoke exactness if rows changed behind the adapter.
+
+        Decimal columns become float-tainted (a REAL or DOUBLE may sit among
+        them), integer columns become unverified (INTEGER affinity or a
+        DECIMAL cast may have rewritten the source value).
+        """
+        if not self._unobserved_write_detected():
             return
         for rel, dec_cols in self._table_decimal_cols.items():
             self._table_float_cols.setdefault(rel, set()).update(dec_cols)
@@ -287,7 +319,22 @@ class ColdRebuildSubstrate:
             for column in dec_cols:
                 kinds.setdefault(column, set()).add("float")
             dec_cols.clear()
+        integer_types = ("INTEGER", "BIGINT")
+        for rel, col_types in self._table_col_types.items():
+            self._table_unverified_cols.setdefault(rel, set()).update(
+                c for c, t in col_types.items() if t in integer_types
+            )
         self._sync_observed_changes()
+
+    def _require_verified_source(self, rel: str, columns: Iterable[str]) -> None:
+        unverified = self._table_unverified_cols.get(normalize_relation(rel), set())
+        for column in columns:
+            if column.lower() in unverified:
+                raise SourceTypeRefused(
+                    "Integer column may have been rewritten by an unobserved "
+                    "write (unobserved_write_unverified_source)",
+                    reason="unobserved_write_unverified_source",
+                )
 
     def _observed_kinds(self, rel: str, column: str) -> set[str]:
         kinds = self._predicate_kinds.get(normalize_relation(rel), {})
@@ -620,6 +667,7 @@ class ColdRebuildSubstrate:
         self._table_float_cols[rel] = float_cols
         self._table_untyped_null_cols[rel] = untyped_null_cols
         self._table_col_types[rel] = col_types
+        self._table_unverified_cols.pop(rel, None)
         self._table_pk_cols[rel] = pk_col.lower()
 
         self.conn.execute(f"DROP TABLE IF EXISTS {q_table}")
@@ -1163,8 +1211,10 @@ class ColdRebuildSubstrate:
             # refuses as non-numeric evidence.
             s_rel = normalize_relation(shape.relation)
             if shape.agg_fn in ("sum", "avg"):
+                self._require_verified_source(s_rel, shape.aggregate_cols)
                 for column in shape.aggregate_cols:
                     self._require_exact_aggregate(s_rel, column)
+            self._require_verified_source(s_rel, shape.group_cols)
             for column in shape.group_cols:
                 self._require_group_kinds(s_rel, column)
         else:
@@ -1677,6 +1727,7 @@ class ColdRebuildSubstrate:
     ) -> SortedMultisetExtremumCache:
         shape = ext_cache.shape
         require_bound(shape)
+        self._audit_unobserved_writes()
         agg_col = (shape.agg_col or "").lower()
         if (
             not agg_col
@@ -1692,6 +1743,7 @@ class ColdRebuildSubstrate:
             return ext_cache
 
         rel = normalize_relation(shape.relation)
+        self._require_verified_source(rel, (agg_col, *shape.group_cols))
         dec_cols = self._table_decimal_cols.get(rel, set())
         float_cols = self._table_float_cols.get(rel, set())
         sql, group_col_keys = self.build_extremum_window_sql(ext_cache)

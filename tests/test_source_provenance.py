@@ -106,12 +106,16 @@ def test_observed_writes_keep_the_exact_decimal_sum():
     assert sub.query_group_state(SUM) == {(): (Decimal("0.3"), 2, 2)}
 
 
-def test_unobserved_integer_write_keeps_an_integer_sum():
+def test_unobserved_integer_write_refuses_the_integer_sum():
+    # INTEGER affinity rewrites ``'2'`` and ``2.0`` to ``2``, so a stored
+    # integer after an unobserved write is no longer evidence of an integer
+    # source. The integer column is refused, not certified (RD-9.2).
     sub = ColdRebuildSubstrate()
     sub.create_and_seed_table("amounts", [{"id": 1, "amount": 1}])
     sub.conn.execute("INSERT INTO amounts VALUES (2, 2)")
     sub.conn.commit()
-    assert sub.query_group_state(SUM) == {(): (Decimal(3), 2, 2)}
+    with pytest.raises(SourceTypeRefused):
+        sub.query_group_state(SUM)
 
 
 def _join_substrate(customer_id, customer_pk):

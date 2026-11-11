@@ -687,16 +687,26 @@ def test_production_bounded_worker_failure_stops_hits():
         stopped = time.monotonic()  # the worker is never polled again
         limit = HEAD_TEST_POLICY.head_ttl_ms / 1000
         result = reader.read("tenant-1", token)
+        last_hit = time.monotonic()
         while result.hit and time.monotonic() - stopped <= limit + 2:
-            time.sleep(0.1)
+            time.sleep(0.05)
             result = reader.read("tenant-1", token)
-        elapsed = time.monotonic() - stopped
+            if result.hit:
+                last_hit = time.monotonic()
+        # The invariant concerns when hits stop, so measure the last hit's
+        # completion, not when this polling loop noticed the first miss.
+        served_for = last_hit - stopped
         _record_bound(
             "worker-failure",
-            {"elapsed_s": elapsed, "bound_s": limit, "reason": result.reason},
+            {
+                "last_hit_after_stop_s": served_for,
+                "first_miss_after_stop_s": time.monotonic() - stopped,
+                "bound_s": limit,
+                "reason": result.reason,
+            },
         )
         assert not result.hit and result.reason == "head_expired", result.reason
-        assert elapsed <= limit, elapsed
+        assert served_for <= limit, served_for
 
 
 def test_production_bounded_reads_follow_publication_on_redis_cluster():

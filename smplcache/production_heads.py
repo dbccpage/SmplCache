@@ -277,6 +277,37 @@ class BoundedReader:
         self.client, self.identity, self.tokens = client, identity, tokens
         self.verifier, self.limits, self.clock = verifier, limits, clock
         self.keys = _Keys(namespace)
+        # Signature verification is pure in the exact envelope bytes, so the
+        # last verified envelope is reused. Expiry, attestation, freshness and
+        # token checks still run on every read against the current clock.
+        self._verified: tuple[str, dict[str, Any]] | None = None
+
+    def _verified_head(self, raw: str) -> dict[str, Any]:
+        cached = self._verified
+        if cached is not None and cached[0] == raw:
+            return cached[1]
+        envelope = decode(raw, self.limits)
+        require(
+            type(envelope) is dict and set(envelope) == {"head", "signature"},
+            "invalid_head_envelope",
+        )
+        require(
+            type(envelope["head"]) is str and type(envelope["signature"]) is str,
+            "invalid_head_envelope",
+        )
+        self.verifier.verify(envelope["head"].encode(), envelope["signature"])
+        head = decode(envelope["head"], self.limits)
+        require(
+            type(head) is dict and head.get("v") == HEAD_VERSION,
+            "incompatible_head",
+        )
+        require(
+            head.get("namespace") == self.keys.namespace_digest
+            and head.get("identity") == self.identity.fingerprint,
+            "foreign_head",
+        )
+        self._verified = (raw, head)
+        return head
 
     def read(
         self, key: str, token: str, *, isolation: str = "read_committed"
@@ -291,26 +322,7 @@ class BoundedReader:
                 [self.keys.head, self.keys.output(key)]
             )
             require(raw_head is not None, "head_miss")
-            envelope = decode(_text(raw_head), self.limits)
-            require(
-                type(envelope) is dict and set(envelope) == {"head", "signature"},
-                "invalid_head_envelope",
-            )
-            require(
-                type(envelope["head"]) is str and type(envelope["signature"]) is str,
-                "invalid_head_envelope",
-            )
-            self.verifier.verify(envelope["head"].encode(), envelope["signature"])
-            head = decode(envelope["head"], self.limits)
-            require(
-                type(head) is dict and head.get("v") == HEAD_VERSION,
-                "incompatible_head",
-            )
-            require(
-                head.get("namespace") == self.keys.namespace_digest
-                and head.get("identity") == self.identity.fingerprint,
-                "foreign_head",
-            )
+            head = self._verified_head(_text(raw_head))
             now = _now_ms(self.clock)
             require(now < head["expires_ms"], "head_expired")
             require(now < head["attest_expires_ms"], "attestation_expired")

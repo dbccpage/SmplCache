@@ -197,6 +197,22 @@ def test_tampered_head_record_or_key_is_refused(heads):
     assert stranger.read("a", token(heads)).reason == "invalid_head_signature"
 
 
+def test_cached_verification_never_covers_different_bytes(heads):
+    client, mirror, r = heads["client"], heads["mirror"], heads["reader"]
+    assert r.read("a", token(heads)).hit  # populates the verified-head cache
+    envelope = decode(client.get(mirror.keys.head).decode())
+    head = decode(envelope["head"])
+    head["subjects"]["mallory"] = ["tenant-a"]
+    forged = encode({"head": encode(head), "signature": envelope["signature"]})
+    client.set(mirror.keys.head, forged)
+    assert r.read("a", token(heads, "mallory")).reason == "invalid_head_signature"
+    # A cached head is still subject to expiry on every read.
+    heads["publisher"].recover()
+    assert r.read("a", token(heads)).hit
+    heads["clock"].now += 5.1
+    assert r.read("a", token(heads)).reason == "head_expired"
+
+
 def test_head_expiry_bounds_worker_death(heads):
     r, clock = heads["reader"], heads["clock"]
     assert r.read("a", token(heads)).hit

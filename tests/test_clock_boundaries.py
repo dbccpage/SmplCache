@@ -182,6 +182,36 @@ def test_heartbeat_cannot_observe_the_future(world):
         authority.caught_up(lease, 1, 10, T0 + 51)
 
 
+def test_publication_with_an_observation_advances_freshness(world):
+    """RD-3: a drained apply carries freshness; it never moves backwards."""
+    clock, identity, authority, lease, mirror, _ = world
+    publisher = Publisher(authority, identity, lease, mirror)
+    clock.set(T0 + 40)
+    publisher.publish(acknowledge=lambda _: None, observed_at=T0 + 30, **_generation())
+    assert authority.view()[0]["updated"] == T0 + 30
+    step = dict(
+        _generation(),
+        expected_generation=1,
+        previous_offset=10,
+        bootstrap=False,
+    )
+    clock.set(T0 + 60)
+    with pytest.raises(ProductionError, match="invalid_freshness_observation"):
+        publisher.publish(
+            acknowledge=lambda _: None,
+            observed_at=T0 + 61,
+            **dict(step, offset=20, transaction_id="tx:20"),
+        )
+    assert authority.view()[0]["generation"] == 1  # refused before commit
+    publisher.publish(
+        acknowledge=lambda _: None,
+        observed_at=T0 + 10,
+        **dict(step, offset=20, transaction_id="tx:20"),
+    )
+    doc = authority.view()[0]
+    assert doc["generation"] == 2 and doc["updated"] == T0 + 30
+
+
 def test_rollback_below_last_freshness_is_refused_by_name(world):
     clock, identity, authority, lease, mirror, _ = world
     Publisher(authority, identity, lease, mirror).publish(

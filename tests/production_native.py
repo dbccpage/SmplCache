@@ -812,6 +812,73 @@ def test_production_read_contention_during_publication(mode):
         assert_oracle(s)
 
 
+def test_production_continuous_writes_keep_bounded_reads_fresh_past_max_lag():
+    """RD-3: freshness must advance on publication, not only on idle polls.
+
+    The idle path (advance_idle + caught_up heartbeat) is disabled, which is
+    what a source with a commit in every poll looks like. Writes run at
+    4 tx/s for 35 s, beyond ``max_lag_ms`` (30 s); bounded reads in the last
+    5 s must still hit. Before the fix, ``updated`` froze at the last idle
+    heartbeat and every read after 30 s missed with ``source_lag_limit``.
+    """
+    import threading
+
+    import psycopg
+
+    seconds, window, interval = 35.0, 5.0, 0.25
+    with native() as s:
+        _, reader = bounded(s)
+        worker, publisher = s["worker"], s["publisher"]
+        worker.catalog.advance_idle = lambda *a, **k: None
+        publisher.authority.caught_up = lambda *a, **k: None
+        table = f'"{s["schema"]}".items'
+        token = grant(s, 1, ttl_seconds=300)
+        stop = threading.Event()
+        errors: list[str] = []
+
+        def write():
+            with psycopg.connect(s["dsn"], autocommit=True) as conn:
+                while not stop.is_set():
+                    conn.execute(f"UPDATE {table} SET amount = amount + 1 WHERE id = 1")
+                    time.sleep(interval)
+
+        def work():
+            while not stop.is_set():
+                try:
+                    if not worker.poll():
+                        time.sleep(0.01)
+                except ProductionError as exc:
+                    errors.append(str(exc))
+                    return
+
+        threads = [threading.Thread(target=write), threading.Thread(target=work)]
+        started = time.monotonic()
+        for thread in threads:
+            thread.start()
+        late: dict[str, int] = {}
+        try:
+            while (elapsed := time.monotonic() - started) < seconds:
+                result = reader.read("tenant-1", token)
+                if elapsed >= seconds - window:
+                    key = "hit" if result.hit else result.reason
+                    late[key] = late.get(key, 0) + 1
+                time.sleep(0.005)
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join(timeout=30)
+        reads = sum(late.values())
+        rate = late.get("hit", 0) / reads if reads else 0.0
+        _record_bound(
+            "continuous-writes-freshness",
+            {"window_s": [seconds - window, seconds], "reasons": late, "rate": rate},
+        )
+        assert not errors, errors
+        assert reads > 100 and rate > 0.95, late
+        catch_up(s)
+        assert_oracle(s)
+
+
 def test_production_worker_phase_profile_under_backlog():
     """Attribute worker time per phase while draining a committed backlog.
 

@@ -379,7 +379,9 @@ class PostgresSource:
 
     def peek(
         self, identity: Identity, durable_offset: int
-    ) -> tuple[dict[str, Any], int] | IdleBoundary:
+    ) -> tuple[dict[str, Any], int, bool] | IdleBoundary:
+        """Next committed transaction, its commit LSN, and whether it was the
+        last admitted transaction through the flushed frontier read here."""
         self.health(identity, durable_offset)
         with self.connection(autocommit=True) as conn:
             frontier = conn.execute(
@@ -391,8 +393,10 @@ class PostgresSource:
             require(origin is not None, "control_origin_required")
             # Server-side byte cap prevents an oversized transaction from being
             # transferred/decoded in the worker. It is refused without an ack.
-            row = conn.execute(
-                "SELECT lsn::text, CASE WHEN octet_length(data) <= %s THEN data ELSE NULL END, octet_length(data) FROM pg_logical_slot_peek_changes(%s, %s::pg_lsn, 1, 'format-version', '1', 'include-lsn', 'true', 'include-xids', 'true', 'include-types', 'true', 'filter-origins', %s, 'add-tables', %s) LIMIT 1",
+            # Two rows: the second only tells whether the first exhausted the
+            # slot through ``frontier`` (it is decoded again next poll).
+            rows = conn.execute(
+                "SELECT lsn::text, CASE WHEN octet_length(data) <= %s THEN data ELSE NULL END, octet_length(data) FROM pg_logical_slot_peek_changes(%s, %s::pg_lsn, 2, 'format-version', '1', 'include-lsn', 'true', 'include-xids', 'true', 'include-types', 'true', 'filter-origins', %s, 'add-tables', %s) LIMIT 2",
                 (
                     self.limits.max_bytes,
                     self.slot,
@@ -400,12 +404,13 @@ class PostgresSource:
                     origin[0],
                     ",".join(sorted(self.relations)),
                 ),
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            if not rows:
                 boundary = parse_postgres_lsn(frontier)
                 if boundary is None:
                     raise ProductionError("native_idle_lsn_required")
                 return IdleBoundary(boundary)
+            row = rows[0]
             require(row[1] is not None, "transaction_bytes_limit")
             payload = json.loads(
                 row[1],
@@ -429,7 +434,7 @@ class PostgresSource:
             # runtime event clocks are stamped from it by RuntimeCatalog.
             if offset is None:
                 raise ProductionError("native_commit_lsn_required")
-            return payload, offset
+            return payload, offset, len(rows) == 1
 
     def acknowledge(
         self,
@@ -572,6 +577,9 @@ class PostgresWorker:
 
     def bootstrap(self) -> dict[str, Any]:
         p = self.publisher
+        # Read before the slot is created: every commit before this instant
+        # is inside the exported snapshot, so it is a sound freshness mark.
+        _, observed_at = p.authority.view()
         with self.source.snapshot(p.identity) as (tables, offset):
             # The exported SQL snapshot is still open during construction. Its
             # relation data and boundary enter the same durable generation.
@@ -580,6 +588,7 @@ class PostgresWorker:
                 tables,
                 offset,
                 lambda _: None,
+                observed_at=observed_at,
             )
         self.source.acknowledge(p.authority, p.identity, offset)
         return receipt
@@ -619,6 +628,7 @@ class PostgresWorker:
                             lambda lsn: self.source.acknowledge(
                                 p.authority, p.identity, lsn
                             ),
+                            observed_at=observed_at,
                         )
                         doc, _ = p.authority.view()
                         previous = batch.offset
@@ -627,7 +637,7 @@ class PostgresWorker:
                     )
                     p.mirror.put(doc["manifest"])
                 return False
-            payload, offset = batch
+            payload, offset, exhausted = batch
             # Crash/restart can return the last committed transaction again.
             # Recovery first acknowledges the durable boundary without replay.
             if offset <= previous:
@@ -650,6 +660,10 @@ class PostgresWorker:
                     committed=p.authority.last_committed,
                 ),
                 state=(doc, observed_at),
+                # ``observed_at`` was read before the peek's frontier. If this
+                # transaction exhausted the slot through that frontier, every
+                # commit before ``observed_at`` is now reflected.
+                observed_at=observed_at if exhausted else None,
             )
             return True
         except PostCommitError:

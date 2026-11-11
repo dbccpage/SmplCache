@@ -488,3 +488,34 @@ def test_source_session_killed_after_preflight_is_discarded_then_reopened():
     with source.connection(autocommit=True) as conn:
         conn.execute("SELECT 1")
     assert len(opened) == 2
+
+
+def test_mirror_loss_after_commit_is_post_commit_and_recoverable(tmp_path):
+    from smplcache.production import PostCommitError
+
+    s = _strict_stack(tmp_path)
+    worker_get = s.publisher.mirror.client.get
+    s.publisher.mirror.client.get = lambda key: None
+    acked = []
+    with pytest.raises(PostCommitError, match="mirror_publication_unconfirmed"):
+        s.publisher.publish(acknowledge=acked.append, **next_generation())
+    assert acked == []  # never acknowledge a generation Redis did not confirm
+    doc = s.authority.view()[0]
+    assert doc["status"] == "ready" and doc["generation"] == 2
+    s.publisher.mirror.client.get = worker_get
+    s.publisher.recover()
+    result = s.reader.read("a", s.grant)
+    assert result.hit and result.generation == 2 and result.value == {(): 2}
+
+
+def test_ack_failure_after_commit_is_post_commit(tmp_path):
+    from smplcache.production import PostCommitError
+
+    s = _strict_stack(tmp_path)
+
+    def refuse(offset):
+        raise ProductionError("source_offset_gap")
+
+    with pytest.raises(PostCommitError, match="source_offset_gap"):
+        s.publisher.publish(acknowledge=refuse, **next_generation())
+    assert s.authority.view()[0]["status"] == "ready"

@@ -21,6 +21,7 @@ from smplcache.production import (
     POSTGRES_NOW_MS_SQL,
     Identity,
     Limits,
+    PostCommitError,
     ProductionError,
     Publisher,
     Reader,
@@ -365,6 +366,63 @@ def test_production_native_publication_ack_crash_and_restart():
         s["worker"] = PostgresWorker(s["source"], s["catalog"], recovered)
         s["worker"].recover()
         assert s["authority"].view()[0]["generation"] == durable["generation"]
+        catch_up(s)
+        assert_oracle(s)
+
+
+@pytest.mark.parametrize("heal", ["recover", "poll"])
+def test_production_mirror_readback_loss_after_commit_keeps_namespace_ready(heal):
+    """RD-1: a disposable-Redis failure after commit must not block forever."""
+    with native() as s:
+        mirror = s["publisher"].mirror
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+5')
+        original_get = mirror.client.get
+        lost = {"once": False}
+
+        def get_lost_once(key):
+            if not lost["once"]:
+                lost["once"] = True
+                return None
+            return original_get(key)
+
+        mirror.client.get = get_lost_once
+        try:
+            with pytest.raises(PostCommitError, match="mirror_publication_unconfirmed"):
+                s["worker"].poll()
+        finally:
+            mirror.client.get = original_get
+        doc = s["authority"].view()[0]
+        assert doc["status"] == "ready" and doc["reason"] == "", doc["reason"]
+        assert doc["generation"] == 2
+        if heal == "recover":
+            s["worker"].recover()
+        # Either path (explicit recover, or the next poll replaying the
+        # unacknowledged committed transaction) repopulates Redis and acks.
+        catch_up(s)
+        assert _confirmed_flush(s) is not None
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+1')
+        catch_up(s)
+        assert s["authority"].view()[0]["generation"] >= 3
+        assert_oracle(s)
+
+
+def test_production_transient_slot_competition_does_not_block():
+    with native() as s:
+        source = s["worker"].source
+        original = source.health
+        calls = {"n": 0}
+
+        def competing(identity, offset):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ProductionError("source_slot_competing_consumer")
+            return original(identity, offset)
+
+        source.health = competing
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+2')
+        with pytest.raises(ProductionError, match="source_slot_competing_consumer"):
+            s["worker"].poll()
+        assert s["authority"].view()[0]["status"] == "ready"
         catch_up(s)
         assert_oracle(s)
 

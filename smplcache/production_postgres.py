@@ -23,6 +23,7 @@ from smplcache.production import (
     Authority,
     Identity,
     Limits,
+    PostCommitError,
     ProductionError,
     Publisher,
     RedisMirror,
@@ -577,6 +578,23 @@ class PostgresSource:
         return attest
 
 
+# Refusals that say nothing about the source's data or schema: they are
+# operational or transient (a disposable Redis copy, a concurrent peek, a host
+# clock step, a lost race or lease). The worker raises them without writing
+# ``blocked``, so a valid namespace heals on the next poll or ``recover()``.
+# Every other refusal during a poll is a safety block until a new snapshot.
+TRANSIENT_POLL_REASONS = frozenset(
+    {
+        "mirror_publication_unconfirmed",
+        "source_slot_competing_consumer",
+        "invalid_freshness_observation",
+        "heartbeat_generation_changed",
+        "generation_conflict",
+        "stale_or_expired_owner",
+    }
+)
+
+
 class PostgresWorker:
     def __init__(
         self,
@@ -660,6 +678,9 @@ class PostgresWorker:
             # Crash/restart can return already-published transactions again.
             # Recovery first acknowledges the durable boundary without replay.
             if batch[0][1] <= previous:
+                # The committed generation may never have reached Redis (a
+                # crash or mirror failure after commit): republish it first.
+                p.mirror.put(doc["manifest"])
                 self.source.acknowledge(p.authority, p.identity, previous)
                 return True
             # One generation, one signed head and one slot acknowledgement for
@@ -679,12 +700,25 @@ class PostgresWorker:
                 state=(doc, observed_at),
             )
             return True
+        except PostCommitError:
+            # Durable state is valid: keep ``ready`` so recover() can heal.
+            raise
         except ProductionError as exc:
-            p.authority.block(p.lease, str(exc)[:256])
+            if str(exc) not in TRANSIENT_POLL_REASONS:
+                self._block(str(exc)[:256])
             raise
         except (TypeError, ValueError) as exc:
-            p.authority.block(p.lease, "source_semantics_unverified")
+            self._block("source_semantics_unverified")
             raise ProductionError("source_semantics_unverified") from exc
+
+    def _block(self, reason: str) -> None:
+        """Record a safety block; a lost lease must not mask the cause."""
+        try:
+            self.publisher.authority.block(self.publisher.lease, reason)
+        except ProductionError:
+            # Only the current owner may block. A fenced-out worker raises
+            # the original refusal; the new owner re-verifies the source.
+            pass
 
     def run(self, stop: Callable[[], bool], *, poll_seconds: float = 0.1) -> None:
         require(0.01 <= poll_seconds <= 5, "invalid_poll_interval")

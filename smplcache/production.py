@@ -664,8 +664,22 @@ class Authority:
         snapshot: dict[str, Any],
         receipts: list[Any],
         bootstrap: bool = False,
+        observed_at: int | None = None,
     ) -> dict[str, Any]:
+        """Commit one complete generation.
+
+        ``observed_at`` (authority milliseconds) is optional freshness: the
+        caller asserts that every source commit made before that instant is
+        reflected in this generation (an exported snapshot taken after it, or
+        a native peek, read after it, that this generation fully drained). It
+        advances ``updated`` like :meth:`caught_up`, so continuous writes with
+        no idle polls do not trip ``source_lag_limit``.
+        """
         require(type(offset) is int and offset >= 0, "invalid_source_offset")
+        require(
+            observed_at is None or (type(observed_at) is int and observed_at >= 0),
+            "invalid_freshness_observation",
+        )
         require(
             type(expected_generation) is int and expected_generation >= 0,
             "invalid_generation",
@@ -743,6 +757,9 @@ class Authority:
                     actual_offset is None or offset >= actual_offset,
                     "snapshot_offset_regressed",
                 )
+            if observed_at is not None:
+                require(observed_at <= now, "invalid_freshness_observation")
+                doc["updated"] = max(doc["updated"], observed_at)
             generation = doc["generation"] + 1
             manifest = {
                 "version": 1,

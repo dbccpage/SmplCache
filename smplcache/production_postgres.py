@@ -43,6 +43,17 @@ class IdleBoundary:
     offset: int
 
 
+class PeekedBatch(list[tuple[dict[str, Any], int]]):
+    """Peeked ``(payload, offset)`` transactions, plus whether they drained
+    the slot through the frontier read by that peek."""
+
+    def __init__(
+        self, transactions: list[tuple[dict[str, Any], int]], exhausted: bool
+    ) -> None:
+        super().__init__(transactions)
+        self.exhausted = exhausted
+
+
 class PostgresSource:
     def __init__(
         self,
@@ -386,7 +397,7 @@ class PostgresSource:
 
     def peek_many(
         self, identity: Identity, durable_offset: int, max_transactions: int
-    ) -> list[tuple[dict[str, Any], int]] | IdleBoundary:
+    ) -> PeekedBatch | IdleBoundary:
         """Up to ``max_transactions`` consecutive committed transactions.
 
         wal2json format-version 1 emits one row per transaction, so the native
@@ -394,6 +405,9 @@ class PostgresSource:
         server so that together they stay within ``max_bytes`` (the first row
         alone is held to the same per-transaction cap as before) and within
         ``max_events``. Nothing is acknowledged here.
+
+        ``exhausted`` is true only when the batch holds every admitted
+        transaction the slot had through the flushed frontier read here.
         """
         require(
             type(max_transactions) is int and 1 <= max_transactions <= 1024,
@@ -412,8 +426,9 @@ class PostgresSource:
             # transferred/decoded in the worker. It is refused without an ack.
             # Later rows are only transferred while the running total fits.
             rows = conn.execute(
-                "SELECT lsn, CASE WHEN n <= %s THEN data ELSE NULL END, n FROM ("
+                "SELECT lsn, CASE WHEN n <= %s THEN data ELSE NULL END, n, total FROM ("
                 "SELECT c.lsn::text AS lsn, c.data, octet_length(c.data) AS n, c.ord,"
+                " count(*) OVER () AS total,"
                 " sum(octet_length(c.data)) OVER (ORDER BY c.ord) AS running"
                 " FROM pg_logical_slot_peek_changes(%s, %s::pg_lsn, %s,"
                 " 'format-version', '1', 'include-lsn', 'true', 'include-xids', 'true',"
@@ -465,7 +480,10 @@ class PostgresSource:
                 require(not batch or offset > batch[-1][1], "source_gap_or_reorder")
                 events += len(payload["change"])
                 batch.append((payload, offset))
-            return batch
+            # Every row decoded up to the frontier was admitted, and decoding
+            # stopped short of the requested count, so nothing was left behind.
+            exhausted = len(batch) == rows[0][3] < max_transactions
+            return PeekedBatch(batch, exhausted)
 
     def acknowledge(
         self,
@@ -620,6 +638,9 @@ class PostgresWorker:
 
     def bootstrap(self) -> dict[str, Any]:
         p = self.publisher
+        # Read before the slot is created: every commit before this instant
+        # is inside the exported snapshot, so it is a sound freshness mark.
+        _, observed_at = p.authority.view()
         with self.source.snapshot(p.identity) as (tables, offset):
             # The exported SQL snapshot is still open during construction. Its
             # relation data and boundary enter the same durable generation.
@@ -628,6 +649,7 @@ class PostgresWorker:
                 tables,
                 offset,
                 lambda _: None,
+                observed_at=observed_at,
             )
         self.source.acknowledge(p.authority, p.identity, offset)
         return receipt
@@ -667,6 +689,7 @@ class PostgresWorker:
                             lambda lsn: self.source.acknowledge(
                                 p.authority, p.identity, lsn
                             ),
+                            observed_at=observed_at,
                         )
                         doc, _ = p.authority.view()
                         previous = batch.offset
@@ -687,7 +710,7 @@ class PostgresWorker:
             # every transaction the slot already holds, up to max_coalesce.
             self.catalog.apply_many(
                 p,
-                batch,
+                list(batch),
                 previous,
                 # Runs only after Authority.publish returned: last_committed is
                 # the document that publish durably committed.
@@ -698,6 +721,10 @@ class PostgresWorker:
                     committed=p.authority.last_committed,
                 ),
                 state=(doc, observed_at),
+                # ``observed_at`` was read before the peek's frontier. If the
+                # batch drained the slot through that frontier, every commit
+                # before ``observed_at`` is now reflected.
+                observed_at=observed_at if batch.exhausted else None,
             )
             return True
         except PostCommitError:

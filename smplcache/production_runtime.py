@@ -277,6 +277,7 @@ class RuntimeCatalog:
         tables: Mapping[str, Sequence[Mapping[str, Any]]],
         offset: int,
         acknowledge: Callable[[int], None],
+        observed_at: int | None = None,
     ) -> dict[str, Any]:
         require(
             publisher.identity.queries == self.fingerprint, "query_catalog_mismatch"
@@ -320,6 +321,7 @@ class RuntimeCatalog:
             snapshot=snapshots,
             receipts=[{"reason": "aligned_snapshot", "offset": offset}],
             bootstrap=True,
+            observed_at=observed_at,
         )
 
     def advance_idle(
@@ -328,6 +330,7 @@ class RuntimeCatalog:
         offset: int,
         previous_offset: int,
         acknowledge: Callable[[int], None],
+        observed_at: int | None = None,
     ) -> dict[str, Any]:
         """Publish unchanged state at a source-verified empty-WAL frontier."""
         require(
@@ -351,6 +354,7 @@ class RuntimeCatalog:
             outputs=current["outputs"],
             snapshot=current["snapshot"],
             receipts=[{"reason": "verified_empty_native_peek", "offset": offset}],
+            observed_at=observed_at,
         )
 
     def apply(
@@ -361,10 +365,16 @@ class RuntimeCatalog:
         previous_offset: int,
         acknowledge: Callable[[int], None],
         state: tuple[dict[str, Any], int] | None = None,
+        observed_at: int | None = None,
     ) -> dict[str, Any]:
         """Publish one committed transaction as one generation (see apply_many)."""
         return self.apply_many(
-            publisher, [(payload, offset)], previous_offset, acknowledge, state=state
+            publisher,
+            [(payload, offset)],
+            previous_offset,
+            acknowledge,
+            state=state,
+            observed_at=observed_at,
         )
 
     def apply_many(
@@ -374,6 +384,7 @@ class RuntimeCatalog:
         previous_offset: int,
         acknowledge: Callable[[int], None],
         state: tuple[dict[str, Any], int] | None = None,
+        observed_at: int | None = None,
     ) -> dict[str, Any]:
         """Publish consecutive committed transactions as one generation.
 
@@ -550,4 +561,5 @@ class RuntimeCatalog:
             outputs=outputs,
             snapshot=snapshots,
             receipts=receipts,
+            observed_at=observed_at,
         )

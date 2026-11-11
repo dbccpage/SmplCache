@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from .predicates import FloatNotExact, SourceTypeRefused
+
 AGGREGATE_VALUE = "__smpl_aggregate_value"
 
 
@@ -25,7 +27,15 @@ def exact_value_key(value: Any, text_profile: str | None = None) -> tuple[str, A
     ):
         # SQL Server comparison padding is outside this common binary profile.
         return ("text", value)
-    raise TypeError("stateful_value_type_or_collation_unverified")
+    if isinstance(value, float):
+        # A binary float is not an exact key; refuse it as a named outcome.
+        raise FloatNotExact(
+            "Float stateful key evidence is not exact (float_not_exact)"
+        )
+    raise SourceTypeRefused(
+        "stateful_value_type_or_collation_unverified",
+        reason="stateful_value_type_or_collation_unverified",
+    )
 
 
 @dataclass(frozen=True)

@@ -25,7 +25,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from smplcache.smplcache import NULL_GROUP_KEY
+from smplcache.smplcache import NULL_GROUP_KEY, FloatKey
 
 
 class ProductionError(RuntimeError):
@@ -182,6 +182,15 @@ def encode(value: Any, limits: Limits = Limits()) -> str:
         if isinstance(item, Decimal):
             _postgres_decimal(item)
             return ["decimal", str(item)]
+        if type(item) is FloatKey:
+            # Exact: float.hex() is a lossless, canonical spelling of the
+            # binary value (sign of zero included); no float arithmetic.
+            # Non-finite values are never valid keys (JSON has no NaN/inf).
+            require(
+                type(item.value) is float and math.isfinite(item.value),
+                "nonfinite_float_key",
+            )
+            return ["float_key", item.value.hex()]
         if isinstance(item, (tuple, list)):
             return [
                 "tuple" if isinstance(item, tuple) else "list",
@@ -237,6 +246,17 @@ def decode(blob: str, limits: Limits = Limits()) -> Any:
                 raise ProductionError("invalid_decimal") from exc
             _postgres_decimal(result)
             return result
+        if tag == "float_key":
+            require(type(value) is str, "invalid_float_key")
+            try:
+                number = float.fromhex(value)
+            except (ValueError, OverflowError) as exc:
+                raise ProductionError("invalid_float_key") from exc
+            # Only the canonical spelling is accepted, so one key has one blob.
+            require(
+                math.isfinite(number) and number.hex() == value, "invalid_float_key"
+            )
+            return FloatKey(number)
         require(type(value) is list, "invalid_sequence")
         if tag in ("list", "tuple"):
             items = [visit(v, depth + 1) for v in value]

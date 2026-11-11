@@ -315,8 +315,32 @@ class ColdRebuildSubstrate:
         }
         return {names[str(r[0])] for r in rows if str(r[0]) in names}
 
+    def _declares_real_affinity(self, rel: str, column: str) -> bool:
+        """Whether SQLite gives the column REAL affinity (REAL, FLOAT, DOUBLE)."""
+        if self.backend != "sqlite":
+            return False
+        rel = normalize_relation(rel)
+        column = column.lower()
+        if column in self._table_decimal_cols.get(rel, set()):
+            return False
+        try:
+            info = self.conn.execute(
+                f"PRAGMA table_info({_quote_ident(rel)})"
+            ).fetchall()
+        except Exception:
+            return False
+        for row in info:
+            if str(row[1]).lower() == column:
+                declared = str(row[2]).upper()
+                return any(t in declared for t in ("REAL", "FLOA", "DOUB"))
+        return False
+
     def _require_exact_aggregate(self, rel: str, column: str) -> None:
         kinds = self._observed_kinds(rel, column)
+        if self._declares_real_affinity(rel, column):
+            # Even an all-NULL REAL column: any value later stored there is a
+            # binary float, so no exact sum can be certified over it.
+            raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
         if "float" in kinds:
             raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
         if kinds - {"number"}:
@@ -1240,7 +1264,7 @@ class ColdRebuildSubstrate:
                     "Float SUM/AVG evidence is not exact (float_not_exact)"
                 )
             if raw_sum == _TEXT_SUM_REFUSED:
-                raise TypeError(
+                raise SourceTypeRefused(
                     "Non-numeric SUM/AVG evidence is unsupported (invalid_evidence_type)"
                 )
             if isinstance(raw_sum, str):

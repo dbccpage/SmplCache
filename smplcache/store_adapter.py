@@ -1068,7 +1068,7 @@ class RegisteredShapesRegistry:
                 if isinstance(runtime_state, JoinCacheManager)
                 else runtime_state
             )
-            if isinstance(cache, AggregateCache):
+            if isinstance(cache, (AggregateCache, SortedMultisetExtremumCache)):
                 cache.uncacheable_reason = refused.reason
             return
         self.store.set(shape.name, _extract_runtime_values(runtime_state))

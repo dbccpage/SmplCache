@@ -931,6 +931,11 @@ def _serialize_extremum_cache(c: SortedMultisetExtremumCache) -> dict[str, Any]:
         ],
         "is_invalidated": bool(c.is_invalidated),
         "_from_rows": bool(c._from_rows),
+        **(
+            {"uncacheable_reason": c.uncacheable_reason}
+            if c.uncacheable_reason is not None
+            else {}
+        ),
     }
 
 
@@ -1483,6 +1488,9 @@ class WalStreamProcessor:
                     target_cache.is_invalidated = bool(cache_state["is_invalidated"])
                 if "_from_rows" in cache_state:
                     target_cache._from_rows = bool(cache_state["_from_rows"])
+                target_cache.uncacheable_reason = _checkpoint_uncacheable_reason(
+                    cache_state
+                )
 
             elif isinstance(target_cache, JoinAuxState):
                 if "primary_keys" in cache_state:

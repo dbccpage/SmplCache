@@ -1864,6 +1864,8 @@ class SortedMultisetExtremumCache:
             self._insert_into_group(g_key, comp_v)
 
         self._refresh_all_values()
+        # A clean rebuild is the only way a refused cache becomes cacheable.
+        self.uncacheable_reason = None
 
     def _insert_into_group(self, g_key: Any, comp_v: Any) -> bool:
         """
@@ -1994,7 +1996,20 @@ class SortedMultisetExtremumCache:
         Certify and incrementally apply `event` to the sorted multiset extremum
         cache, returning `PRESERVE` (`KEEP`), `REPAIR` (`FIX IN PLACE`), or
         `INVALIDATE` (`REREAD` when `extremum_window_exhausted` or evidence is missing).
+
+        A cache whose rebuild refused the source evidence (`uncacheable_reason`)
+        holds nothing to preserve or repair: such a decision becomes an
+        `INVALIDATE` naming the refusal, and only a clean rebuild clears it.
         """
+        decision = self._process(event)
+        if self.uncacheable_reason is not None and decision.kind in (
+            DecisionKind.PRESERVE,
+            DecisionKind.REPAIR,
+        ):
+            return self._invalidate(self.uncacheable_reason, decision.certificate)
+        return decision
+
+    def _process(self, event: WriteEvent) -> Decision:
         shape_rel = normalize_relation(self.shape.relation)
         event_rel = normalize_relation(event.relation)
         b_clock = event.boundary_clock or (

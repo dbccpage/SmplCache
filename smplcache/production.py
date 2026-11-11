@@ -344,6 +344,23 @@ class Authority:
                 raise
         return conn
 
+    @staticmethod
+    def _alive(conn: Any) -> bool:
+        try:
+            conn.execute("SELECT 1").fetchone()
+            conn.rollback()
+            return True
+        except Exception:
+            return False
+
+    def _discard(self) -> None:
+        try:
+            self._session.close()
+        except Exception:
+            pass
+        finally:
+            self._session = None
+
     def close(self) -> None:
         """Close a persistent control session (no effect otherwise)."""
         with self._guard:
@@ -367,6 +384,11 @@ class Authority:
         # independent connections keep concurrent reads concurrent.
         with self._guard if self.persistent else nullcontext():
             if self.persistent:
+                if self._session is not None and not self._alive(self._session):
+                    # A source restart or idle timeout killed the reused
+                    # session before this call issued any statement, so
+                    # reconnecting cannot repeat or split a transaction.
+                    self._discard()
                 if self._session is None:
                     self._session = self._open()
                 conn = self._session
@@ -954,7 +976,28 @@ class Reader:
         No cached value is used for repeatable-read/serializable transactions.
         The authority row read is the cache read's linearization point; an
         already in-flight read can precede a concurrent revocation/commit.
+
+        A miss caused only by the worker advancing between this read's
+        authority view and its mirror or slot check is retried once with a
+        fresh view. The retry is a complete, independent check that
+        linearizes at its own later view; it never reuses the first attempt.
         """
+        result = self._attempt(key, token, isolation)
+        if not result.hit and result.reason in self.RACE_REASONS:
+            result = self._attempt(key, token, isolation)
+        return result
+
+    # Misses that mean "the worker moved on while this read was checking".
+    RACE_REASONS = frozenset(
+        {
+            "mirror_miss",
+            "mirror_corrupt_or_foreign",
+            "source_offset_gap",
+            "source_slot_competing_consumer",
+        }
+    )
+
+    def _attempt(self, key: str, token: str, isolation: str) -> ReadResult:
         try:
             require(isolation == "read_committed", "origin_isolation_required")
             require(

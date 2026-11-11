@@ -23,7 +23,9 @@ from smplcache.production_postgres import PostgresSource
 
 class Counting:
     def __init__(self, path):
-        self.path, self.opened, self.fail_next = path, 0, False
+        self.path, self.opened = path, 0
+        self.fail_next = False  # fail the next control-row read, mid-call
+        self.dead = False  # session killed server-side before the next call
 
     def __call__(self):
         self.opened += 1
@@ -32,11 +34,13 @@ class Counting:
         outer = self
 
         class Wrapped:
-            def execute(self, *args):
-                if outer.fail_next:
+            def execute(self, sql, *args):
+                if outer.dead:
+                    raise sqlite3.OperationalError("terminating connection")
+                if outer.fail_next and sql.startswith("SELECT document"):
                     outer.fail_next = False
                     raise sqlite3.OperationalError("connection dropped")
-                return conn.execute(*args)
+                return conn.execute(sql, *args)
 
             def commit(self):
                 conn.commit()
@@ -105,6 +109,24 @@ def test_driver_failure_discards_session_but_refusal_keeps_it(tmp_path):
     assert factory.opened == 2
 
 
+def test_session_killed_between_calls_reconnects_before_any_statement(tmp_path):
+    factory = Counting(str(tmp_path / "c.db"))
+    authority = Authority(factory, "ns", persistent=True)
+    lease = authority.acquire(IDENTITY, "w", 300_000)
+    factory.dead = True  # e.g. PostgreSQL restarted while the worker idled
+
+    real = factory.__call__
+
+    def reopen():
+        factory.dead = False
+        return real()
+
+    authority.connect = reopen
+    authority.renew(lease)
+    assert factory.opened == 2
+    assert authority.view()[0]["expires"] > 0
+
+
 def test_non_persistent_authority_opens_per_call(tmp_path):
     factory = Counting(str(tmp_path / "c.db"))
     authority = Authority(factory, "ns")
@@ -153,6 +175,14 @@ def test_persistent_source_reuses_autocommit_session_only():
     class Conn:
         closed = False
 
+        def execute(self, sql):
+            if self.closed:
+                raise RuntimeError("closed")
+            return self
+
+        def fetchone(self):
+            return (1,)
+
         def close(self):
             self.closed = True
 
@@ -178,3 +208,49 @@ def test_persistent_source_reuses_autocommit_session_only():
     with source.connection(autocommit=True):
         pass
     assert len(opened) == 3
+
+
+def _strict_stack(tmp_path):
+    from smplcache.production import Reader, TokenAuthority
+
+    authority = Authority.sqlite(str(tmp_path / "c.db"), "ns")
+    lease = authority.acquire(IDENTITY, "w", 300_000)
+    mirror = RedisMirror(fakeredis.FakeRedis(), "ns")
+    Publisher(authority, IDENTITY, lease, mirror).publish(
+        acknowledge=lambda _: None, **bootstrap()
+    )
+    tokens = TokenAuthority(b"t" * 32, "ns")
+    reader = Reader(authority, IDENTITY, tokens, mirror, lambda s, c: True)
+    grant = tokens.issue(IDENTITY, subject="alice", context="c", policy_epoch=1)
+    return mirror, reader, grant
+
+
+def test_strict_read_retries_once_when_the_worker_moved_on(tmp_path):
+    mirror, reader, grant = _strict_stack(tmp_path)
+    original, calls = mirror.get, []
+
+    def racing(manifest):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ProductionError("mirror_corrupt_or_foreign")
+        return original(manifest)
+
+    mirror.get = racing
+    result = reader.read("a", grant)
+    assert result.hit and result.value == {(): Decimal(1)} and len(calls) == 2
+
+
+def test_strict_read_does_not_retry_real_refusals_or_retry_twice(tmp_path):
+    mirror, reader, grant = _strict_stack(tmp_path)
+    calls = []
+
+    def always_foreign(manifest):
+        calls.append(1)
+        raise ProductionError("mirror_corrupt_or_foreign")
+
+    mirror.get = always_foreign
+    assert reader.read("a", grant).reason == "mirror_corrupt_or_foreign"
+    assert len(calls) == 2
+    calls.clear()
+    assert reader.read("a", "garbage").reason == "invalid_token"
+    assert calls == []

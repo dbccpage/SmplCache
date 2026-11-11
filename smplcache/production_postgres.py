@@ -88,6 +88,12 @@ class PostgresSource:
                 conn.close()
             return
         with self._guard:
+            if self._session is not None:
+                try:
+                    self._session.execute("SELECT 1").fetchone()
+                except Exception:
+                    # Killed by a source restart before this call used it.
+                    self.close()
             if self._session is None:
                 self._session = self.connect(
                     self.dsn, connect_timeout=5, autocommit=True

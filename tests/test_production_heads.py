@@ -3,6 +3,7 @@
 """Signed-head bounded reads: tamper, expiry, reorder, replay and revocation."""
 
 from decimal import Decimal
+import time
 
 import fakeredis
 import pytest
@@ -419,3 +420,147 @@ def test_head_policy_bounds():
         HeadPolicy(head_ttl_ms=31_000).validate(Limits())
     with pytest.raises(ProductionError, match="head_key_requires_32_bytes"):
         HeadSigner(b"short")
+
+
+class MigratingClient:
+    """Wraps a client; multi-key MGET raises like a slot that is mid-migration."""
+
+    def __init__(self, inner, error, get_failures=0):
+        self.inner, self.error = inner, error
+        self.get_failures, self.mget_calls, self.get_calls = get_failures, 0, 0
+
+    def mget(self, keys):
+        self.mget_calls += 1
+        raise self.error("12182 127.0.0.1:7102")
+
+    def get(self, key):
+        self.get_calls += 1
+        if self.get_failures > 0:
+            self.get_failures -= 1
+            raise self.error("12182 127.0.0.1:7102")
+        return self.inner.get(key)
+
+
+@pytest.mark.parametrize("name", ["AskError", "TryAgainError"])
+def test_mget_migration_falls_back_to_per_key_reads(heads, name):
+    import redis.exceptions as rexc
+
+    h = heads
+    client = MigratingClient(h["client"], getattr(rexc, name))
+    r = BoundedReader(
+        client,
+        "test",
+        h["identity"],
+        h["tokens"],
+        HeadVerifier(h["signer"].public_key),
+        clock=h["clock"],
+    )
+    result = r.read("a", token(h))
+    assert result.hit and result.value == {(): Decimal(1)}
+    assert client.mget_calls == 1 and client.get_calls == 2
+
+
+def test_mget_migration_is_bounded_and_named(heads):
+    import redis.exceptions as rexc
+
+    h = heads
+    client = MigratingClient(h["client"], rexc.TryAgainError, get_failures=10**6)
+    r = BoundedReader(
+        client,
+        "test",
+        h["identity"],
+        h["tokens"],
+        HeadVerifier(h["signer"].public_key),
+        clock=h["clock"],
+    )
+    result = r.read("a", token(h))
+    assert not result.hit and result.reason == "cluster_slot_migrating"
+    assert client.get_calls == 3
+
+
+def test_mget_migration_mixed_generations_is_a_clean_miss(heads):
+    import redis.exceptions as rexc
+
+    h = heads
+    record_key = h["mirror"].keys.output("a")
+    stale = h["client"].get(record_key)
+    h["publisher"].publish(
+        acknowledge=lambda _: None,
+        **generation(
+            expected_generation=1,
+            previous_offset=10,
+            offset=11,
+            transaction_id="t:11",
+            outputs=outputs(a=5),
+            bootstrap=False,
+        ),
+    )
+
+    class Straddle(MigratingClient):
+        def get(self, key):
+            return stale if key == record_key else self.inner.get(key)
+
+    client = Straddle(h["client"], rexc.AskError)
+    r = BoundedReader(
+        client,
+        "test",
+        h["identity"],
+        h["tokens"],
+        HeadVerifier(h["signer"].public_key),
+        clock=h["clock"],
+    )
+    result = r.read("a", token(h))
+    assert not result.hit
+    assert result.reason in {"record_digest_mismatch", "record_generation_mismatch"}
+
+
+def test_verified_cache_is_consistent_under_concurrent_readers(heads):
+    import threading
+
+    h = heads
+    r, client, mirror = h["reader"], h["client"], h["mirror"]
+    raw_new = client.get(mirror.keys.head).decode()
+    envelope = decode(raw_new)
+    errors, stop = [], threading.Event()
+
+    def alternate():
+        # Two distinct envelope byte strings alternate; each must verify
+        # against exactly its own bytes, never a neighbour's cached head.
+        variants = [raw_new, encode(envelope) + " "]
+        i = 0
+        while not stop.is_set():
+            try:
+                head = r._verified_head(variants[i % 2])
+                assert head["generation"] == 1
+            except ProductionError as exc:
+                if str(exc) != "invalid_head_envelope":
+                    errors.append(exc)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+            i += 1
+
+    threads = [threading.Thread(target=alternate) for _ in range(8)]
+    for t in threads:
+        t.start()
+    time.sleep(0.5)
+    stop.set()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert r._verified is None or r._verified[0] in {raw_new, encode(envelope) + " "}
+
+
+def test_mget_cluster_ttl_exhausted_falls_back(heads):
+    import redis.exceptions as rexc
+
+    h = heads
+    client = MigratingClient(h["client"], rexc.ClusterError)
+    r = BoundedReader(
+        client,
+        "test",
+        h["identity"],
+        h["tokens"],
+        HeadVerifier(h["signer"].public_key),
+        clock=h["clock"],
+    )
+    assert r.read("a", token(h)).hit

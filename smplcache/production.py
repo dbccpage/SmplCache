@@ -816,6 +816,47 @@ class Authority:
         }
 
 
+_CLUSTER_MOVE_RETRIES = 3
+_CLUSTER_MOVE_BACKOFF_S = 0.01
+
+
+def _cluster_move_errors() -> tuple[type[BaseException], ...]:
+    try:
+        from redis.exceptions import AskError, ClusterError, TryAgainError
+    except ImportError:  # pragma: no cover - redis is an optional driver
+        return ()
+    # redis-py follows ASK/TRYAGAIN itself and surfaces a persistent one as
+    # ClusterError("TTL exhausted"); all three mean a slot is mid-migration.
+    return (AskError, TryAgainError, ClusterError)
+
+
+def redis_get_bounded(client: Any, key: str) -> Any:
+    """GET one key, retrying a live slot migration a bounded number of times."""
+    moves = _cluster_move_errors()
+    for attempt in range(_CLUSTER_MOVE_RETRIES):
+        try:
+            return client.get(key)
+        except moves:
+            time.sleep(_CLUSTER_MOVE_BACKOFF_S * (attempt + 1))
+    raise ProductionError("cluster_slot_migrating")
+
+
+def redis_mget_bounded(client: Any, keys: list[str]) -> list[Any]:
+    """MGET that degrades to per-key GETs when a slot is migrating.
+
+    ASK/TRYAGAIN means some keys of a multi-key command already moved. Each
+    key is then fetched on its own (the client follows ASK per key); callers
+    still verify digests and generations, so a mixed pair is a clean miss.
+    Retries are bounded and end in a named miss, never a loop.
+    """
+    moves = _cluster_move_errors()
+    try:
+        return list(client.mget(keys))
+    except moves:
+        pass
+    return [redis_get_bounded(client, key) for key in keys]
+
+
 class RedisMirror:
     """One bounded, single-slot copy; the authority selects its complete digest.
 
@@ -854,7 +895,7 @@ class RedisMirror:
         self.client.delete(self.prefix + "current")
 
     def get(self, manifest: dict[str, Any]) -> dict[str, Any] | None:
-        raw = self.client.get(self.key(manifest))
+        raw = redis_get_bounded(self.client, self.key(manifest))
         if raw is None:
             return None
         if isinstance(raw, bytes):

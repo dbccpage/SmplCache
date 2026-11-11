@@ -15,6 +15,45 @@ from typing import Any, Callable, Mapping
 Truth = bool | None
 
 
+class SourceTypeRefused(TypeError):
+    """Source evidence whose type the exact fold does not admit.
+
+    Raised by cold-rebuild paths when the source types would make the cached
+    answer differ from the origin query (a string the SQL engine coerced into
+    a number, mixed join-key types, an unsupported predicate type). ``reason``
+    names the refusal; ``process_or_rebuild`` turns it into an UNSUPPORTED
+    ``uncacheable_source_type`` outcome so the caller answers from origin.
+    """
+
+    reason = "invalid_evidence_type"
+
+    def __init__(self, message: str, *, reason: str | None = None) -> None:
+        super().__init__(message)
+        if reason is not None:
+            self.reason = reason
+
+
+class FloatNotExact(SourceTypeRefused, ValueError):
+    """A binary float was offered where an exact value is required.
+
+    Floats are admitted as source values: they pass through and compare by
+    IEEE equality. They are never converted to ``Decimal`` for arithmetic,
+    grouping, comparison or keys, because ``Decimal(str(x))`` shows a short
+    decimal that is not the float's value, and a repaired float SUM would not
+    equal the engine's order-dependent binary sum. Repair paths turn this into
+    an INVALIDATE decision with reason ``float_not_exact``; cold rebuilds turn
+    it into an uncacheable outcome; the result is recomputed from origin.
+
+    Both classes live here, the lowest layer, so every float refusal (group
+    keys, predicate values, join keys, extremum values) can raise it. It is a
+    ``TypeError`` (through ``SourceTypeRefused``) and a ``ValueError`` because
+    the sites it replaced raised one or the other, so older handlers still
+    fail closed.
+    """
+
+    reason = "float_not_exact"
+
+
 def sql_not(value: Truth) -> Truth:
     return None if value is None else not value
 
@@ -33,7 +72,7 @@ def sql_or(left: Truth, right: Truth) -> Truth:
 
 def scalar(value: Any) -> Any:
     if isinstance(value, float):
-        raise TypeError("Float predicate evidence is unsupported")
+        raise FloatNotExact("Float predicate evidence is unsupported")
     if value is None or type(value) in (bool, int, str):
         return value
     if isinstance(value, Decimal) and value.is_finite():

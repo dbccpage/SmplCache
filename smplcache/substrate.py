@@ -47,6 +47,7 @@ from smplcache.smplcache import (
     UNCACHEABLE_FLOAT_AGGREGATE,
     UNCACHEABLE_SOURCE_TYPE,
     SourceTypeRefused,
+    _checked_group_atom,
     _normalize_group_atom,
     _decimal_add,
     FloatNotExact,
@@ -102,7 +103,8 @@ def _sqlite_extremum_cmp(s1: str, s2: str) -> int:
     return -1 if s1 < s2 else (1 if s1 > s2 else 0)
 
 
-# Returned by SMPL_DEC_SUM when a REAL value was summed. SQLite's own SUM of
+# Returned by SMPL_STRICT_SUM when a REAL value was summed, and by
+# SMPL_FLOAT_SUM for any value of a float-tainted column. SQLite's own SUM of
 # REAL is an order-dependent binary sum; Decimal(str(x)) would show a decimal
 # total the engine never computed, so the caller refuses it as float_not_exact.
 _FLOAT_SUM_REFUSED = "smplcache:float_not_exact"
@@ -110,6 +112,16 @@ _FLOAT_SUM_REFUSED = "smplcache:float_not_exact"
 # numeric text into a binary float; the exact fold refuses non-numeric
 # evidence, so the cold path refuses it the same way.
 _TEXT_SUM_REFUSED = "smplcache:invalid_evidence_type"
+
+
+def _uncacheable(decision: Decision, refused: SourceTypeRefused) -> Decision:
+    """The explicit outcome of a cold rebuild that refused source evidence."""
+    outcome = (
+        UNCACHEABLE_FLOAT_AGGREGATE
+        if isinstance(refused, FloatNotExact)
+        else UNCACHEABLE_SOURCE_TYPE
+    )
+    return Decision.unsupported(outcome, decision.certificate)
 
 
 class _SqliteDecimalSum:
@@ -161,6 +173,20 @@ class _SqliteStrictSum(_SqliteDecimalSum):
         super().step(value)
 
 
+class _SqliteFloatSum(_SqliteDecimalSum):
+    """SUM for a column that has held a float: every value is refused.
+
+    SQLite's INTEGER affinity stores an integral float such as ``2.0`` as the
+    integer ``2``, so a per-value type check cannot see it. The column's float
+    taint is sticky (as on DuckDB, where the column becomes DOUBLE), so any
+    non-NULL value refuses the sum as float_not_exact.
+    """
+
+    def step(self, value: Any) -> None:
+        if value is not None:
+            self.float_seen = True
+
+
 class ColdRebuildSubstrate:
     """
     SQL substrate adapter (supporting built-in `sqlite3` and optional `duckdb`)
@@ -195,6 +221,7 @@ class ColdRebuildSubstrate:
         if self.backend == "sqlite" and hasattr(self.conn, "create_aggregate"):
             self.conn.create_aggregate("SMPL_DEC_SUM", 1, _SqliteDecimalSum)
             self.conn.create_aggregate("SMPL_STRICT_SUM", 1, _SqliteStrictSum)
+            self.conn.create_aggregate("SMPL_FLOAT_SUM", 1, _SqliteFloatSum)
         if self.backend == "sqlite" and hasattr(self.conn, "create_collation"):
             self.conn.create_collation("SMPL_EXTREMUM_CMP", _sqlite_extremum_cmp)
 
@@ -237,8 +264,8 @@ class ColdRebuildSubstrate:
     def _sync_observed_changes(self) -> None:
         """Record the adapter's own writes as observed.
 
-        Callers audit first, so an unobserved write is revoked before the
-        counters move past it; this never absorbs one.
+        Every caller audits first, so the counters never move past a write
+        the adapter did not make.
         """
         self._observed_changes = int(getattr(self.conn, "total_changes", 0) or 0)
         self._observed_data_version = self._data_version()
@@ -861,11 +888,15 @@ class ColdRebuildSubstrate:
         kinds = self._predicate_kinds.get(rel, {})
         if preserve_types:
             for column in relevant:
-                if len(kinds.get(column, set()) - {"null"}) > 1:
-                    raise SourceTypeRefused(
-                        "Incompatible predicate types; source type identity was coerced",
-                        reason="incompatible_source_types",
+                seen_kinds = kinds.get(column, set()) - {"null"}
+                if len(seen_kinds) > 1:
+                    message = (
+                        "Incompatible predicate types; source type identity was coerced"
                     )
+                    if "float" in seen_kinds:
+                        # A float beside exact values is refused by name.
+                        raise FloatNotExact(message)
+                    raise SourceTypeRefused(message, reason="incompatible_source_types")
         out: list[dict[str, Any]] = []
         for raw_row in cur.fetchall():
             row_dict: dict[str, Any] = {}
@@ -907,8 +938,10 @@ class ColdRebuildSubstrate:
     def _sum_fn(self, relation: str, column: str | None) -> str:
         if self.backend != "sqlite":
             return "SUM"
-        decimal_cols = self._table_decimal_cols.get(relation, set())
-        if column is not None and column.lower() in decimal_cols:
+        col = column.lower() if column is not None else None
+        if col is not None and col in self._table_float_cols.get(relation, set()):
+            return "SMPL_FLOAT_SUM"
+        if col is not None and col in self._table_decimal_cols.get(relation, set()):
             return "SMPL_DEC_SUM"
         return "SMPL_STRICT_SUM"
 
@@ -1098,7 +1131,13 @@ class ColdRebuildSubstrate:
             sql += f" GROUP BY {', '.join(group_exprs)}"
         return sql, group_col_keys
 
-    def _normalize_group_val(self, val: Any, *, is_decimal_col: bool = False) -> Any:
+    def _normalize_group_val(
+        self, val: Any, *, is_decimal_col: bool = False, is_float_col: bool = False
+    ) -> Any:
+        if val is not None and is_float_col:
+            # INTEGER affinity reads an integral float back as an int; the
+            # column's sticky float taint refuses it like the exact fold does.
+            raise FloatNotExact("Boolean and float group keys are unsupported")
         if val is not None and is_decimal_col and isinstance(val, str):
             try:
                 val = Decimal(val)
@@ -1106,11 +1145,8 @@ class ColdRebuildSubstrate:
                 pass
         if isinstance(val, float):
             if not is_decimal_col:
-                # Same refusal as the exact fold's group keys, typed so it
-                # reaches the uncacheable outcome.
-                raise FloatNotExact(
-                    "Boolean and float group keys are unsupported (float_not_exact)"
-                )
+                # Same refusal as the exact fold's group keys.
+                return _checked_group_atom(val)
             # A verified decimal column read back through NUMERIC affinity.
             val = Decimal(repr(val))
         return _normalize_group_atom(val)
@@ -1162,17 +1198,23 @@ class ColdRebuildSubstrate:
             group_stats[()] = (Decimal(0), 0, 0)
 
         group_is_dec: list[bool] = []
+        group_is_float: list[bool] = []
         if isinstance(shape, MultiTableJoinShape):
             for q, c in shape.group_cols:
                 g_rel = shape.qualifier_to_relation(q)
                 group_is_dec.append(
                     c.lower() in self._table_decimal_cols.get(g_rel, set())
                 )
+                group_is_float.append(
+                    c.lower() in self._table_float_cols.get(g_rel, set())
+                )
         else:
             s_rel = normalize_relation(shape.relation)
             s_dec_cols = self._table_decimal_cols.get(s_rel, set())
+            s_float_cols = self._table_float_cols.get(s_rel, set())
             for c in shape.group_cols:
                 group_is_dec.append(c.lower() in s_dec_cols)
+                group_is_float.append(c.lower() in s_float_cols)
 
         for raw in rows:
             g_vals = tuple(
@@ -1180,6 +1222,9 @@ class ColdRebuildSubstrate:
                     v,
                     is_decimal_col=(
                         group_is_dec[idx] if idx < len(group_is_dec) else False
+                    ),
+                    is_float_col=(
+                        group_is_float[idx] if idx < len(group_is_float) else False
                     ),
                 )
                 for idx, v in enumerate(raw[:num_g])
@@ -1294,13 +1339,18 @@ class ColdRebuildSubstrate:
         When the boundary decision is `INVALIDATE` or `UNSUPPORTED` (`REREAD`), executes
         a grouped cold rebuild on the SQL substrate and returns `(decision, rebuilt_cache, True)`.
 
-        If that rebuild refuses the source evidence (`SourceTypeRefused`), the query
-        is not cacheable: the cache is emptied and unseeded, `cache.uncacheable_reason`
-        names the refusal (`"float_not_exact"`, `"invalid_evidence_type"`,
-        `"incompatible_source_types"`, ...), and `(UNSUPPORTED reason, cache, False)`
-        is returned, with reason `"uncacheable_float_aggregate"` for float evidence and
-        `"uncacheable_source_type"` otherwise. The caller answers from the origin query
-        and must not read `cache.values`, which certify nothing.
+        If that rebuild refuses the source evidence (`SourceTypeRefused`, of which
+        `FloatNotExact` covers a float SUM/AVG value, group key, predicate value,
+        join key or extremum value), the query is not cacheable: the cache is
+        emptied and unseeded (an aggregate cache also gets
+        `cache.uncacheable_reason` naming the refusal: `"float_not_exact"`,
+        `"invalid_evidence_type"`, `"incompatible_source_types"`, ...; extremum
+        and top-k caches are left invalidated), and `(UNSUPPORTED reason, cache,
+        False)` is returned, with reason `"uncacheable_float_aggregate"` for float
+        evidence and `"uncacheable_source_type"` otherwise. The caller answers
+        from the origin query and must not read the cache's values, which certify
+        nothing. Later events on a marked aggregate cache never PRESERVE or REPAIR
+        it; they rebuild, and a clean rebuild clears the mark.
         """
         if apply_to_substrate:
             self.apply_write_event(event, pk_col=pk_col)
@@ -1314,7 +1364,8 @@ class ColdRebuildSubstrate:
             try:
                 self.rebuild_topk_cache(cache)
             except SourceTypeRefused as refused:
-                return self._uncacheable(decision, refused), cache, False
+                # rebuild_topk_cache invalidated the cache before fetching.
+                return _uncacheable(decision, refused), cache, False
             return decision, cache, True
 
         if isinstance(cache, SortedMultisetExtremumCache):
@@ -1324,8 +1375,9 @@ class ColdRebuildSubstrate:
             try:
                 self.rebuild_extremum_cache(cache)
             except SourceTypeRefused as refused:
+                # rebuild_extremum_cache emptied and invalidated the cache.
                 cache.uncacheable_reason = refused.reason
-                return self._uncacheable(decision, refused), cache, False
+                return _uncacheable(decision, refused), cache, False
             cache.uncacheable_reason = None
             return decision, cache, True
 
@@ -1336,8 +1388,8 @@ class ColdRebuildSubstrate:
         try:
             rebuilt = self.rebuild_aggregate_cache(shape)
         except SourceTypeRefused as refused:
-            _mark_uncacheable(cache, refused.reason)
-            return self._uncacheable(decision, refused), cache, False
+            cache._drop_state(refused.reason)
+            return _uncacheable(decision, refused), cache, False
         cache.uncacheable_reason = None
         cache.values = dict(rebuilt.values)
         cache._group_state = dict(rebuilt._group_state)
@@ -1349,15 +1401,6 @@ class ColdRebuildSubstrate:
         cache._feature_identity = rebuilt._feature_identity
         cache._from_rows = True
         return decision, cache, True
-
-    @staticmethod
-    def _uncacheable(decision: Decision, refused: SourceTypeRefused) -> Decision:
-        outcome = (
-            UNCACHEABLE_FLOAT_AGGREGATE
-            if isinstance(refused, FloatNotExact)
-            else UNCACHEABLE_SOURCE_TYPE
-        )
-        return Decision.unsupported(outcome, decision.certificate)
 
     def rebuild_join_manager(self, manager: JoinCacheManager) -> AggregateCache:
         self.cold_rebuild_count += 1
@@ -1648,17 +1691,9 @@ class ColdRebuildSubstrate:
             ext_cache.rebuild(rows)
             return ext_cache
 
-        self._audit_unobserved_writes()
         rel = normalize_relation(shape.relation)
         dec_cols = self._table_decimal_cols.get(rel, set())
-        # Same policy as the row path: float extrema are refused, never
-        # converted. Verified decimals read back as REAL stay admitted.
-        if "float" in self._observed_kinds(rel, agg_col):
-            raise FloatNotExact(
-                "Boolean and float extremum values are unsupported (float_not_exact)"
-            )
-        for column in shape.group_cols:
-            self._require_group_kinds(rel, column)
+        float_cols = self._table_float_cols.get(rel, set())
         sql, group_col_keys = self.build_extremum_window_sql(ext_cache)
         cur = self.conn.execute(sql)
         fetched = cur.fetchall()
@@ -1680,16 +1715,25 @@ class ColdRebuildSubstrate:
                 if val is not None and c_name in dec_cols:
                     group_row[c_name] = Decimal(str(val))
                 else:
-                    group_row[c_name] = self._normalize_group_val(val)
+                    group_row[c_name] = self._normalize_group_val(
+                        val, is_float_col=c_name in float_cols
+                    )
             g_key = shape.extract_group_key(group_row)
 
             raw_agg = raw[num_g]
             rn = int(raw[num_g + 1])
             grp_cnt = int(raw[num_g + 2])
 
+            if raw_agg is not None and agg_col in float_cols:
+                # Sticky taint, as for SUM: an integral float may read back
+                # as an int, and the fold refuses float extremum values.
+                raise FloatNotExact("Boolean and float extremum values are unsupported")
             if raw_agg is not None and agg_col in dec_cols:
+                # A verified decimal read back through NUMERIC affinity.
                 comp_v = _comparable_extremum_val(Decimal(str(raw_agg)))
             else:
+                # A genuine float is refused (float_not_exact), as the exact
+                # fold and the event path refuse it, never made a Decimal.
                 comp_v = _comparable_extremum_val(raw_agg)
 
             ext_cache._group_counts[g_key] = grp_cnt

@@ -12,7 +12,12 @@ from enum import Enum
 import re
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
-from smplcache.predicates import AggregateFilter, Predicate as Predicate
+from smplcache.predicates import (
+    AggregateFilter,
+    FloatNotExact as FloatNotExact,
+    Predicate as Predicate,
+    SourceTypeRefused as SourceTypeRefused,
+)
 from smplcache.stateful_spec import AGGREGATE_VALUE, TopKSpec, exact_value_key
 
 
@@ -76,40 +81,6 @@ def _is_numeric_non_bool(val: Any) -> bool:
     return isinstance(val, (int, float, Decimal)) and not isinstance(val, bool)
 
 
-class SourceTypeRefused(TypeError):
-    """Source evidence whose type the exact fold does not admit.
-
-    Raised by cold-rebuild paths when the source types would make the cached
-    answer differ from the origin query (a string the SQL engine coerced into
-    a number, mixed join-key types, an unsupported predicate type). ``reason``
-    names the refusal; ``process_or_rebuild`` turns it into an UNSUPPORTED
-    ``uncacheable_source_type`` outcome so the caller answers from origin.
-    """
-
-    reason = "invalid_evidence_type"
-
-    def __init__(self, message: str, *, reason: str | None = None) -> None:
-        super().__init__(message)
-        if reason is not None:
-            self.reason = reason
-
-
-class FloatNotExact(SourceTypeRefused):
-    """A binary float was offered where an exact decimal is required.
-
-    Floats are admitted as source values: they pass through, compare by IEEE
-    equality and may key a row. They are never converted to ``Decimal`` for
-    arithmetic, because ``Decimal(str(x))`` shows a short decimal that is not
-    the float's value, and a repaired float SUM would not equal the engine's
-    order-dependent binary sum. Repair paths turn this into an INVALIDATE
-    decision with reason ``float_not_exact``; the result is recomputed from
-    origin. It subclasses ``TypeError`` (through ``SourceTypeRefused``) so older
-    handlers still fail closed.
-    """
-
-    reason = "float_not_exact"
-
-
 # Decision reason when a cold rebuild refuses float evidence: the query is not
 # cacheable and the caller answers it from the origin query instead.
 UNCACHEABLE_FLOAT_AGGREGATE = "uncacheable_float_aggregate"
@@ -120,12 +91,16 @@ UNCACHEABLE_SOURCE_TYPE = "uncacheable_source_type"
 
 @dataclass(frozen=True)
 class FloatKey:
-    """Row-identity key for a float join or primary-key value.
+    """Identity key for a float value normalized by ``_normalize_group_atom``.
 
     Tagged so a float key matches only an IEEE-equal float key (``0.0`` and
     ``-0.0`` match), never an int or Decimal: the same type-strict rule as
-    ``_values_equal``. GROUP BY keys never take this form; floats there are
-    refused by ``_checked_group_atom``.
+    ``_values_equal``. Seeded join and primary keys never take this form
+    (``JoinAuxState.from_tables`` refuses float keys as ``float_not_exact``),
+    and neither do certified GROUP BY keys (``_checked_group_atom`` refuses
+    them). It does key ``AggregateCache`` values built directly with float
+    keys (``AggregateCache(values=...)``, ``add``, ``sub``), so the store wire
+    format encodes it as ``float_key``.
     """
 
     value: float
@@ -180,7 +155,9 @@ def _normalize_group_atom(val: Any) -> Any:
 def _checked_group_atom(val: Any) -> Any:
     # Python dicts equate True with 1; database group semantics vary by type.
     # Float grouping also depends on the database's numeric representation.
-    if isinstance(val, (bool, float)):
+    if isinstance(val, float):
+        raise FloatNotExact("Boolean and float group keys are unsupported")
+    if isinstance(val, bool):
         raise TypeError("Boolean and float group keys are unsupported")
     return _normalize_group_atom(val)
 
@@ -698,6 +675,18 @@ class AggregateCache:
     # Set when a cold rebuild refused the query (e.g. "float_not_exact"):
     # ``values`` then certify nothing and the answer comes from origin.
     uncacheable_reason: str | None = field(default=None, init=False)
+
+    def _drop_state(self, uncacheable_reason: str | None = None) -> None:
+        """Empty and unseed the cache so no stale value stays servable.
+
+        With a reason, the query is marked uncacheable: ``process_event`` then
+        never PRESERVEs or REPAIRs it, so every event leads to a rebuild.
+        """
+        self.values.clear()
+        self._group_state.clear()
+        self._distinct_counts.clear()
+        self._from_rows = False
+        self.uncacheable_reason = uncacheable_reason
 
     def _set_shape_profile(self, shape: QueryShape) -> None:
         from smplcache.context import semantic_identity
@@ -1384,6 +1373,13 @@ def process_event(
     shape: QueryShape, cache: AggregateCache, event: WriteEvent
 ) -> Decision:
     decision = certify_event(shape, event)
+    if cache.uncacheable_reason is not None and decision.kind in (
+        DecisionKind.PRESERVE,
+        DecisionKind.REPAIR,
+    ):
+        # A refused cache holds nothing to preserve or repair; only a clean
+        # rebuild may make the query cacheable again.
+        return Decision.invalidate(cache.uncacheable_reason, decision.certificate)
     if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR) and (
         shape.count_distinct
         or shape.having is not None

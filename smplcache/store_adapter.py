@@ -44,8 +44,10 @@ from smplcache.smplcache import (
     Certificate,
     Decision,
     DecisionKind,
+    FloatKey,
     NULL_GROUP_KEY,
     QueryShape,
+    SourceTypeRefused,
     WriteEvent,
     certify_event,
     normalize_relation,
@@ -121,6 +123,8 @@ def _encode_typed_item(val: Any) -> dict[str, Any]:
         return {"t": "int", "v": val}
     if isinstance(val, float):
         return {"t": "float", "v": val}
+    if isinstance(val, FloatKey):
+        return {"t": "float_key", "v": val.value}
     if isinstance(val, Decimal):
         return {"t": "decimal", "v": str(val)}
     if isinstance(val, str):
@@ -153,6 +157,8 @@ def _decode_typed_item(item: Any) -> Any:
         return int(v)  # type: ignore[arg-type]
     if t == "float":
         return float(v)  # type: ignore[arg-type]
+    if t == "float_key":
+        return FloatKey(float(v))  # type: ignore[arg-type]
     if t == "decimal":
         return Decimal(str(v))
     if t == "str":
@@ -1047,6 +1053,38 @@ class RegisteredShapesRegistry:
         ),
         substrate: ColdRebuildSubstrate,
     ) -> None:
+        try:
+            self._rebuild_runtime_state(shape, runtime_state, substrate)
+        except SourceTypeRefused as refused:
+            # Refused, not an error: the certified INVALIDATE already removed
+            # the stored value, so reads go to origin. The runtime state must
+            # not stay seeded either, or a later REPAIR would publish a value
+            # that silently omits the refused rows (e.g. float_not_exact).
+            self._invalidate_runtime_state(
+                runtime_state, self.aux_states.get(shape.name)
+            )
+            cache = (
+                runtime_state.cache
+                if isinstance(runtime_state, JoinCacheManager)
+                else runtime_state
+            )
+            if isinstance(cache, AggregateCache):
+                cache.uncacheable_reason = refused.reason
+            return
+        self.store.set(shape.name, _extract_runtime_values(runtime_state))
+
+    def _rebuild_runtime_state(
+        self,
+        shape: QueryShape | MultiTableJoinShape | SetOperationShape,
+        runtime_state: (
+            AggregateCache
+            | JoinCacheManager
+            | SortedMultisetExtremumCache
+            | TopKCache
+            | SetCache
+        ),
+        substrate: ColdRebuildSubstrate,
+    ) -> None:
         if isinstance(runtime_state, JoinCacheManager):
             substrate.rebuild_join_manager(runtime_state)
         elif isinstance(runtime_state, SetCache):
@@ -1099,7 +1137,6 @@ class RegisteredShapesRegistry:
                 )
                 old_aux.__dict__.update(new_aux.__dict__)
                 self.aux_states[shape.name] = old_aux
-        self.store.set(shape.name, _extract_runtime_values(runtime_state))
 
     @staticmethod
     def _event_payload_signature(event: WriteEvent) -> tuple[Any, ...]:

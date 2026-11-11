@@ -43,6 +43,17 @@ class IdleBoundary:
     offset: int
 
 
+class PeekedBatch(list[tuple[dict[str, Any], int]]):
+    """Peeked ``(payload, offset)`` transactions, plus whether they drained
+    the slot through the frontier read by that peek."""
+
+    def __init__(
+        self, transactions: list[tuple[dict[str, Any], int]], exhausted: bool
+    ) -> None:
+        super().__init__(transactions)
+        self.exhausted = exhausted
+
+
 class PostgresSource:
     def __init__(
         self,
@@ -379,9 +390,29 @@ class PostgresSource:
 
     def peek(
         self, identity: Identity, durable_offset: int
-    ) -> tuple[dict[str, Any], int, bool] | IdleBoundary:
-        """Next committed transaction, its commit LSN, and whether it was the
-        last admitted transaction through the flushed frontier read here."""
+    ) -> tuple[dict[str, Any], int] | IdleBoundary:
+        """The next committed transaction after the slot, or the idle frontier."""
+        batch = self.peek_many(identity, durable_offset, 1)
+        return batch if isinstance(batch, IdleBoundary) else batch[0]
+
+    def peek_many(
+        self, identity: Identity, durable_offset: int, max_transactions: int
+    ) -> PeekedBatch | IdleBoundary:
+        """Up to ``max_transactions`` consecutive committed transactions.
+
+        wal2json format-version 1 emits one row per transaction, so the native
+        ``upto_nchanges`` count is a transaction count. The rows are cut on the
+        server so that together they stay within ``max_bytes`` (the first row
+        alone is held to the same per-transaction cap as before) and within
+        ``max_events``. Nothing is acknowledged here.
+
+        ``exhausted`` is true only when the batch holds every admitted
+        transaction the slot had through the flushed frontier read here.
+        """
+        require(
+            type(max_transactions) is int and 1 <= max_transactions <= 1024,
+            "invalid_coalesce_limit",
+        )
         self.health(identity, durable_offset)
         with self.connection(autocommit=True) as conn:
             frontier = conn.execute(
@@ -393,16 +424,25 @@ class PostgresSource:
             require(origin is not None, "control_origin_required")
             # Server-side byte cap prevents an oversized transaction from being
             # transferred/decoded in the worker. It is refused without an ack.
-            # Two rows: the second only tells whether the first exhausted the
-            # slot through ``frontier`` (it is decoded again next poll).
+            # Later rows are only transferred while the running total fits.
             rows = conn.execute(
-                "SELECT lsn::text, CASE WHEN octet_length(data) <= %s THEN data ELSE NULL END, octet_length(data) FROM pg_logical_slot_peek_changes(%s, %s::pg_lsn, 2, 'format-version', '1', 'include-lsn', 'true', 'include-xids', 'true', 'include-types', 'true', 'filter-origins', %s, 'add-tables', %s) LIMIT 2",
+                "SELECT lsn, CASE WHEN n <= %s THEN data ELSE NULL END, n, total FROM ("
+                "SELECT c.lsn::text AS lsn, c.data, octet_length(c.data) AS n, c.ord,"
+                " count(*) OVER () AS total,"
+                " sum(octet_length(c.data)) OVER (ORDER BY c.ord) AS running"
+                " FROM pg_logical_slot_peek_changes(%s, %s::pg_lsn, %s,"
+                " 'format-version', '1', 'include-lsn', 'true', 'include-xids', 'true',"
+                " 'include-types', 'true', 'filter-origins', %s, 'add-tables', %s)"
+                " WITH ORDINALITY AS c(lsn, xid, data, ord)"
+                ") AS t WHERE ord = 1 OR running <= %s ORDER BY ord",
                 (
                     self.limits.max_bytes,
                     self.slot,
                     frontier,
+                    max_transactions,
                     origin[0],
                     ",".join(sorted(self.relations)),
+                    self.limits.max_bytes,
                 ),
             ).fetchall()
             if not rows:
@@ -410,31 +450,40 @@ class PostgresSource:
                 if boundary is None:
                     raise ProductionError("native_idle_lsn_required")
                 return IdleBoundary(boundary)
-            row = rows[0]
-            require(row[1] is not None, "transaction_bytes_limit")
-            payload = json.loads(
-                row[1],
-                parse_float=Decimal,
-                object_pairs_hook=_unique,
-                parse_constant=lambda _: require(False, "nonfinite_source_number"),
-            )
-            require(
-                type(payload) is dict
-                and type(payload.get("change")) is list
-                and payload.get("xid") is not None,
-                "incomplete_native_transaction",
-            )
-            require(
-                len(payload["change"]) <= self.limits.max_events,
-                "transaction_event_limit",
-            )
-            offset = parse_postgres_lsn(row[0])
-            require(offset is not None, "native_commit_lsn_required")
-            # The SQL function's LSN is the authoritative consumption boundary;
-            # runtime event clocks are stamped from it by RuntimeCatalog.
-            if offset is None:
-                raise ProductionError("native_commit_lsn_required")
-            return payload, offset, len(rows) == 1
+            batch: list[tuple[dict[str, Any], int]] = []
+            events = 0
+            for row in rows:
+                require(row[1] is not None, "transaction_bytes_limit")
+                payload = json.loads(
+                    row[1],
+                    parse_float=Decimal,
+                    object_pairs_hook=_unique,
+                    parse_constant=lambda _: require(False, "nonfinite_source_number"),
+                )
+                require(
+                    type(payload) is dict
+                    and type(payload.get("change")) is list
+                    and payload.get("xid") is not None,
+                    "incomplete_native_transaction",
+                )
+                require(
+                    len(payload["change"]) <= self.limits.max_events,
+                    "transaction_event_limit",
+                )
+                if batch and events + len(payload["change"]) > self.limits.max_events:
+                    break
+                offset = parse_postgres_lsn(row[0])
+                # The SQL function's LSN is the authoritative consumption
+                # boundary; runtime event clocks are stamped from it.
+                if offset is None:
+                    raise ProductionError("native_commit_lsn_required")
+                require(not batch or offset > batch[-1][1], "source_gap_or_reorder")
+                events += len(payload["change"])
+                batch.append((payload, offset))
+            # Every row decoded up to the frontier was admitted, and decoding
+            # stopped short of the requested count, so nothing was left behind.
+            exhausted = len(batch) == rows[0][3] < max_transactions
+            return PeekedBatch(batch, exhausted)
 
     def acknowledge(
         self,
@@ -566,8 +615,20 @@ TRANSIENT_POLL_REASONS = frozenset(
 
 class PostgresWorker:
     def __init__(
-        self, source: PostgresSource, catalog: RuntimeCatalog, publisher: Publisher
+        self,
+        source: PostgresSource,
+        catalog: RuntimeCatalog,
+        publisher: Publisher,
+        *,
+        max_coalesce: int = 64,
     ) -> None:
+        """``max_coalesce`` caps how many committed transactions one generation
+        may carry. 1 publishes every transaction as its own generation."""
+        require(
+            type(max_coalesce) is int and 1 <= max_coalesce <= 1024,
+            "invalid_coalesce_limit",
+        )
+        self.max_coalesce = max_coalesce
         require(
             source.relations == catalog.relations, "source_catalog_relation_mismatch"
         )
@@ -606,7 +667,7 @@ class PostgresWorker:
         require(doc["manifest"] is not None, "aligned_snapshot_required")
         previous = doc["manifest"]["offset"]
         try:
-            batch = self.source.peek(p.identity, previous)
+            batch = self.source.peek_many(p.identity, previous, self.max_coalesce)
             if isinstance(batch, IdleBoundary):
                 # Batch idle metadata writes so the worker does not continuously
                 # chase its own control WAL. Every acknowledged frontier was
@@ -637,19 +698,19 @@ class PostgresWorker:
                     )
                     p.mirror.put(doc["manifest"])
                 return False
-            payload, offset, exhausted = batch
-            # Crash/restart can return the last committed transaction again.
+            # Crash/restart can return already-published transactions again.
             # Recovery first acknowledges the durable boundary without replay.
-            if offset <= previous:
+            if batch[0][1] <= previous:
                 # The committed generation may never have reached Redis (a
                 # crash or mirror failure after commit): republish it first.
                 p.mirror.put(doc["manifest"])
                 self.source.acknowledge(p.authority, p.identity, previous)
                 return True
-            self.catalog.apply(
+            # One generation, one signed head and one slot acknowledgement for
+            # every transaction the slot already holds, up to max_coalesce.
+            self.catalog.apply_many(
                 p,
-                payload,
-                offset,
+                list(batch),
                 previous,
                 # Runs only after Authority.publish returned: last_committed is
                 # the document that publish durably committed.
@@ -660,10 +721,10 @@ class PostgresWorker:
                     committed=p.authority.last_committed,
                 ),
                 state=(doc, observed_at),
-                # ``observed_at`` was read before the peek's frontier. If this
-                # transaction exhausted the slot through that frontier, every
-                # commit before ``observed_at`` is now reflected.
-                observed_at=observed_at if exhausted else None,
+                # ``observed_at`` was read before the peek's frontier. If the
+                # batch drained the slot through that frontier, every commit
+                # before ``observed_at`` is now reflected.
+                observed_at=observed_at if batch.exhausted else None,
             )
             return True
         except PostCommitError:

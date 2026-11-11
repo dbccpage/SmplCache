@@ -362,7 +362,28 @@ class RuntimeCatalog:
         acknowledge: Callable[[int], None],
         state: tuple[dict[str, Any], int] | None = None,
     ) -> dict[str, Any]:
-        """Only complete wal2json-v1 committed transaction envelopes are admitted.
+        """Publish one committed transaction as one generation (see apply_many)."""
+        return self.apply_many(
+            publisher, [(payload, offset)], previous_offset, acknowledge, state=state
+        )
+
+    def apply_many(
+        self,
+        publisher: Publisher,
+        transactions: Sequence[tuple[dict[str, Any], int]],
+        previous_offset: int,
+        acknowledge: Callable[[int], None],
+        state: tuple[dict[str, Any], int] | None = None,
+    ) -> dict[str, Any]:
+        """Publish consecutive committed transactions as one generation.
+
+        Only complete wal2json-v1 committed transaction envelopes are admitted,
+        in strictly increasing commit-LSN order. Each is ingested in order, as
+        it would be one generation at a time; only the intermediate states are
+        not published. The generation's offset is the last commit LSN, so the
+        slot is acknowledged once, after the single durable publish. The
+        events of all transactions together stay within ``max_events``, which
+        also bounds the receipts.
 
         ``state`` is the caller's authority view from the same poll. Reusing it
         avoids a second read; it is only an early check, because
@@ -373,21 +394,45 @@ class RuntimeCatalog:
             publisher.identity.queries == self.fingerprint, "query_catalog_mismatch"
         )
         require(
-            type(payload) is dict
-            and type(payload.get("change")) is list
-            and payload.get("xid") is not None,
+            type(transactions) in (list, tuple) and len(transactions) > 0,
             "complete_transaction_required",
         )
-        require(
-            len(payload["change"]) <= publisher.authority.limits.max_events,
-            "transaction_event_limit",
-        )
-        wire = encode(payload, publisher.authority.limits)
+        limits = publisher.authority.limits
+        hashes: list[str] = []
+        total_events = 0
+        last = -1
+        for payload, tx_offset in transactions:
+            require(
+                type(payload) is dict
+                and type(payload.get("change")) is list
+                and payload.get("xid") is not None,
+                "complete_transaction_required",
+            )
+            require(
+                type(tx_offset) is int and tx_offset > last,
+                "old_or_reordered_source_offset",
+            )
+            last = tx_offset
+            total_events += len(payload["change"])
+            require(total_events <= limits.max_events, "transaction_event_limit")
+            hashes.append(digest(encode(payload, limits)))
         require(
             publisher.identity.binary == binary_fingerprint(), "binary_version_mismatch"
         )
-        transaction_id = f"wal:{offset}:{payload['xid']}"
-        payload_hash = digest(wire)
+        offset = last
+        first_payload = transactions[0][0]
+        if len(transactions) == 1:
+            transaction_id = f"wal:{offset}:{first_payload['xid']}"
+            payload_hash = hashes[0]
+        else:
+            transaction_id = (
+                f"wal:{offset}:{first_payload['xid']}..{transactions[-1][0]['xid']}"
+                f":{len(transactions)}"
+            )
+            payload_hash = digest(
+                ["coalesced", [[o, h] for (_, o), h in zip(transactions, hashes)]]
+            )
+        require(len(transaction_id) <= 256, "invalid_transaction_identity")
         doc, now = state if state is not None else publisher.authority.view()
         publisher.authority._owns(doc, publisher.lease, now)
         require(doc["identity"] == asdict(publisher.identity), "identity_mismatch")
@@ -413,18 +458,21 @@ class RuntimeCatalog:
                 )
         require(current["offset"] == previous_offset, "source_gap_or_reorder")
         require(offset > previous_offset, "old_or_reordered_source_offset")
-        normalized = deepcopy(payload)
-        normalized["nextlsn"] = lsn_text(offset)
-        for change in normalized["change"]:
-            require(
-                type(change) is dict
-                and type(change.get("table")) is str
-                and type(change.get("schema")) is str,
-                "qualified_native_relation_required",
-            )
-            relation = change["schema"] + "." + change["table"]
-            require(relation in self.relations, "foreign_native_relation")
-            change["table"] = relation
+        normalized_all: list[dict[str, Any]] = []
+        for payload, tx_offset in transactions:
+            normalized = deepcopy(payload)
+            normalized["nextlsn"] = lsn_text(tx_offset)
+            for change in normalized["change"]:
+                require(
+                    type(change) is dict
+                    and type(change.get("table")) is str
+                    and type(change.get("schema")) is str,
+                    "qualified_native_relation_required",
+                )
+                relation = change["schema"] + "." + change["table"]
+                require(relation in self.relations, "foreign_native_relation")
+                change["table"] = relation
+            normalized_all.append(normalized)
         outputs, snapshots = {}, {}
         receipts: list[dict[str, Any]] = []
         for binding in self.bindings:
@@ -447,12 +495,20 @@ class RuntimeCatalog:
             runtime = binding.build({rel: [] for rel in binding.relations})
             processor = self._processor(binding, publisher.identity)
             processor.restore_checkpoint(current["snapshot"][binding.key], runtime)
-            decisions, runtime = processor.ingest(normalized, runtime)
-            require(processor._active_tx_id is None, "incomplete_transaction")
-            valid = not processor.is_invalidated and not any(
-                d.kind in (DecisionKind.INVALIDATE, DecisionKind.UNSUPPORTED)
-                for d in decisions
-            )
+            decisions: list[Any] = []
+            valid = True
+            for normalized in normalized_all:
+                tx_decisions, runtime = processor.ingest(normalized, runtime)
+                require(processor._active_tx_id is None, "incomplete_transaction")
+                decisions.extend(tx_decisions)
+                valid = not processor.is_invalidated and not any(
+                    d.kind in (DecisionKind.INVALIDATE, DecisionKind.UNSUPPORTED)
+                    for d in tx_decisions
+                )
+                if not valid:
+                    # Per-transaction publication would freeze this binding at
+                    # the invalidating transaction; later ones skip it.
+                    break
             encode(
                 {"outputs": outputs, "snapshot": snapshots, "receipts": receipts},
                 publisher.authority.limits,

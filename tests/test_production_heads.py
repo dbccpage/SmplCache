@@ -28,11 +28,15 @@ from smplcache.production_heads import (
 )
 
 
+MS = 1_000_000  # integer nanoseconds per millisecond
+SECOND = 1_000 * MS
+
+
 class Clock:
     def __init__(self) -> None:
-        self.now = 1_000_000.0
+        self.now = 1_000_000 * SECOND
 
-    def __call__(self) -> float:
+    def __call__(self) -> int:
         return self.now
 
 
@@ -209,35 +213,35 @@ def test_cached_verification_never_covers_different_bytes(heads):
     # A cached head is still subject to expiry on every read.
     heads["publisher"].recover()
     assert r.read("a", token(heads)).hit
-    heads["clock"].now += 5.1
+    heads["clock"].now += 5_100 * MS
     assert r.read("a", token(heads)).reason == "head_expired"
 
 
 def test_head_expiry_bounds_worker_death(heads):
     r, clock = heads["reader"], heads["clock"]
     assert r.read("a", token(heads)).hit
-    clock.now += 4.9
+    clock.now += 4_900 * MS
     assert r.read("a", token(heads)).hit
-    clock.now += 0.2  # 5.1 s after signing; the worker never re-signed
+    clock.now += 200 * MS  # 5.1 s after signing; the worker never re-signed
     assert r.read("a", token(heads)).reason == "head_expired"
 
 
 def test_attestation_expiry_and_refresh_rate(heads):
     h = heads
     assert h["calls"] == [1]
-    h["clock"].now += 1.0  # below attest_ttl // 3: cached result reused
+    h["clock"].now += 1_000 * MS  # below attest_ttl // 3: cached result reused
     h["publisher"].recover()
     assert h["calls"] == [1]
-    h["clock"].now += 1.5  # 2.5 s >= 6 s // 3: reconcile again
+    h["clock"].now += 1_500 * MS  # 2.5 s >= 6 s // 3: reconcile again
     h["publisher"].recover()
     assert h["calls"] == [1, 1]
     # A head re-signed later cannot extend an older attestation: attested at
     # t, re-signed at t+1.9 s with the cached result, read at t+6.1 s while the
     # head itself (4.2 s old) is still unexpired.
-    h["clock"].now += 1.9
+    h["clock"].now += 1_900 * MS
     h["publisher"].recover()
     assert h["calls"] == [1, 1]
-    h["clock"].now += 4.2
+    h["clock"].now += 4_200 * MS
     assert h["reader"].read("a", token(h)).reason == "attestation_expired"
 
 
@@ -245,7 +249,7 @@ def test_native_revocation_is_observed_within_the_bound(heads):
     h = heads
     assert h["reader"].read("a", token(h)).hit
     h["granted"].pop("alice")
-    h["clock"].now += 2.1  # next re-sign reconciles (6 s // 3 = 2 s)
+    h["clock"].now += 2_100 * MS  # next re-sign reconciles (6 s // 3 = 2 s)
     h["publisher"].recover()
     assert h["reader"].read("a", token(h)).reason == "authorization_not_attested"
 
@@ -268,7 +272,7 @@ def test_revocation_without_any_worker_put_is_bounded_by_head_expiry(heads):
     h["authority"].revoke()
     # Readers never see the authority; the unexpired head is the bound.
     assert h["reader"].read("a", old).hit
-    h["clock"].now += 5.1
+    h["clock"].now += 5_100 * MS
     assert h["reader"].read("a", old).reason == "head_expired"
 
 
@@ -290,7 +294,7 @@ def test_reordered_or_replayed_publication_cannot_mix_generations(heads):
     # until its own expiry (the documented replay bound), never after.
     client.set(mirror.keys.head, old_head)
     assert r.read("a", token(h)).value == {(): Decimal(1)}
-    h["clock"].now += 5.1
+    h["clock"].now += 5_100 * MS
     assert r.read("a", token(h)).reason == "head_expired"
 
 
@@ -343,3 +347,16 @@ def test_head_policy_bounds():
         HeadPolicy(head_ttl_ms=31_000).validate(Limits())
     with pytest.raises(ProductionError, match="head_key_requires_32_bytes"):
         HeadSigner(b"short")
+
+
+def test_float_clock_is_refused():
+    # Clocks are integer nanoseconds; a float clock (time.time) is refused by
+    # name instead of being rounded into the freshness or expiry arithmetic.
+    from smplcache.production_heads import _now_ms
+
+    with pytest.raises(ProductionError, match="clock_must_return_integer_ns"):
+        _now_ms(lambda: 1_000_000.0)
+    tokens = TokenAuthority(b"t" * 32, "test", clock=lambda: 1_000_000.0)
+    with pytest.raises(ProductionError, match="clock_must_return_integer_ns"):
+        tokens._now_s()
+    assert _now_ms(lambda: 5_100 * MS + 999_999) == 5_100

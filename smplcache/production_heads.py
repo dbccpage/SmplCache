@@ -102,8 +102,12 @@ class HeadVerifier:
             raise ProductionError("invalid_head_signature") from exc
 
 
-def _now_ms(clock: Callable[[], float]) -> int:
-    return int(clock() * 1000)
+def _now_ms(clock: Callable[[], int]) -> int:
+    # Clocks return integer nanoseconds (time.time_ns); no float enters the
+    # freshness arithmetic on the authorization path.
+    now = clock()
+    require(type(now) is int, "clock_must_return_integer_ns")
+    return now // 1_000_000
 
 
 class _Keys:
@@ -174,7 +178,7 @@ class SignedMirror(RedisMirror):
         policy: HeadPolicy = HeadPolicy(),
         ttl_seconds: int = 120,
         limits: Limits = Limits(),
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], int] = time.time_ns,
     ) -> None:
         super().__init__(client, namespace, ttl_seconds=ttl_seconds, limits=limits)
         policy.validate(limits)
@@ -272,7 +276,7 @@ class BoundedReader:
         verifier: HeadVerifier,
         *,
         limits: Limits = Limits(),
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], int] = time.time_ns,
     ) -> None:
         self.client, self.identity, self.tokens = client, identity, tokens
         self.verifier, self.limits, self.clock = verifier, limits, clock

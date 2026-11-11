@@ -724,11 +724,17 @@ class TokenAuthority:
     """
 
     def __init__(
-        self, key: bytes, audience: str, *, clock: Callable[[], float] = time.time
+        self, key: bytes, audience: str, *, clock: Callable[[], int] = time.time_ns
     ) -> None:
         require(type(key) is bytes and len(key) >= 32, "token_key_requires_256_bits")
         require(type(audience) is str and bool(audience), "token_audience_required")
         self.key, self.audience, self.clock = key, audience, clock
+
+    def _now_s(self) -> int:
+        # Integer nanoseconds in, whole seconds out; a float clock is refused.
+        now = self.clock()
+        require(type(now) is int, "clock_must_return_integer_ns")
+        return now // 1_000_000_000
 
     def issue(
         self,
@@ -765,7 +771,7 @@ class TokenAuthority:
             "context": context,
             "epoch": policy_epoch,
             "minimum_offset": minimum_offset,
-            "expires": int(self.clock()) + ttl_seconds,
+            "expires": self._now_s() + ttl_seconds,
         }
         payload = base64.urlsafe_b64encode(canonical(data).encode()).rstrip(b"=")
         signature = hmac.new(self.key, payload, hashlib.sha256).hexdigest().encode()
@@ -809,7 +815,7 @@ class TokenAuthority:
         )
         require(type(data["epoch"]) is int and data["epoch"] == epoch, "revoked_token")
         require(
-            type(data["expires"]) is int and data["expires"] > self.clock(),
+            type(data["expires"]) is int and data["expires"] > self._now_s(),
             "expired_token",
         )
         require(

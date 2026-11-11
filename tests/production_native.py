@@ -432,6 +432,7 @@ def bounded(stack, grants=None, policy=HEAD_TEST_POLICY):
         namespace,
         authority=stack["authority"],
         identity=stack["identity"],
+        lease=stack["publisher"].lease,
         signer=signer,
         attest=stack["source"].attestation(stack["identity"], grants),
         policy=policy,
@@ -482,17 +483,17 @@ def test_production_read_contention_during_publication(mode):
         commits: list[tuple[int, float]] = []
         worker_errors: list[str] = []
 
-        def write():
+        def write(halt=stop, log=commits):
             with psycopg.connect(s["dsn"], autocommit=True) as conn:
                 k = 0
-                while not stop.is_set():
+                while not halt.is_set():
                     k += 1
                     conn.execute(f"UPDATE {table} SET amount = amount + 1 WHERE id = 1")
-                    commits.append((k, time.monotonic()))
+                    log.append((k, time.monotonic()))
                     time.sleep(write_interval)
 
-        def work():
-            while not stop.is_set():
+        def work(halt=stop):
+            while not halt.is_set():
                 try:
                     if not s["worker"].poll():
                         time.sleep(0.01)
@@ -549,8 +550,15 @@ def test_production_read_contention_during_publication(mode):
         reads = len(latencies)
         hits = reasons.get("hit", 0)
 
-        # Origin at equal concurrency: each reader holds one pooled connection.
+        # Origin at equal concurrency AND equal write load: the same writer
+        # cadence and the worker keep running while origin SQL is measured.
+        # Each origin reader holds one pooled connection.
         origin_stop = threading.Event()
+        origin_commits: list[tuple[int, float]] = []
+        background = [
+            threading.Thread(target=write, args=(origin_stop, origin_commits)),
+            threading.Thread(target=work, args=(origin_stop,)),
+        ]
 
         def origin(_):
             samples = []
@@ -564,11 +572,15 @@ def test_production_read_contention_during_publication(mode):
             return samples
 
         origin_before = _source_activity(s["conn"])
+        for thread in background:
+            thread.start()
         with ThreadPoolExecutor(max_workers=readers) as pool:
             futures = [pool.submit(origin, i) for i in range(readers)]
             time.sleep(seconds)
             origin_stop.set()
             origin_samples = [ms for f in futures for ms in f.result()]
+        for thread in background:
+            thread.join(timeout=30)
         origin_after = _source_activity(s["conn"])
 
         evidence = {

@@ -130,6 +130,30 @@ epoch), attested subject and context, read-your-writes offset, record
 generation and record digest all check. Every other outcome is a named miss
 that must execute origin SQL.
 
+Signing is fenced: `SignedMirror` is bound to the worker's `Lease` and refuses
+to sign unless that lease is the authority's current, unexpired owner. This is
+an enforcement point in the worker code, not a cryptographic one: a process
+that retains the private key outside this code can still sign, so the key must
+be held only by the worker and rotated when a worker is retired. The signed
+manifest must be byte-identical (canonical typed encoding) to the authority's
+current generation; Python equality, which treats `Decimal(1)` and `True` as
+equal, is not used. Every deadline in a head (expiry, freshness observation,
+attestation time) is anchored to a local timestamp sampled *before* the
+authoritative read, so a delay or a revocation during signing can only shorten
+how long the head is honored.
+
+Monotonic reads hold per `BoundedReader` instance: once it has served
+generation G, it refuses any head below G (`generation_regressed`), including
+a replayed, still-signed older head. Different reader processes or hosts do
+not share that floor, so a newly started reader can be served a replayed older
+head until that head expires.
+
+Token custody is unchanged from the strict path and is a stated limitation:
+`TokenAuthority` uses one symmetric HMAC key to both issue and verify grants,
+so every reader host that verifies grants can also mint them. Reader hosts
+must therefore be trusted token issuers. Asymmetric grants (issuer signs,
+readers only verify) are open follow-up work.
+
 Bound, stated as an invariant: no bounded read is authorized more than
 `head_ttl_ms + attest_ttl_ms` after a privilege revocation commits, and no hit
 is served more than `head_ttl_ms` after the worker stops signing, plus clock

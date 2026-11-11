@@ -28,12 +28,14 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import hashlib
+import threading
 import time
 from typing import Any, Callable, Mapping
 
 from smplcache.production import (
     Authority,
     Identity,
+    Lease,
     Limits,
     ProductionError,
     ReadResult,
@@ -169,6 +171,7 @@ class SignedMirror(RedisMirror):
         *,
         authority: Authority,
         identity: Identity,
+        lease: Lease,
         signer: HeadSigner,
         attest: Attestation,
         policy: HeadPolicy = HeadPolicy(),
@@ -181,7 +184,9 @@ class SignedMirror(RedisMirror):
         require(
             policy.head_ttl_ms <= ttl_seconds * 1000, "head_outlives_mirror_records"
         )
+        require(isinstance(lease, Lease), "signing_lease_required")
         self.authority, self.identity, self.signer = authority, identity, signer
+        self.lease = lease
         self.attest, self.policy, self.clock = attest, policy, clock
         self.keys = _Keys(namespace)
         self._attested: tuple[int, dict[str, list[str]]] | None = None
@@ -214,16 +219,30 @@ class SignedMirror(RedisMirror):
             self.withdraw(str(exc)[:256])
 
     def sign(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        # Every deadline in the head is anchored to t0, sampled BEFORE the
+        # authoritative read. A delay after the read (or a revocation that
+        # commits during it) can then only shorten, never extend, how long
+        # the head is honored: expires <= t0 + head_ttl <= revocation + head_ttl.
+        t0 = _now_ms(self.clock)
         doc, authority_now = self.authority.view()
+        # Fenced: only the current, unexpired owner may sign.
+        self.authority._owns(doc, self.lease, authority_now)
         require(doc["identity"] == asdict(self.identity), "identity_mismatch")
         require(doc["status"] == "ready", "source_not_ready")
-        require(doc["manifest"] == manifest, "head_generation_superseded")
+        # Typed, canonical comparison: Python equality treats Decimal(1),
+        # 1 and True as equal, so compare exact encodings instead.
+        require(
+            doc["manifest"] is not None
+            and encode(doc["manifest"], self.limits) == encode(manifest, self.limits),
+            "head_generation_superseded",
+        )
         require(doc["policy_epoch"] == manifest["policy_epoch"], "policy_epoch_changed")
         # Translate the authority's freshness into this host's clock so a
         # reader compares one clock with one clock (plus inter-host skew).
+        # Using t0 makes the observation time conservative (never fresher).
         lag = authority_now - doc["updated"]
         require(0 <= lag <= self.limits.max_lag_ms, "source_lag_limit")
-        now = _now_ms(self.clock)
+        now = t0
         attested_ms, subjects = self._subjects(manifest, now)
         blobs = {
             key: _record_blob(manifest, key, self.limits)
@@ -281,6 +300,10 @@ class BoundedReader:
         # last verified envelope is reused. Expiry, attestation, freshness and
         # token checks still run on every read against the current clock.
         self._verified: tuple[str, dict[str, Any]] | None = None
+        # Highest generation this reader instance has served. Monotonicity is
+        # per instance (per reader process), not across reader hosts.
+        self._floor = 0
+        self._floor_guard = threading.Lock()
 
     def _verified_head(self, raw: str) -> dict[str, Any]:
         cached = self._verified
@@ -355,6 +378,11 @@ class BoundedReader:
             )
             require(record.get("context") == grant["context"], "context_miss")
             require(record.get("valid") is True, "output_invalidated")
+            # Monotonic reads per reader instance: a replayed, still-signed
+            # older head cannot move this reader backwards (G2 -> G1).
+            with self._floor_guard:
+                require(head["generation"] >= self._floor, "generation_regressed")
+                self._floor = head["generation"]
             return ReadResult(True, record["value"], generation=head["generation"])
         except Exception as exc:
             reason = (

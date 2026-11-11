@@ -712,7 +712,12 @@ class RedisMirror:
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8")
         value = decode(raw, self.limits)
-        require(type(value) is dict and value == manifest, "mirror_corrupt_or_foreign")
+        # Exact typed comparison: Python equality would accept True for
+        # Decimal(1). The copy must be byte-identical to the canonical encoding.
+        require(
+            type(value) is dict and raw == encode(manifest, self.limits),
+            "mirror_corrupt_or_foreign",
+        )
         return value
 
 

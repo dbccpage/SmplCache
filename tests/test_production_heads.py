@@ -91,6 +91,7 @@ def heads(tmp_path):
         "test",
         authority=authority,
         identity=identity,
+        lease=lease,
         signer=signer,
         attest=attest,
         policy=HeadPolicy(head_ttl_ms=5_000, attest_ttl_ms=6_000),
@@ -286,12 +287,87 @@ def test_reordered_or_replayed_publication_cannot_mix_generations(heads):
     h["publisher"].recover()
     client.set(mirror.keys.output("a"), old_record)
     assert r.read("a", token(h)).reason == "record_digest_mismatch"
-    # A complete old pair is a signed, unexpired statement: served only
-    # until its own expiry (the documented replay bound), never after.
+    # A complete old pair is a signed, unexpired statement. A reader that has
+    # already served generation 2 refuses it (monotonic per reader instance).
     client.set(mirror.keys.head, old_head)
-    assert r.read("a", token(h)).value == {(): Decimal(1)}
+    assert r.read("a", token(h)).reason == "generation_regressed"
+    # A fresh reader process has no floor: it is served only until the old
+    # head's own expiry (the documented replay bound), never after.
+    fresh = BoundedReader(
+        client,
+        "test",
+        h["identity"],
+        h["tokens"],
+        HeadVerifier(h["signer"].public_key),
+        clock=h["clock"],
+    )
+    assert fresh.read("a", token(h)).value == {(): Decimal(1)}
     h["clock"].now += 5.1
-    assert r.read("a", token(h)).reason == "head_expired"
+    assert fresh.read("a", token(h)).reason == "head_expired"
+
+
+def test_typed_manifest_equivalence_is_not_identity(heads):
+    """Review P1-2: Decimal(1) == True in Python; signing must not accept it."""
+    h = heads
+    durable = h["authority"].view()[0]["manifest"]
+    forged = decode(encode(durable))
+    forged["outputs"]["a"]["value"] = {(): True}
+    assert forged == durable  # Python equality is fooled ...
+    with pytest.raises(ProductionError, match="head_generation_superseded"):
+        h["mirror"].sign(forged)  # ... the canonical comparison is not.
+
+
+def test_former_owner_cannot_sign(heads):
+    """Review P1-3: a released or replaced owner's mirror cannot issue heads."""
+    h = heads
+    h["authority"].release(h["lease"])
+    newer = h["authority"].acquire(h["identity"], "worker-2", 300_000)
+    assert newer.fence > h["lease"].fence
+    manifest = h["authority"].view()[0]["manifest"]
+    with pytest.raises(ProductionError, match="stale_or_expired_owner"):
+        h["mirror"].sign(manifest)
+    h["mirror"].put(manifest)
+    assert h["mirror"].last_withdrawal == "stale_or_expired_owner"
+    assert h["reader"].read("a", token(h)).reason == "head_miss"
+
+
+def _delay_view(h, seconds, then=None):
+    original = h["authority"].view
+
+    def delayed():
+        result = original()
+        h["clock"].now += seconds
+        if then is not None:
+            then()
+        return result
+
+    h["authority"].view = delayed
+
+
+def test_revocation_during_sign_keeps_original_deadline(heads):
+    """Review P1-1: a revocation committed while signing is honored by
+    t0 + head_ttl, where t0 precedes the authoritative read."""
+    h = heads
+    old = token(h)
+    manifest = h["authority"].view()[0]["manifest"]
+    t0 = h["clock"].now
+    _delay_view(h, 3.0, then=h["authority"].revoke)
+    head = h["mirror"].sign(manifest)
+    assert head["expires_ms"] == int(t0 * 1000) + 5_000
+    h["clock"].now = t0 + 5.0
+    assert h["reader"].read("a", old).reason == "head_expired"
+
+
+def test_delayed_view_never_freshens_observation(heads):
+    """Review P1-1: a delay after the read cannot make old evidence fresh."""
+    h = heads
+    manifest = h["authority"].view()[0]["manifest"]
+    t0 = h["clock"].now
+    _delay_view(h, 4.0)
+    head = h["mirror"].sign(manifest)
+    assert head["observed_ms"] <= int(t0 * 1000)
+    assert head["issued_ms"] == int(t0 * 1000)
+    assert head["attested_ms"] <= int(t0 * 1000)
 
 
 def test_superseded_manifest_is_never_signed(heads):

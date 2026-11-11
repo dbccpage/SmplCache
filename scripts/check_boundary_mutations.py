@@ -53,7 +53,7 @@ MUTANTS = [
     (
         "production-mirror-unchecked",
         "production.py",
-        "type(value) is dict and value == manifest",
+        "type(value) is dict and raw == encode(manifest, self.limits)",
         "type(value) is dict",
     ),
     (
@@ -418,10 +418,34 @@ MUTANTS = [
         "True",
     ),
     (
+        "heads-signer-fence-unchecked",
+        "production_heads.py",
+        "self.authority._owns(doc, self.lease, authority_now)",
+        "None",
+    ),
+    (
+        "heads-manifest-python-equality",
+        "production_heads.py",
+        'encode(doc["manifest"], self.limits) == encode(manifest, self.limits)',
+        'doc["manifest"] == manifest',
+    ),
+    (
+        "heads-deadline-after-view",
+        "production_heads.py",
+        "        now = t0\n",
+        "        now = _now_ms(self.clock)\n",
+    ),
+    (
+        "heads-generation-regression-accepted",
+        "production_heads.py",
+        'require(head["generation"] >= self._floor, "generation_regressed")\n',
+        "\n",
+    ),
+    (
         "heads-superseded-generation-signed",
         "production_heads.py",
-        'require(doc["manifest"] == manifest, "head_generation_superseded")',
-        "None",
+        'and encode(doc["manifest"], self.limits) == encode(manifest, self.limits),',
+        "and True,",
     ),
 ]
 

@@ -216,3 +216,132 @@ def test_incompatible_predicate_types_reach_the_uncacheable_outcome():
         UNCACHEABLE_SOURCE_TYPE,
         "incompatible_source_types",
     )
+
+
+# Third review: provenance ownership. The adapter owns the substrate's writes;
+# anything it did not write revokes exact-decimal eligibility before a read.
+
+
+def _seed_decimal(sub):
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.1")}])
+    assert sub.query_group_state(SUM) == {(): (Decimal("0.1"), 1, 1)}
+
+
+def test_a_write_from_another_connection_revokes_the_exact_decimal_sum(tmp_path):
+    import sqlite3
+
+    path = str(tmp_path / "substrate.db")
+    sub = ColdRebuildSubstrate(database=path)
+    _seed_decimal(sub)
+    other = sqlite3.connect(path)
+    before = sub.conn.total_changes
+    other.execute("INSERT INTO amounts VALUES (2, 0.2)")
+    other.commit()
+    other.close()
+    assert sub.conn.total_changes == before  # invisible to total_changes
+    native = sub.conn.execute("SELECT SUM(amount) FROM amounts").fetchone()[0]
+    assert native == 0.1 + 0.2
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(SUM)
+    sub.close()
+
+
+def test_set_watermark_does_not_absorb_an_unobserved_write():
+    sub = ColdRebuildSubstrate()
+    _seed_decimal(sub)
+    sub.conn.execute("INSERT INTO amounts VALUES (2, 0.2)")
+    sub.conn.commit()
+    sub.set_watermark("0/1")
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(SUM)
+    sub.set_watermark("0/2")
+    with pytest.raises(FloatNotExact):  # permanently ineligible
+        sub.query_group_state(SUM)
+
+
+def test_seeding_another_table_does_not_absorb_an_unobserved_write():
+    sub = ColdRebuildSubstrate()
+    _seed_decimal(sub)
+    sub.conn.execute("INSERT INTO amounts VALUES (2, 0.2)")
+    sub.conn.commit()
+    sub.create_and_seed_table("other", [{"id": 1, "x": 1}])
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(SUM)
+
+
+def test_watermarked_adapter_writes_stay_exact():
+    sub = ColdRebuildSubstrate()
+    _seed_decimal(sub)
+    sub.apply_write_event(
+        WriteEvent(
+            "amounts",
+            new={"id": 2, "amount": Decimal("0.2")},
+            boundary_clock="0/16B3748",
+        ),
+        pk_col="id",
+    )
+    sub.set_watermark("0/16B3750")
+    assert sub.query_group_state(SUM) == {(): (Decimal("0.3"), 2, 2)}
+
+
+@pytest.mark.parametrize("fn", ["min", "max"])
+def test_cold_extremum_refuses_floats_like_the_row_path(fn):
+    from smplcache import SortedMultisetExtremumCache
+
+    shape = QueryShape(relation="amounts", agg_fn=fn, agg_col="amount")
+    rows = [{"id": 1, "amount": 0.1}, {"id": 2, "amount": 0.5}]
+    with pytest.raises(FloatNotExact):  # row path
+        SortedMultisetExtremumCache(shape).rebuild(rows)
+
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table("amounts", rows)
+    origin = sub.conn.execute(f"SELECT {fn}(amount) FROM amounts").fetchone()[0]
+    assert type(origin) is float
+    cache = SortedMultisetExtremumCache(shape)
+    with pytest.raises(FloatNotExact):  # cold path, registered table
+        sub.rebuild_extremum_cache(cache)
+    assert cache.values == {} and cache.is_invalidated
+
+    bare = ColdRebuildSubstrate()
+    bare.conn.execute("CREATE TABLE amounts(id INTEGER, amount REAL)")
+    bare.conn.executemany("INSERT INTO amounts VALUES (?, ?)", [(1, 0.1), (2, 0.5)])
+    with pytest.raises(FloatNotExact):  # cold path, storage only
+        bare.rebuild_extremum_cache(SortedMultisetExtremumCache(shape))
+
+
+def test_cold_extremum_float_is_an_uncacheable_outcome():
+    from smplcache import SortedMultisetExtremumCache
+
+    shape = QueryShape(relation="amounts", agg_fn="min", agg_col="amount")
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": 1}])
+    cache = sub.rebuild_extremum_cache(SortedMultisetExtremumCache(shape))
+    assert cache.values == {"extremum": Decimal(1)}
+    decision, cache, rebuilt = sub.process_or_rebuild(
+        shape,
+        cache,
+        WriteEvent("amounts", new={"id": 2, "amount": 0.5}),
+        apply_to_substrate=True,
+        pk_col="id",
+    )
+    assert (decision.kind, decision.reason, rebuilt) == (
+        DecisionKind.UNSUPPORTED,
+        UNCACHEABLE_FLOAT_AGGREGATE,
+        False,
+    )
+    assert cache.values == {} and cache.uncacheable_reason == "float_not_exact"
+
+
+def test_unregistered_float_group_by_is_an_uncacheable_outcome():
+    sub = ColdRebuildSubstrate()
+    sub.conn.execute("CREATE TABLE amounts(id INTEGER, region REAL, amount INTEGER)")
+    sub.conn.execute("INSERT INTO amounts VALUES (1, 0.5, 1)")
+    shape = QueryShape(
+        relation="amounts", agg_fn="sum", agg_col="amount", group_cols=("region",)
+    )
+    cache = AggregateCache()
+    decision, cache, rebuilt = sub.process_or_rebuild(
+        shape, cache, WriteEvent("amounts", new={"id": 2, "region": 0.5, "amount": 2})
+    )
+    assert (decision.reason, rebuilt) == (UNCACHEABLE_FLOAT_AGGREGATE, False)
+    assert cache.uncacheable_reason == "float_not_exact"

@@ -234,12 +234,15 @@ class ColdRebuildSubstrate:
         self._table_float_cols: dict[str, set[str]] = {}
         # Exactness is certified only for writes the adapter observed: its
         # per-column source kinds are the provenance, not SQLite's storage
-        # affinity (which turns "2" into 2 and a verified 0.1 into REAL). On
-        # SQLite, any write to the connection the adapter did not make is
-        # detected through ``total_changes`` and revokes exact-decimal SUM
-        # eligibility everywhere; DuckDB has no such counter, so direct
-        # writes there are outside the guarantee.
+        # affinity (which turns "2" into 2 and a verified 0.1 into REAL).
+        # The adapter owns the substrate's writes. On SQLite a write it did
+        # not make is detected, on this connection through ``total_changes``
+        # and from any other connection through ``PRAGMA data_version``, and
+        # revokes exact-decimal SUM eligibility everywhere, for good: the lost
+        # source types cannot be recovered, only refused. DuckDB has neither
+        # counter, so there the guarantee covers adapter writes only.
         self._observed_changes: int = 0
+        self._observed_data_version: int | None = None
         self._table_untyped_null_cols: dict[str, set[str]] = {}
         self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
@@ -247,16 +250,36 @@ class ColdRebuildSubstrate:
         self._applied_event_ids: set[str] = set()
         self._current_batch_lsn: str | None = None
         self.cold_rebuild_count: int = 0
+        self._sync_observed_changes()
+
+    def _data_version(self) -> int | None:
+        if self.backend != "sqlite":
+            return None
+        try:
+            row = self.conn.execute("PRAGMA data_version").fetchone()
+        except Exception:
+            return None
+        return int(row[0]) if row else None
 
     def _sync_observed_changes(self) -> None:
+        """Record the adapter's own writes as observed.
+
+        Every caller audits first, so the counters never move past a write
+        the adapter did not make.
+        """
         self._observed_changes = int(getattr(self.conn, "total_changes", 0) or 0)
+        self._observed_data_version = self._data_version()
 
     def _audit_unobserved_writes(self) -> None:
         """Revoke exact-decimal eligibility if rows changed behind the adapter."""
         changes = getattr(self.conn, "total_changes", None)
         if self.backend != "sqlite" or changes is None:
             return
-        if int(changes) == self._observed_changes:
+        version = self._data_version()
+        if int(changes) == self._observed_changes and (
+            self._observed_data_version is None
+            or version == self._observed_data_version
+        ):
             return
         for rel, dec_cols in self._table_decimal_cols.items():
             self._table_float_cols.setdefault(rel, set()).update(dec_cols)
@@ -423,6 +446,10 @@ class ColdRebuildSubstrate:
         return str(row[0])
 
     def set_watermark(self, lsn: str, stream_id: str = "default") -> None:
+        self._audit_unobserved_writes()
+        self._write_watermark(lsn, stream_id)
+
+    def _write_watermark(self, lsn: str, stream_id: str = "default") -> None:
         lsn_str = str(lsn).strip()
         if not lsn_str:
             return
@@ -520,6 +547,7 @@ class ColdRebuildSubstrate:
         columns: Sequence[str] | None = None,
         pk_col: str = "id",
     ) -> None:
+        self._audit_unobserved_writes()
         self._check_decimal_storage(rows)
         rel = normalize_relation(table_name)
         q_table = _quote_ident(rel)
@@ -838,7 +866,8 @@ class ColdRebuildSubstrate:
             and parse_postgres_lsn(evt_lsn) is not None
             and (stream_id is not None or self._watermarks_initialized)
         ):
-            self.set_watermark(evt_lsn, eff_stream)
+            self._sync_observed_changes()
+            self._write_watermark(evt_lsn, eff_stream)
             self._current_batch_lsn = evt_lsn
         self._sync_observed_changes()
 
@@ -1347,7 +1376,9 @@ class ColdRebuildSubstrate:
                 self.rebuild_extremum_cache(cache)
             except SourceTypeRefused as refused:
                 # rebuild_extremum_cache emptied and invalidated the cache.
+                cache.uncacheable_reason = refused.reason
                 return _uncacheable(decision, refused), cache, False
+            cache.uncacheable_reason = None
             return decision, cache, True
 
         decision = process_event(shape, cache, event)

@@ -1795,6 +1795,8 @@ class SortedMultisetExtremumCache:
     _truncated_groups: set[Any] = field(default_factory=set, repr=False)
     _truncation_bound: dict[Any, Any] = field(default_factory=dict, repr=False)
     _from_rows: bool = field(default=False, repr=False)
+    # Set when a cold rebuild refused the source evidence; see AggregateCache.
+    uncacheable_reason: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         fn = (self.shape.agg_fn or self.agg_fn or "min").lower()

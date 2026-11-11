@@ -335,11 +335,26 @@ class ColdRebuildSubstrate:
                 return any(t in declared for t in ("REAL", "FLOA", "DOUB"))
         return False
 
+    def _has_stored_value(self, rel: str, column: str) -> bool:
+        try:
+            return (
+                self.conn.execute(
+                    f"SELECT 1 FROM {_quote_ident(normalize_relation(rel))} "
+                    f"WHERE {_quote_ident(column.lower())} IS NOT NULL LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+        except Exception:
+            return True
+
     def _require_exact_aggregate(self, rel: str, column: str) -> None:
         kinds = self._observed_kinds(rel, column)
-        if self._declares_real_affinity(rel, column):
-            # Even an all-NULL REAL column: any value later stored there is a
-            # binary float, so no exact sum can be certified over it.
+        if self._declares_real_affinity(rel, column) and not self._has_stored_value(
+            rel, column
+        ):
+            # An all-NULL REAL column: SUM sees no float to refuse, but any
+            # value stored there is a binary float, so no exact sum is
+            # certified over it. (A non-NULL REAL value is refused by the sum.)
             raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
         if "float" in kinds:
             raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")

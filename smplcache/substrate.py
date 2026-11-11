@@ -30,7 +30,12 @@ from smplcache.debezium import (
     is_lsn_at_or_below_watermark,
     parse_postgres_lsn,
 )
-from smplcache.join import JoinCacheManager, MultiTableJoinShape, SharedJoinAuxPool
+from smplcache.join import (
+    JoinCacheManager,
+    MultiTableJoinShape,
+    SharedJoinAuxPool,
+    _mark_uncacheable,
+)
 from smplcache.normal_forms import SortedMultisetExtremumCache, _comparable_extremum_val
 from smplcache.topk import TopKCache
 from smplcache.smplcache import (
@@ -40,6 +45,8 @@ from smplcache.smplcache import (
     QueryShape,
     WriteEvent,
     UNCACHEABLE_FLOAT_AGGREGATE,
+    UNCACHEABLE_SOURCE_TYPE,
+    SourceTypeRefused,
     _checked_group_atom,
     _normalize_group_atom,
     _decimal_add,
@@ -199,6 +206,14 @@ class ColdRebuildSubstrate:
         # NUMERIC/DECIMAL storage can no longer tell it from an exact value,
         # so the column never regains exact-decimal aggregate eligibility.
         self._table_float_cols: dict[str, set[str]] = {}
+        # Exactness is certified only for writes the adapter observed: its
+        # per-column source kinds are the provenance, not SQLite's storage
+        # affinity (which turns "2" into 2 and a verified 0.1 into REAL). On
+        # SQLite, any write to the connection the adapter did not make is
+        # detected through ``total_changes`` and revokes exact-decimal SUM
+        # eligibility everywhere; DuckDB has no such counter, so direct
+        # writes there are outside the guarantee.
+        self._observed_changes: int = 0
         self._table_untyped_null_cols: dict[str, set[str]] = {}
         self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
@@ -206,6 +221,124 @@ class ColdRebuildSubstrate:
         self._applied_event_ids: set[str] = set()
         self._current_batch_lsn: str | None = None
         self.cold_rebuild_count: int = 0
+
+    def _sync_observed_changes(self) -> None:
+        self._observed_changes = int(getattr(self.conn, "total_changes", 0) or 0)
+
+    def _audit_unobserved_writes(self) -> None:
+        """Revoke exact-decimal eligibility if rows changed behind the adapter."""
+        changes = getattr(self.conn, "total_changes", None)
+        if self.backend != "sqlite" or changes is None:
+            return
+        if int(changes) == self._observed_changes:
+            return
+        for rel, dec_cols in self._table_decimal_cols.items():
+            self._table_float_cols.setdefault(rel, set()).update(dec_cols)
+            kinds = self._predicate_kinds.get(rel, {})
+            for column in dec_cols:
+                kinds.setdefault(column, set()).add("float")
+            dec_cols.clear()
+        self._sync_observed_changes()
+
+    def _observed_kinds(self, rel: str, column: str) -> set[str]:
+        kinds = self._predicate_kinds.get(normalize_relation(rel), {})
+        return set(kinds.get(column.lower(), set())) - {"null"}
+
+    def _storage_kinds(self, rel: str, column: str) -> set[str]:
+        """Kinds as SQLite stored them (what SQL equality will compare)."""
+        if self.backend != "sqlite":
+            return set()
+        rel = normalize_relation(rel)
+        column = column.lower()
+        try:
+            rows = self.conn.execute(
+                f"SELECT DISTINCT typeof({_quote_ident(column)}) "
+                f"FROM {_quote_ident(rel)}"
+            ).fetchall()
+        except Exception:
+            return set()
+        decimal = column in self._table_decimal_cols.get(rel, set())
+        names = {
+            "integer": "number",
+            "real": "number" if decimal else "float",
+            "text": "number" if decimal else "text",
+            "blob": "unsupported",
+        }
+        return {names[str(r[0])] for r in rows if str(r[0]) in names}
+
+    def _require_exact_aggregate(self, rel: str, column: str) -> None:
+        kinds = self._observed_kinds(rel, column)
+        if "float" in kinds:
+            raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
+        if kinds - {"number"}:
+            raise SourceTypeRefused(
+                "Non-numeric SUM/AVG evidence is unsupported (invalid_evidence_type)"
+            )
+
+    def _require_group_kinds(self, rel: str, column: str) -> None:
+        kinds = self._observed_kinds(rel, column)
+        if "float" in kinds:
+            raise FloatNotExact(
+                "Boolean and float group keys are unsupported (float_not_exact)"
+            )
+        if kinds & {"bool", "unsupported"}:
+            raise SourceTypeRefused(
+                "Boolean and float group keys are unsupported (invalid_evidence_type)"
+            )
+        if len(kinds) > 1:
+            raise SourceTypeRefused(
+                "Incompatible group key types; SQL coercion is not admitted "
+                "(incompatible_source_types)",
+                reason="incompatible_source_types",
+            )
+
+    def _shape_relations(self, shape: MultiTableJoinShape) -> dict[str, str]:
+        base_rel = normalize_relation(shape.base_relation)
+        qual_to_rel = {shape.effective_base_qualifier.lower(): base_rel}
+        for j in shape.joins:
+            qual_to_rel[j.effective_right_qualifier.lower()] = normalize_relation(
+                j.right_relation
+            )
+        return qual_to_rel
+
+    def _require_join_provenance(self, shape: MultiTableJoinShape) -> None:
+        """Refuse a join whose cached answer could differ from the SQL join.
+
+        SQL equality compares 10.0 with 10, and SQLite affinity compares "10"
+        with 10; the type-strict cache does neither. Join keys must therefore
+        share one admitted kind on both sides, both as written and as stored.
+        Aggregate and group columns must carry exact, single-kind provenance.
+        """
+        qual_to_rel = self._shape_relations(shape)
+        base_rel = normalize_relation(shape.base_relation)
+        for j in shape.joins:
+            sides = (
+                (qual_to_rel.get(j.left_qualifier.lower(), base_rel), j.left_key),
+                (normalize_relation(j.right_relation), j.right_key),
+            )
+            kinds: set[str] = set()
+            for rel, column in sides:
+                kinds |= self._observed_kinds(rel, column)
+                kinds |= self._storage_kinds(rel, column)
+            if "float" in kinds:
+                raise FloatNotExact(
+                    "Boolean and float join keys are unsupported (float_not_exact)"
+                )
+            if kinds & {"bool", "unsupported"}:
+                raise SourceTypeRefused(
+                    "Boolean and float join keys are unsupported (invalid_evidence_type)"
+                )
+            if len(kinds) > 1:
+                raise SourceTypeRefused(
+                    "Mixed join key types; SQL and type-strict equality disagree "
+                    "(mixed_join_key_types)",
+                    reason="mixed_join_key_types",
+                )
+        if shape.agg_fn in ("sum", "avg") and shape.agg_col is not None:
+            aq, ac = shape.agg_col
+            self._require_exact_aggregate(qual_to_rel.get(aq.lower(), base_rel), ac)
+        for q, c in shape.group_cols:
+            self._require_group_kinds(qual_to_rel.get(q.lower(), base_rel), c)
 
     @contextlib.contextmanager
     def consistent_snapshot(self) -> Iterator[None]:
@@ -282,6 +415,7 @@ class ColdRebuildSubstrate:
         )
         if hasattr(self.conn, "commit"):
             self.conn.commit()
+        self._sync_observed_changes()
 
     def close(self) -> None:
         if self._owns_conn and self.conn is not None:
@@ -314,12 +448,15 @@ class ColdRebuildSubstrate:
             kinds = known[column] - {"null"}
             kind = self._scalar_kind(literal)
             if "float" in kinds or kind == "float":
-                raise TypeError("Float predicate evidence is unsupported")
+                raise FloatNotExact(
+                    "Float predicate evidence is unsupported (float_not_exact)"
+                )
             if "unsupported" in kinds or kind == "unsupported":
-                raise TypeError("Unsupported predicate evidence type")
+                raise SourceTypeRefused("Unsupported predicate evidence type")
             if literal is not None and kinds - {kind}:
-                raise TypeError(
-                    "Incompatible predicate types; implicit SQL coercion is not admitted"
+                raise SourceTypeRefused(
+                    "Incompatible predicate types; implicit SQL coercion is not admitted",
+                    reason="incompatible_source_types",
                 )
             if kind == "number":
                 try:
@@ -445,6 +582,7 @@ class ColdRebuildSubstrate:
 
         if hasattr(self.conn, "commit"):
             self.conn.commit()
+        self._sync_observed_changes()
 
     def _ensure_table_columns(self, rel: str, cols: Iterable[str]) -> None:
         if rel not in self._table_columns:
@@ -594,6 +732,7 @@ class ColdRebuildSubstrate:
             else None
         )
         evt_id = str(event.event_id) if event.event_id else "unknown"
+        self._audit_unobserved_writes()
         is_known_evt_id = evt_id not in _NON_UNIQUE_DEFAULT_EVENT_IDS
 
         if evt_lsn is not None and (
@@ -675,6 +814,7 @@ class ColdRebuildSubstrate:
         ):
             self.set_watermark(evt_lsn, eff_stream)
             self._current_batch_lsn = evt_lsn
+        self._sync_observed_changes()
 
     def fetch_table_rows(
         self,
@@ -683,6 +823,7 @@ class ColdRebuildSubstrate:
         preserve_types: bool = False,
         typed_columns: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
+        self._audit_unobserved_writes()
         rel = normalize_relation(table_name)
         q_table = _quote_ident(rel)
         cur = self.conn.execute(f"SELECT * FROM {q_table}")
@@ -693,8 +834,9 @@ class ColdRebuildSubstrate:
         if preserve_types:
             for column in relevant:
                 if len(kinds.get(column, set()) - {"null"}) > 1:
-                    raise TypeError(
-                        "Incompatible predicate types; source type identity was coerced"
+                    raise SourceTypeRefused(
+                        "Incompatible predicate types; source type identity was coerced",
+                        reason="incompatible_source_types",
                     )
         out: list[dict[str, Any]] = []
         for raw_row in cur.fetchall():
@@ -707,7 +849,7 @@ class ColdRebuildSubstrate:
                     and kinds.get(c_name, set()) - {"null"} == {"bool"}
                 ):
                     if type(val) not in (bool, int) or val not in (0, 1):
-                        raise TypeError("Unverified boolean source evidence")
+                        raise SourceTypeRefused("Unverified boolean source evidence")
                     row_dict[c_name] = bool(val)
                 elif val is not None and c_name in dec_cols:
                     d_val = Decimal(str(val))
@@ -947,6 +1089,19 @@ class ColdRebuildSubstrate:
     ) -> dict[Any, tuple[Decimal, int, int]]:
         if isinstance(shape, QueryShape):
             require_bound(shape)
+        self._audit_unobserved_writes()
+        if isinstance(shape, QueryShape):
+            # Adapter-observed provenance, not storage affinity: SQLite stores
+            # the string "2" in an INTEGER column as 2, which the exact fold
+            # refuses as non-numeric evidence.
+            s_rel = normalize_relation(shape.relation)
+            if shape.agg_fn in ("sum", "avg"):
+                for column in shape.aggregate_cols:
+                    self._require_exact_aggregate(s_rel, column)
+            for column in shape.group_cols:
+                self._require_group_kinds(s_rel, column)
+        else:
+            self._require_join_provenance(shape)
         if isinstance(shape, QueryShape) and (
             shape.aggregate_filter is not None or not self._sql_predicate_safe(shape)
         ):
@@ -1108,11 +1263,13 @@ class ColdRebuildSubstrate:
         When the boundary decision is `INVALIDATE` or `UNSUPPORTED` (`REREAD`), executes
         a grouped cold rebuild on the SQL substrate and returns `(decision, rebuilt_cache, True)`.
 
-        If that rebuild refuses float evidence (`FloatNotExact`), the query is not
-        cacheable: the cache is emptied and unseeded, `cache.uncacheable_reason` is
-        set to `"float_not_exact"`, and `(UNSUPPORTED "uncacheable_float_aggregate",
-        cache, False)` is returned. The caller answers from the origin query and
-        must not read `cache.values`, which certify nothing.
+        If that rebuild refuses the source evidence (`SourceTypeRefused`), the query
+        is not cacheable: the cache is emptied and unseeded, `cache.uncacheable_reason`
+        names the refusal (`"float_not_exact"`, `"invalid_evidence_type"`,
+        `"incompatible_source_types"`, ...), and `(UNSUPPORTED reason, cache, False)`
+        is returned, with reason `"uncacheable_float_aggregate"` for float evidence and
+        `"uncacheable_source_type"` otherwise. The caller answers from the origin query
+        and must not read `cache.values`, which certify nothing.
         """
         if apply_to_substrate:
             self.apply_write_event(event, pk_col=pk_col)
@@ -1139,14 +1296,15 @@ class ColdRebuildSubstrate:
 
         try:
             rebuilt = self.rebuild_aggregate_cache(shape)
-        except FloatNotExact:
-            cache.values.clear()
-            cache._group_state.clear()
-            cache._distinct_counts.clear()
-            cache._from_rows = False
-            cache.uncacheable_reason = FloatNotExact.reason
+        except SourceTypeRefused as refused:
+            _mark_uncacheable(cache, refused.reason)
+            outcome = (
+                UNCACHEABLE_FLOAT_AGGREGATE
+                if isinstance(refused, FloatNotExact)
+                else UNCACHEABLE_SOURCE_TYPE
+            )
             return (
-                Decision.unsupported(UNCACHEABLE_FLOAT_AGGREGATE, decision.certificate),
+                Decision.unsupported(outcome, decision.certificate),
                 cache,
                 False,
             )
@@ -1164,6 +1322,12 @@ class ColdRebuildSubstrate:
 
     def rebuild_join_manager(self, manager: JoinCacheManager) -> AggregateCache:
         self.cold_rebuild_count += 1
+        try:
+            self._require_join_provenance(manager.shape)
+        except SourceTypeRefused as refused:
+            manager.aux_state.is_invalidated = True
+            _mark_uncacheable(manager.cache, refused.reason)
+            raise
         membership = manager.shape.membership is not None
         if membership:
             manager.aux_state.is_invalidated = True
@@ -1208,10 +1372,14 @@ class ColdRebuildSubstrate:
             )
             with self.consistent_snapshot():
                 tables = {rel: self.fetch_table_rows(rel) for rel in all_rels}
-            pool.rebuild(
-                tables,
-                preserve_telemetry=preserve_telemetry,
-                only_invalidated=False,
+            self._rebuild_pool_checked(
+                pool,
+                {s.name for s in pool.shapes},
+                lambda: pool.rebuild(
+                    tables,
+                    preserve_telemetry=preserve_telemetry,
+                    only_invalidated=False,
+                ),
             )
             return pool.caches
 
@@ -1243,13 +1411,48 @@ class ColdRebuildSubstrate:
         )
         with self.consistent_snapshot():
             tables = {rel: self.fetch_table_rows(rel) for rel in needed_rels}
-        pool.rebuild(
-            tables,
-            preserve_telemetry=preserve_telemetry,
-            only_invalidated=only_invalidated,
-            shape_names=resolved_shape_names,
+        self._rebuild_pool_checked(
+            pool,
+            target_names,
+            lambda: pool.rebuild(
+                tables,
+                preserve_telemetry=preserve_telemetry,
+                only_invalidated=only_invalidated,
+                shape_names=resolved_shape_names,
+            ),
         )
         return pool.caches
+
+    def _rebuild_pool_checked(
+        self,
+        pool: SharedJoinAuxPool,
+        names: set[str],
+        rebuild: Callable[[], Any],
+    ) -> Any:
+        """Run a pool rebuild, then refuse the shapes whose provenance fails.
+
+        Sibling shapes keep their fresh caches; refused shapes are emptied,
+        invalidated and named in the raised ``SourceTypeRefused``.
+        """
+        refused: dict[str, SourceTypeRefused] = {}
+        for shape in pool.shapes:
+            if shape.name in names:
+                try:
+                    self._require_join_provenance(shape)
+                except SourceTypeRefused as error:
+                    refused[shape.name] = error
+        try:
+            result = rebuild()
+        except (SourceTypeRefused, ValueError):
+            # The pool's own seed check rejects float/bool join keys with a
+            # ValueError; when provenance already refused a shape, that
+            # refusal is the one reported.
+            if not refused:
+                raise
+            result = None
+        if refused:
+            pool.refuse_shapes(sorted(refused), next(iter(refused.values())))
+        return result
 
     def rebuild_pool_shape(
         self,
@@ -1280,9 +1483,14 @@ class ColdRebuildSubstrate:
                 rel: self.fetch_table_rows(rel)
                 for rel in sorted(target_shape.all_relations)
             }
-        return pool.rebuild_shape(
-            target_shape, tables, preserve_telemetry=preserve_telemetry
+        rebuilt: AggregateCache = self._rebuild_pool_checked(
+            pool,
+            {name},
+            lambda: pool.rebuild_shape(
+                target_shape, tables, preserve_telemetry=preserve_telemetry
+            ),
         )
+        return rebuilt
 
     def oracle_tables_provider(
         self, relations: Sequence[str] | None = None

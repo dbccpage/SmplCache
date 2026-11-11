@@ -76,7 +76,25 @@ def _is_numeric_non_bool(val: Any) -> bool:
     return isinstance(val, (int, float, Decimal)) and not isinstance(val, bool)
 
 
-class FloatNotExact(TypeError):
+class SourceTypeRefused(TypeError):
+    """Source evidence whose type the exact fold does not admit.
+
+    Raised by cold-rebuild paths when the source types would make the cached
+    answer differ from the origin query (a string the SQL engine coerced into
+    a number, mixed join-key types, an unsupported predicate type). ``reason``
+    names the refusal; ``process_or_rebuild`` turns it into an UNSUPPORTED
+    ``uncacheable_source_type`` outcome so the caller answers from origin.
+    """
+
+    reason = "invalid_evidence_type"
+
+    def __init__(self, message: str, *, reason: str | None = None) -> None:
+        super().__init__(message)
+        if reason is not None:
+            self.reason = reason
+
+
+class FloatNotExact(SourceTypeRefused):
     """A binary float was offered where an exact decimal is required.
 
     Floats are admitted as source values: they pass through, compare by IEEE
@@ -85,7 +103,8 @@ class FloatNotExact(TypeError):
     the float's value, and a repaired float SUM would not equal the engine's
     order-dependent binary sum. Repair paths turn this into an INVALIDATE
     decision with reason ``float_not_exact``; the result is recomputed from
-    origin. It subclasses ``TypeError`` so older handlers still fail closed.
+    origin. It subclasses ``TypeError`` (through ``SourceTypeRefused``) so older
+    handlers still fail closed.
     """
 
     reason = "float_not_exact"
@@ -94,6 +113,9 @@ class FloatNotExact(TypeError):
 # Decision reason when a cold rebuild refuses float evidence: the query is not
 # cacheable and the caller answers it from the origin query instead.
 UNCACHEABLE_FLOAT_AGGREGATE = "uncacheable_float_aggregate"
+# Decision reason for any other refused source type; the cache's
+# ``uncacheable_reason`` carries the specific refusal.
+UNCACHEABLE_SOURCE_TYPE = "uncacheable_source_type"
 
 
 @dataclass(frozen=True)

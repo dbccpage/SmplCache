@@ -34,6 +34,7 @@ from smplcache.smplcache import (
     _normalize_group_atom,
     _checked_group_atom,
     FloatNotExact,
+    SourceTypeRefused,
     _aggregate_decimal,
     _supported_row_value,
     _to_decimal,
@@ -3394,14 +3395,21 @@ class SharedJoinAuxPool:
         Other shapes in the same rebuild keep their fresh caches; the refused
         ones hold no stale value and stay in ``invalidated_queries``.
         """
-        if not names:
-            return
+        if names:
+            self.refuse_shapes(
+                names,
+                FloatNotExact(
+                    f"Float SUM/AVG evidence is not exact for {sorted(names)} "
+                    "(float_not_exact)"
+                ),
+            )
+
+    def refuse_shapes(self, names: Iterable[str], error: SourceTypeRefused) -> None:
+        """Empty, unseed and invalidate ``names`` for ``error``, then raise it."""
         for name in names:
-            _mark_uncacheable(self.caches[name], FloatNotExact.reason)
+            _mark_uncacheable(self.caches[name], error.reason)
             self.invalidated_queries.add(name)
-        raise FloatNotExact(
-            f"Float SUM/AVG evidence is not exact for {sorted(names)} (float_not_exact)"
-        )
+        raise error
 
     def _advance_boundary_clock(self, candidate: str | None = None) -> str:
         self._sequence_clock += 1

@@ -53,7 +53,7 @@ MUTANTS = [
     (
         "production-mirror-unchecked",
         "production.py",
-        "type(value) is dict and value == manifest",
+        "type(value) is dict and raw == encode(manifest, self.limits)",
         "type(value) is dict",
     ),
     (
@@ -387,6 +387,66 @@ MUTANTS = [
         'return ContextParam("login_role", "text")',
         'return ContextParam("role", "text")',
     ),
+    (
+        "heads-signature-unchecked",
+        "production_heads.py",
+        'self.verifier.verify(envelope["head"].encode(), envelope["signature"])',
+        "None",
+    ),
+    (
+        "heads-expiry-unchecked",
+        "production_heads.py",
+        'require(now < head["expires_ms"], "head_expired")',
+        "None",
+    ),
+    (
+        "heads-attestation-expiry-unchecked",
+        "production_heads.py",
+        'require(now < head["attest_expires_ms"], "attestation_expired")',
+        "None",
+    ),
+    (
+        "heads-record-digest-unchecked",
+        "production_heads.py",
+        '_blob_digest(blob) == head["outputs"][key]',
+        "True",
+    ),
+    (
+        "heads-attestation-unchecked",
+        "production_heads.py",
+        'grant["context"] in head["subjects"].get(grant["subject"], [])',
+        "True",
+    ),
+    (
+        "heads-signer-fence-unchecked",
+        "production_heads.py",
+        "self.authority._owns(doc, self.lease, authority_now)",
+        "None",
+    ),
+    (
+        "heads-manifest-python-equality",
+        "production_heads.py",
+        'encode(doc["manifest"], self.limits) == encode(manifest, self.limits)',
+        'doc["manifest"] == manifest',
+    ),
+    (
+        "heads-deadline-after-view",
+        "production_heads.py",
+        "        now = t0\n",
+        "        now = _now_ms(self.clock)\n",
+    ),
+    (
+        "heads-generation-regression-accepted",
+        "production_heads.py",
+        'require(head["generation"] >= self._floor, "generation_regressed")\n',
+        "\n",
+    ),
+    (
+        "heads-superseded-generation-signed",
+        "production_heads.py",
+        'and encode(doc["manifest"], self.limits) == encode(manifest, self.limits),',
+        "and True,",
+    ),
 ]
 
 
@@ -421,6 +481,7 @@ def main() -> int:
                 "test_windows_recursion.py",
                 "test_audit_export.py",
                 "test_production_protocol.py",
+                "test_production_heads.py",
             ):
                 shutil.copyfile(
                     ROOT / "tests" / test_file, sandbox / "tests" / test_file
@@ -460,6 +521,7 @@ def main() -> int:
                         "tests/test_windows_recursion.py",
                         "tests/test_audit_export.py",
                         "tests/test_production_protocol.py",
+                        "tests/test_production_heads.py",
                         "-k",
                         "not operator_stream and not context_partition_stream and not stream_oracle and not near_cancellation and not transport_roundtrip_property",
                     ],

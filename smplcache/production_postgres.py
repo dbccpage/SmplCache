@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 import json
 import re
+import threading
 import time
 from typing import Any, Callable, Iterator, Mapping
 
@@ -50,6 +51,7 @@ class PostgresSource:
         *,
         limits: Limits = Limits(),
         connect: Callable[..., Any] | None = None,
+        persistent: bool = False,
     ) -> None:
         require(bool(re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", slot)), "invalid_slot_name")
         require(
@@ -66,16 +68,47 @@ class PostgresSource:
             connect = psycopg.connect
         self.connect, self.dsn, self.slot = connect, dsn, slot
         self.relations, self.limits = frozenset(relations), limits
+        self.persistent = persistent
+        self._session: Any = None
+        self._guard = threading.RLock()
 
     @contextmanager
     def connection(self, **kwargs: Any) -> Iterator[Any]:
-        conn = self.connect(self.dsn, connect_timeout=5, **kwargs)
-        try:
-            yield conn
-        finally:
-            conn.close()
+        """Yield a source connection.
 
-    def authority(self, namespace: str) -> Authority:
+        With ``persistent=True`` (a single worker process), plain autocommit
+        connections are reused; any failure discards the session. Replication
+        and snapshot connections are always fresh.
+        """
+        if not (self.persistent and kwargs == {"autocommit": True}):
+            conn = self.connect(self.dsn, connect_timeout=5, **kwargs)
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
+        with self._guard:
+            if self._session is None:
+                self._session = self.connect(
+                    self.dsn, connect_timeout=5, autocommit=True
+                )
+            conn = self._session
+            try:
+                yield conn
+            except BaseException as exc:
+                if not isinstance(exc, ProductionError):
+                    self.close()
+                raise
+
+    def close(self) -> None:
+        with self._guard:
+            if self._session is not None:
+                try:
+                    self._session.close()
+                finally:
+                    self._session = None
+
+    def authority(self, namespace: str, *, persistent: bool = False) -> Authority:
         # Control state and source share one PostgreSQL incarnation. Promotion to
         # another timeline invalidates both readers and writers until reseeding.
         return Authority(
@@ -83,6 +116,7 @@ class PostgresSource:
             namespace,
             postgres=True,
             limits=self.limits,
+            persistent=persistent,
         )
 
     def _catalog(self, conn: Any) -> dict[str, Any]:
@@ -376,9 +410,20 @@ class PostgresSource:
             return payload, offset
 
     def acknowledge(
-        self, authority: Authority, identity: Identity, offset: int
+        self,
+        authority: Authority,
+        identity: Identity,
+        offset: int,
+        *,
+        committed: dict[str, Any] | None = None,
     ) -> None:
-        doc, _ = authority.view()
+        """Advance the slot only to an offset already durable in the authority.
+
+        ``committed`` is the document the caller's own ``Authority.publish``
+        just committed; passing it avoids re-reading the row. Without it the
+        durable state is read from the authority.
+        """
+        doc = committed if committed is not None else authority.view()[0]
         require(
             doc["identity"] == identity.__dict__
             and doc["manifest"] is not None
@@ -433,6 +478,46 @@ class PostgresSource:
                 )
 
         return authorize
+
+    def attestation(
+        self, identity: Identity, grants: Mapping[str, frozenset[str]]
+    ) -> Callable[[dict[str, Any]], dict[str, frozenset[str]]]:
+        """Worker-side permission reconciliation for signed heads.
+
+        For each trusted subject, return its configured contexts only if every
+        source relation is currently readable by that role. ``has_table_privilege``
+        resolves effective privileges, including those inherited through role
+        membership, so a revoked membership is observed on the next attestation.
+        Source identity, catalog and slot health are checked first. Any driver
+        failure withdraws every grant rather than reusing an older result.
+        """
+        allowed = {subject: frozenset(contexts) for subject, contexts in grants.items()}
+        relations = sorted(self.relations)
+
+        def attest(manifest: dict[str, Any]) -> dict[str, frozenset[str]]:
+            try:
+                self.health(identity, manifest["offset"])
+                granted: dict[str, frozenset[str]] = {}
+                with self.connection(autocommit=True) as conn:
+                    for subject, contexts in sorted(allowed.items()):
+                        exists = conn.execute(
+                            "SELECT 1 FROM pg_roles WHERE rolname = %s", (subject,)
+                        ).fetchone()
+                        if exists is None or not contexts:
+                            continue
+                        readable = conn.execute(
+                            "SELECT bool_and(has_table_privilege(%s, r, 'SELECT') AND has_schema_privilege(%s, split_part(r, '.', 1), 'USAGE')) FROM unnest(%s::text[]) AS r",
+                            (subject, subject, relations),
+                        ).fetchone()[0]
+                        if readable is True:
+                            granted[subject] = contexts
+                return granted
+            except ProductionError:
+                raise
+            except Exception as exc:
+                raise ProductionError("attestation_unavailable") from exc
+
+        return attest
 
 
 class PostgresWorker:
@@ -514,7 +599,15 @@ class PostgresWorker:
                 payload,
                 offset,
                 previous,
-                lambda lsn: self.source.acknowledge(p.authority, p.identity, lsn),
+                # Runs only after Authority.publish returned: last_committed is
+                # the document that publish durably committed.
+                lambda lsn: self.source.acknowledge(
+                    p.authority,
+                    p.identity,
+                    lsn,
+                    committed=p.authority.last_committed,
+                ),
+                state=(doc, observed_at),
             )
             return True
         except ProductionError as exc:

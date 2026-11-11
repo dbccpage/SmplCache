@@ -34,6 +34,7 @@ smplcache-production = "smplcache.production_cli:main"
 production = [
     "psycopg[binary]>=3.1.0",
     "redis>=5.0.0",
+    "cryptography>=42.0",
 ]
 browser = [
     "playwright>=1.48",
@@ -66,6 +67,7 @@ live = [
 ]
 dev = [
     "fakeredis>=2.23",
+    "cryptography>=42.0",
     "pytest>=7.0",
     "hypothesis>=6.0",
     "black",

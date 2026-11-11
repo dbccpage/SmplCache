@@ -360,8 +360,15 @@ class RuntimeCatalog:
         offset: int,
         previous_offset: int,
         acknowledge: Callable[[int], None],
+        state: tuple[dict[str, Any], int] | None = None,
     ) -> dict[str, Any]:
-        """Only complete wal2json-v1 committed transaction envelopes are admitted."""
+        """Only complete wal2json-v1 committed transaction envelopes are admitted.
+
+        ``state`` is the caller's authority view from the same poll. Reusing it
+        avoids a second read; it is only an early check, because
+        ``Authority.publish`` re-validates fence, lease, generation and offset
+        under the row lock with fresh server time.
+        """
         require(
             publisher.identity.queries == self.fingerprint, "query_catalog_mismatch"
         )
@@ -381,7 +388,7 @@ class RuntimeCatalog:
         )
         transaction_id = f"wal:{offset}:{payload['xid']}"
         payload_hash = digest(wire)
-        doc, now = publisher.authority.view()
+        doc, now = state if state is not None else publisher.authority.view()
         publisher.authority._owns(doc, publisher.lease, now)
         require(doc["identity"] == asdict(publisher.identity), "identity_mismatch")
         require(doc["manifest"] is not None, "aligned_snapshot_required")

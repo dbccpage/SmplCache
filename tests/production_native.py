@@ -30,6 +30,13 @@ from smplcache.production import (
     binary_fingerprint,
     encode,
 )
+from smplcache.production_heads import (
+    BoundedReader,
+    HeadPolicy,
+    HeadSigner,
+    HeadVerifier,
+    SignedMirror,
+)
 from smplcache.production_postgres import PostgresSource, PostgresWorker
 from smplcache.production_runtime import Binding, RuntimeCatalog
 
@@ -91,10 +98,16 @@ def native(*, cluster=False, limits=Limits(), prepare=None):
         binary_fingerprint(),
     )
     authority = source.authority(namespace)
-    lease = authority.acquire(identity, "native-owner", 300_000)
+    # The worker runs as the production CLI does: one persistent source session
+    # and one persistent control session. Readers keep independent connections.
+    worker_source = PostgresSource(
+        dsn, slot, catalog.relations, limits=limits, persistent=True
+    )
+    worker_authority = worker_source.authority(namespace, persistent=True)
+    lease = worker_authority.acquire(identity, "native-owner", 300_000)
     mirror = RedisMirror(client, namespace, limits=limits)
-    publisher = Publisher(authority, identity, lease, mirror)
-    worker = PostgresWorker(source, catalog, publisher)
+    publisher = Publisher(worker_authority, identity, lease, mirror)
+    worker = PostgresWorker(worker_source, catalog, publisher)
     tokens = TokenAuthority(b"native-test-key-only" * 2, namespace)
     subject = conn.execute("SELECT current_user").fetchone()[0]
     grants = {subject: frozenset(c.digest for c in contexts)}
@@ -106,9 +119,10 @@ def native(*, cluster=False, limits=Limits(), prepare=None):
         source.authorizer(identity, grants, authority),
     )
     started = time.monotonic()
+    stack: dict = {}
     try:
         worker.bootstrap()
-        yield {
+        stack = {
             "schema": schema,
             "slot": slot,
             "namespace": namespace,
@@ -126,7 +140,12 @@ def native(*, cluster=False, limits=Limits(), prepare=None):
             "reader": reader,
             "client": client,
         }
+        yield stack
     finally:
+        for release in stack.get("cleanup", []):
+            release()
+        worker_authority.close()
+        worker_source.close()
         try:
             incident = authority.incident()
             incident["test_duration_ms"] = int((time.monotonic() - started) * 1000)
@@ -378,6 +397,463 @@ def test_production_concurrent_control_sessions_and_owner_election():
         assert len(winners) == 1 and winners[0].fence > s["publisher"].lease.fence
         with pytest.raises(ProductionError, match="stale_or_expired_owner"):
             s["publisher"].recover()
+
+
+def _percentile(samples, fraction):
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
+
+
+def _distribution_ms(samples):
+    return {
+        "count": len(samples),
+        "p50_ms": _percentile(samples, 0.50),
+        "p95_ms": _percentile(samples, 0.95),
+        "p99_ms": _percentile(samples, 0.99),
+        "max_ms": max(samples) if samples else None,
+    }
+
+
+def _source_activity(conn):
+    conn.execute("SELECT pg_stat_clear_snapshot()")
+    row = conn.execute(
+        "SELECT xact_commit + xact_rollback, sessions FROM pg_stat_database WHERE datname = current_database()"
+    ).fetchone()
+    return int(row[0]), int(row[1])
+
+
+HEAD_TEST_POLICY = HeadPolicy(head_ttl_ms=9_000, attest_ttl_ms=9_000)
+
+
+def bounded(stack, grants=None, policy=HEAD_TEST_POLICY):
+    """Switch the stack's worker to signed heads; return (mirror, reader)."""
+    import redis
+
+    if grants is None:
+        grants = {stack["subject"]: frozenset(c.digest for c in stack["contexts"])}
+    signer = HeadSigner(uuid.uuid4().bytes * 2)
+    namespace = stack["namespace"]
+    mirror = SignedMirror(
+        stack["client"],
+        namespace,
+        authority=stack["authority"],
+        identity=stack["identity"],
+        lease=stack["publisher"].lease,
+        signer=signer,
+        attest=stack["source"].attestation(stack["identity"], grants),
+        policy=policy,
+    )
+    stack["publisher"].mirror = mirror
+    stack["publisher"].recover()
+    assert mirror.last_withdrawal == ""
+    # A separate client, as an application reader host would hold.
+    if isinstance(stack["client"], redis.RedisCluster):
+        client = redis.RedisCluster(host="127.0.0.1", port=7000, socket_timeout=3)
+    else:
+        client = redis.Redis.from_url(
+            os.environ["SMPL_TEST_REDIS_URL"], socket_timeout=3
+        )
+    reader = BoundedReader(
+        client,
+        namespace,
+        stack["identity"],
+        stack["tokens"],
+        HeadVerifier(signer.public_key),
+    )
+    stack.setdefault("cleanup", []).append(
+        lambda: (client.delete(mirror.keys.head), client.close())
+    )
+    return mirror, reader
+
+
+@pytest.mark.parametrize("mode", ["strict", "bounded"])
+def test_production_read_contention_during_publication(mode):
+    """Measure cache reads while the worker publishes, then origin at equal load.
+
+    Correctness is asserted: every hit equals an origin value committed by the
+    writer and each reader observes non-decreasing generations. Latency, hit
+    rate, lag and source cost are recorded as evidence, not asserted as targets.
+    """
+    import threading
+
+    import psycopg
+
+    readers = int(os.environ.get("SMPL_CONTENTION_READERS", "8"))
+    seconds = float(os.environ.get("SMPL_CONTENTION_SECONDS", "15"))
+    write_interval = 0.05
+    with native() as s:
+        reader = s["reader"] if mode == "strict" else bounded(s)[1]
+        table = f'"{s["schema"]}".items'
+        token = grant(s, 1, ttl_seconds=300)
+        stop = threading.Event()
+        commits: list[tuple[int, float]] = []
+        worker_errors: list[str] = []
+
+        def write(halt=stop, log=commits):
+            with psycopg.connect(s["dsn"], autocommit=True) as conn:
+                k = 0
+                while not halt.is_set():
+                    k += 1
+                    conn.execute(f"UPDATE {table} SET amount = amount + 1 WHERE id = 1")
+                    log.append((k, time.monotonic()))
+                    time.sleep(write_interval)
+
+        def work(halt=stop):
+            while not halt.is_set():
+                try:
+                    if not s["worker"].poll():
+                        time.sleep(0.01)
+                except ProductionError as exc:
+                    worker_errors.append(str(exc))
+                    return
+
+        def read(_):
+            latencies, reasons, observed = [], {}, []
+            last_generation = -1
+            while not stop.is_set():
+                started = time.monotonic()
+                result = reader.read("tenant-1", token)
+                finished = time.monotonic()
+                latencies.append((finished - started) * 1000)
+                key = "hit" if result.hit else result.reason
+                reasons[key] = reasons.get(key, 0) + 1
+                if result.hit:
+                    assert result.generation >= last_generation
+                    last_generation = result.generation
+                    observed.append((result.value[()], finished))
+            return latencies, reasons, observed
+
+        before = _source_activity(s["conn"])
+        threads = [threading.Thread(target=write), threading.Thread(target=work)]
+        for thread in threads:
+            thread.start()
+        with ThreadPoolExecutor(max_workers=readers) as pool:
+            futures = [pool.submit(read, i) for i in range(readers)]
+            time.sleep(seconds)
+            stop.set()
+            results = [future.result() for future in futures]
+        for thread in threads:
+            thread.join(timeout=30)
+        after = _source_activity(s["conn"])
+
+        latencies = [ms for result in results for ms in result[0]]
+        reasons: dict[str, int] = {}
+        for result in results:
+            for key, count in result[1].items():
+                reasons[key] = reasons.get(key, 0) + count
+        committed = {Decimal(10 + k): at for k, at in commits}
+        first_seen: dict[Decimal, float] = {}
+        for result in results:
+            for value, at in result[2]:
+                # A hit must be a value the origin actually committed.
+                assert value == Decimal(10) or value in committed, value
+                first_seen[value] = min(at, first_seen.get(value, at))
+        visible_lag = [
+            (first_seen[value] - at) * 1000
+            for value, at in committed.items()
+            if value in first_seen
+        ]
+        reads = len(latencies)
+        hits = reasons.get("hit", 0)
+
+        # Origin at equal concurrency AND equal write load: the same writer
+        # cadence and the worker keep running while origin SQL is measured.
+        # Each origin reader holds one pooled connection.
+        origin_stop = threading.Event()
+        origin_commits: list[tuple[int, float]] = []
+        background = [
+            threading.Thread(target=write, args=(origin_stop, origin_commits)),
+            threading.Thread(target=work, args=(origin_stop,)),
+        ]
+
+        def origin(_):
+            samples = []
+            with psycopg.connect(s["dsn"], autocommit=True) as conn:
+                while not origin_stop.is_set():
+                    started = time.monotonic()
+                    conn.execute(
+                        f"SELECT SUM(amount) FROM {table} WHERE tenant_id = %s", (1,)
+                    ).fetchone()
+                    samples.append((time.monotonic() - started) * 1000)
+            return samples
+
+        origin_before = _source_activity(s["conn"])
+        for thread in background:
+            thread.start()
+        with ThreadPoolExecutor(max_workers=readers) as pool:
+            futures = [pool.submit(origin, i) for i in range(readers)]
+            time.sleep(seconds)
+            origin_stop.set()
+            origin_samples = [ms for f in futures for ms in f.result()]
+        for thread in background:
+            thread.join(timeout=30)
+        origin_after = _source_activity(s["conn"])
+
+        evidence = {
+            "version": 1,
+            "mode": mode,
+            "readers": readers,
+            "seconds": seconds,
+            "write_interval_s": write_interval,
+            "cache": {
+                "reads": reads,
+                "hits": hits,
+                "hit_rate": hits / reads if reads else None,
+                "reasons": dict(sorted(reasons.items())),
+                "latency": _distribution_ms(latencies),
+                "source_transactions_per_read": (
+                    (after[0] - before[0]) / reads if reads else None
+                ),
+                "source_sessions_per_read": (
+                    (after[1] - before[1]) / reads if reads else None
+                ),
+                "commits": len(commits),
+                "commits_seen_by_a_hit": len(visible_lag),
+                "commit_to_visible": _distribution_ms(visible_lag),
+                "worker_errors": worker_errors,
+            },
+            "origin": {
+                "reads": len(origin_samples),
+                "latency": _distribution_ms(origin_samples),
+                "source_transactions_per_read": (
+                    (origin_after[0] - origin_before[0]) / len(origin_samples)
+                    if origin_samples
+                    else None
+                ),
+            },
+        }
+        directory = Path(".review-results/production-native")
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"read-contention-{mode}.json").write_text(
+            json.dumps(evidence, indent=2), encoding="utf-8"
+        )
+        print(json.dumps(evidence, indent=2))
+        assert reads > 0 and origin_samples
+        catch_up(s)
+        assert_oracle(s)
+
+
+def test_production_worker_phase_profile_under_backlog():
+    """Attribute worker time per phase while draining a committed backlog.
+
+    Evidence only: inclusive wall time and call counts per instrumented
+    method, connections opened, and slot restart_lsn movement. Correctness is
+    asserted against origin SQL after the drain.
+    """
+    import psycopg
+
+    backlog = int(os.environ.get("SMPL_PROFILE_BACKLOG", "200"))
+    with native() as s:
+        table = f'"{s["schema"]}".items'
+        for _ in range(backlog):
+            s["conn"].execute(f"UPDATE {table} SET amount = amount + 1 WHERE id = 1")
+        timings: dict[str, list[float]] = {}
+
+        def timed(owner, name, label):
+            original = getattr(owner, name)
+
+            def wrapper(*args, **kwargs):
+                started = time.perf_counter()
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    timings.setdefault(label, []).append(
+                        (time.perf_counter() - started) * 1000
+                    )
+
+            setattr(owner, name, wrapper)
+
+        # Instrument the objects the worker actually uses.
+        source, authority = s["worker"].source, s["publisher"].authority
+        publisher, catalog = s["publisher"], s["catalog"]
+        for owner, name, label in (
+            (source, "peek", "source.peek"),
+            (source, "health", "source.health"),
+            (source, "assert_identity", "source.assert_identity"),
+            (source, "acknowledge", "source.acknowledge"),
+            (authority, "view", "authority.view"),
+            (authority, "publish", "authority.publish"),
+            (catalog, "apply", "catalog.apply"),
+            (publisher.mirror, "put", "mirror.put"),
+        ):
+            timed(owner, name, label)
+        connections = {"count": 0}
+        original_connect = psycopg.connect
+
+        def counting_connect(*args, **kwargs):
+            connections["count"] += 1
+            return original_connect(*args, **kwargs)
+
+        # The authority's factory calls source.connect at call time, so this
+        # counts control-row and source connections alike.
+        source.connect = counting_connect
+
+        def restart_lsn():
+            return (
+                s["conn"]
+                .execute(
+                    "SELECT restart_lsn::text, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=%s",
+                    (s["slot"],),
+                )
+                .fetchone()
+            )
+
+        slot_before = restart_lsn()
+        started = time.monotonic()
+        published = 0
+        while time.monotonic() - started < 120:
+            if not s["worker"].poll():
+                break
+            published += 1
+        drain_s = time.monotonic() - started
+        slot_after = restart_lsn()
+        evidence = {
+            "version": 1,
+            "backlog_commits": backlog,
+            "polls_with_work": published,
+            "drain_s": drain_s,
+            "transactions_per_s": published / drain_s if drain_s else None,
+            "connections_opened": connections["count"],
+            "connections_per_transaction": (
+                connections["count"] / published if published else None
+            ),
+            "slot_before": list(slot_before),
+            "slot_after": list(slot_after),
+            "phases_inclusive_ms": {
+                label: {
+                    "calls": len(samples),
+                    "total_ms": sum(samples),
+                    "mean_ms": sum(samples) / len(samples),
+                    "p99_ms": _percentile(samples, 0.99),
+                }
+                for label, samples in sorted(timings.items())
+            },
+        }
+        directory = Path(".review-results/production-native")
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "worker-phase-profile.json").write_text(
+            json.dumps(evidence, indent=2), encoding="utf-8"
+        )
+        print(json.dumps(evidence, indent=2))
+        assert published > 0
+        catch_up(s)
+        assert_oracle(s)
+
+
+def _record_bound(name, evidence):
+    directory = Path(".review-results/production-native")
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"bounded-{name}.json").write_text(
+        json.dumps(evidence, indent=2), encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("kind", ["direct", "inherited"])
+def test_production_bounded_revocation_within_bound(kind):
+    """No bounded hit survives longer than head_ttl + attest_ttl after REVOKE."""
+    with native() as s:
+        conn, schema = s["conn"], s["schema"]
+        suffix = uuid.uuid4().hex[:10]
+        role, group = f"smpl_role_{suffix}", f"smpl_group_{suffix}"
+        holder = group if kind == "inherited" else role
+        try:
+            conn.execute(f'CREATE ROLE "{role}" INHERIT')
+            if kind == "inherited":
+                conn.execute(f'CREATE ROLE "{group}"')
+                conn.execute(f'GRANT "{group}" TO "{role}"')
+            conn.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{holder}"')
+            conn.execute(f'GRANT SELECT ON "{schema}".items TO "{holder}"')
+            _, reader = bounded(s, grants={role: frozenset({s["contexts"][0].digest})})
+            token = grant(s, 1, subject=role, ttl_seconds=300)
+            first = reader.read("tenant-1", token)
+            assert first.hit, first.reason
+            assert first.value == {(): Decimal(10)}
+            if kind == "inherited":
+                conn.execute(f'REVOKE "{group}" FROM "{role}"')
+            else:
+                conn.execute(f'REVOKE SELECT ON "{schema}".items FROM "{role}"')
+            revoked = time.monotonic()
+            bound = (
+                HEAD_TEST_POLICY.head_ttl_ms + HEAD_TEST_POLICY.attest_ttl_ms
+            ) / 1000
+            result = first
+            while time.monotonic() - revoked <= bound + 2:
+                s["worker"].poll()
+                result = reader.read("tenant-1", token)
+                if not result.hit:
+                    break
+                time.sleep(0.1)
+            elapsed = time.monotonic() - revoked
+            _record_bound(
+                f"revocation-{kind}",
+                {"elapsed_s": elapsed, "bound_s": bound, "reason": result.reason},
+            )
+            assert not result.hit, "revoked role still served after the bound"
+            assert elapsed <= bound, elapsed
+            assert result.reason in (
+                "authorization_not_attested",
+                "attestation_expired",
+                "head_expired",
+                "head_miss",
+            ), result.reason
+        finally:
+            conn.execute(f'DROP OWNED BY "{role}"')
+            conn.execute(f'DROP ROLE "{role}"')
+            if kind == "inherited":
+                conn.execute(f'DROP OWNED BY "{group}"')
+                conn.execute(f'DROP ROLE "{group}"')
+
+
+def test_production_bounded_worker_failure_stops_hits():
+    with native() as s:
+        _, reader = bounded(s)
+        token = grant(s, 1, ttl_seconds=300)
+        assert reader.read("tenant-1", token).hit
+        stopped = time.monotonic()  # the worker is never polled again
+        limit = HEAD_TEST_POLICY.head_ttl_ms / 1000
+        result = reader.read("tenant-1", token)
+        last_hit = time.monotonic()
+        while result.hit and time.monotonic() - stopped <= limit + 2:
+            time.sleep(0.05)
+            result = reader.read("tenant-1", token)
+            if result.hit:
+                last_hit = time.monotonic()
+        # The invariant concerns when hits stop, so measure the last hit's
+        # completion, not when this polling loop noticed the first miss.
+        served_for = last_hit - stopped
+        _record_bound(
+            "worker-failure",
+            {
+                "last_hit_after_stop_s": served_for,
+                "first_miss_after_stop_s": time.monotonic() - stopped,
+                "bound_s": limit,
+                "reason": result.reason,
+            },
+        )
+        assert not result.hit and result.reason == "head_expired", result.reason
+        assert served_for <= limit, served_for
+
+
+def test_production_bounded_reads_follow_publication_on_redis_cluster():
+    with native(cluster=True) as s:
+        _, reader = bounded(s)
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount = amount + 5')
+        catch_up(s)
+        for tenant in (1, 2):
+            expected = (
+                s["conn"]
+                .execute(
+                    f'SELECT SUM(amount) FROM "{s["schema"]}".items WHERE tenant_id=%s',
+                    (tenant,),
+                )
+                .fetchone()[0]
+            )
+            result = reader.read(f"tenant-{tenant}", grant(s, tenant))
+            assert result.hit, result.reason
+            assert result.value == {(): expected}
+        assert reader.read("tenant-2", grant(s, 1)).reason == "context_miss"
 
 
 @pytest.mark.parametrize(

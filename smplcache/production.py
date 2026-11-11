@@ -832,6 +832,10 @@ class RedisMirror:
             raw = raw.decode("utf-8")
         require(raw == blob, "mirror_publication_unconfirmed")
 
+    def withdraw_all(self, reason: str) -> None:
+        """Delete every served copy after a durable safety block."""
+        self.client.delete(self.prefix + "current")
+
     def get(self, manifest: dict[str, Any]) -> dict[str, Any] | None:
         raw = self.client.get(self.key(manifest))
         if raw is None:
@@ -1142,6 +1146,20 @@ class Publisher:
             # safety refusal that would block a valid namespace.
             raise PostCommitError(str(exc)) from exc
         return receipt
+
+    def block(self, reason: str) -> None:
+        """Durably block the namespace, then withdraw every Redis copy.
+
+        The authority row is the commit point. Withdrawing the signed head and
+        the whole-generation copy afterwards stops bounded readers at once
+        instead of up to ``head_ttl_ms`` later. A Redis failure here cannot
+        undo the block; any surviving head still expires on its own.
+        """
+        self.authority.block(self.lease, reason)
+        try:
+            self.mirror.withdraw_all(reason)
+        except Exception:
+            pass
 
     def recover(self) -> dict[str, Any]:
         """Resolve lost publication replies by re-reading durable state."""

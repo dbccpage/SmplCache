@@ -49,7 +49,20 @@ CSV_COLUMNS = (
     "cache_key",
     "recorded_at",
     *CERT_FIELDS,
+    "production",
 )
+_LEGACY_CSV_COLUMNS = CSV_COLUMNS[:-1]
+_PRODUCTION_SNAPSHOT_REASONS = {
+    "aligned_snapshot": "bootstrap",
+    "verified_empty_native_peek": "advance_idle",
+}
+_PRODUCTION_COMMIT_FIELDS = {
+    "generation",
+    "offset",
+    "transaction_id",
+    "payload_hash",
+    "digest",
+}
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _LSN = re.compile(r"[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}\Z")
 _TIME = re.compile(
@@ -102,15 +115,108 @@ def _time(value: Any) -> datetime:
         raise AuditError("audit_invalid_timestamp") from exc
 
 
+def _offset(value: Any) -> int:
+    if type(value) is not int or value < 0:
+        raise AuditError("audit_production_offset_invalid")
+    return value
+
+
+def _production_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Strictly validate a production runtime receipt that carries no decision."""
+    fields = set(raw)
+    if fields == {"reason", "offset"}:
+        kind = _PRODUCTION_SNAPSHOT_REASONS.get(raw["reason"])
+        if kind is None:
+            raise AuditError("audit_production_reason_unknown")
+        return {"kind": kind, "reason": raw["reason"], "offset": _offset(raw["offset"])}
+    # ``duplicate`` is the transient replay flag of Publisher.publish results.
+    if fields - {"duplicate"} == _PRODUCTION_COMMIT_FIELDS:
+        if "duplicate" in raw and type(raw["duplicate"]) is not bool:
+            raise AuditError("audit_production_receipt_invalid")
+        transaction_id = raw["transaction_id"]
+        if (
+            type(raw["generation"]) is not int
+            or raw["generation"] < 1
+            or type(transaction_id) is not str
+            or not 0 < len(transaction_id) <= 256
+            or any(
+                type(raw[f]) is not str or not _HEX.fullmatch(raw[f])
+                for f in ("payload_hash", "digest")
+            )
+        ):
+            raise AuditError("audit_production_receipt_invalid")
+        return {
+            "kind": "commit",
+            "generation": raw["generation"],
+            "offset": _offset(raw["offset"]),
+            "transaction_id": transaction_id,
+            "payload_hash": raw["payload_hash"],
+            "digest": raw["digest"],
+        }
+    raise AuditError("audit_receipt_envelope_invalid")
+
+
+def _normalized_production(production: Any) -> dict[str, Any]:
+    if not isinstance(production, Mapping) or production.get("kind") not in (
+        "bootstrap",
+        "advance_idle",
+        "commit",
+    ):
+        raise AuditError("audit_receipt_envelope_invalid")
+    body = {k: v for k, v in production.items() if k != "kind"}
+    result = _production_receipt(body)
+    if result["kind"] != production["kind"]:
+        raise AuditError("audit_receipt_envelope_invalid")
+    return result
+
+
 def normalize_receipt(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise AuditError("audit_receipt_object_required")
     raw = dict(raw)
     cache_key, recorded_at = raw.pop("cache_key", None), raw.pop("recorded_at", None)
-    if "certificate" in raw:
-        if set(raw) != {"certificate"} or not isinstance(raw["certificate"], Mapping):
+    if "production" in raw:
+        if set(raw) != {"production"}:
             raise AuditError("audit_receipt_envelope_invalid")
-        cert = dict(raw["certificate"])
+        if cache_key is not None and (type(cache_key) is not str or not cache_key):
+            raise AuditError("audit_cache_key_invalid")
+        if recorded_at is not None:
+            _time(recorded_at)
+        return {
+            "cache_key": cache_key,
+            "recorded_at": recorded_at,
+            "production": _normalized_production(raw["production"]),
+        }
+    if "certificate" not in raw and "offset" in raw:
+        # Certificate fields never include an offset; this is a production receipt.
+        return {
+            "cache_key": cache_key,
+            "recorded_at": recorded_at,
+            "production": _production_receipt(raw),
+        }
+    if "certificate" in raw:
+        if not isinstance(raw["certificate"], Mapping):
+            raise AuditError("audit_receipt_envelope_invalid")
+        if set(raw) != {"certificate"}:
+            # Production decision envelope: the binding key, kind and reason must
+            # restate the certificate exactly; nothing else may ride along.
+            if set(raw) != {"certificate", "key", "kind", "reason"}:
+                raise AuditError("audit_receipt_envelope_invalid")
+            key = raw.pop("key")
+            if (
+                type(key) is not str
+                or not key
+                or (cache_key is not None and cache_key != key)
+            ):
+                raise AuditError("audit_cache_key_invalid")
+            cache_key = key
+            cert = dict(raw["certificate"])
+            if cert.get("decision_kind") != raw["kind"] or (
+                cert.get("reason_code", cert.get("reason")) != raw["reason"]
+            ):
+                raise AuditError("audit_receipt_envelope_invalid")
+        else:
+            cert = dict(raw["certificate"])
     else:
         cert = raw
     for alias, canonical in (("decision", "decision_kind"), ("reason", "reason_code")):
@@ -169,7 +275,11 @@ class Selection:
             return True
         value = self.since.removeprefix("lsn:")
         if _LSN.fullmatch(value):
-            clock = receipt["certificate"]["boundary_clock"]
+            if "production" in receipt:
+                offset = receipt["production"]["offset"]
+                clock = f"{offset >> 32:X}/{offset & 0xFFFFFFFF:X}"
+            else:
+                clock = receipt["certificate"]["boundary_clock"]
             if type(clock) is not str or not _LSN.fullmatch(clock):
                 raise AuditError("audit_lsn_unavailable")
             threshold, current = parse_postgres_lsn(value), parse_postgres_lsn(clock)
@@ -195,7 +305,10 @@ def _flatten(block: Mapping[str, Any]) -> dict[str, str]:
     flat = dict(block)
     if "receipt" in flat:
         receipt = flat.pop("receipt")
-        flat.update(receipt["certificate"])
+        if "production" in receipt:
+            flat["production"] = receipt["production"]
+        else:
+            flat.update(receipt["certificate"])
         flat.update(cache_key=receipt["cache_key"], recorded_at=receipt["recorded_at"])
     return {k: _json(v) for k, v in flat.items()}
 
@@ -215,7 +328,7 @@ def _blocks(source: TextIO, format: str) -> Iterator[dict[str, Any]]:
             yield block
     elif format == "csv":
         reader = csv.DictReader(lines, strict=True)
-        if reader.fieldnames != list(CSV_COLUMNS):
+        if reader.fieldnames not in (list(CSV_COLUMNS), list(_LEGACY_CSV_COLUMNS)):
             raise AuditError("audit_csv_schema_mismatch")
         for row in reader:
             if None in row or any(v is None for v in row.values()):
@@ -226,7 +339,10 @@ def _blocks(source: TextIO, format: str) -> Iterator[dict[str, Any]]:
                 receipt = {
                     k: block.pop(k) for k in ("cache_key", "recorded_at") if k in block
                 }
-                receipt["certificate"] = cert
+                if "production" in block:
+                    receipt["production"] = block.pop("production")
+                else:
+                    receipt["certificate"] = cert
                 block["receipt"] = receipt
             yield block
     else:

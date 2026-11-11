@@ -364,3 +364,19 @@ def test_transaction_generations_match_independent_sqlite(operations):
             assert values(p) == expected
             previous = offset
         origin.close()
+
+
+def test_schema_preflight_builds_each_binding_before_any_source_work():
+    parsed = parse_sql("SELECT flag, COUNT(*) FROM public.items GROUP BY flag")
+    assert parsed.is_supported, parsed.reason
+    cat = RuntimeCatalog(
+        [Binding("out", parsed.shape, ReadContext({}, source_id="pg"))]
+    )
+    metadata = {
+        "public.items": {
+            "columns": [["id", "int4"], ["flag", "bool"]],
+            "primary_key": ["id"],
+        }
+    }
+    with pytest.raises(ProductionError, match="query_source_type_or_column_mismatch"):
+        cat.validate_schema(metadata)

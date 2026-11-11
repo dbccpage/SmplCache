@@ -217,6 +217,9 @@ class RuntimeCatalog:
 
         try:
             for binding in self.bindings:
+                # Build against one sample row so shapes the runtime cannot hold
+                # (for example GROUP BY on a boolean) fail before any slot exists.
+                binding.build({rel: [dict(samples[rel])] for rel in binding.relations})
                 shape = binding.bound_shape
                 if isinstance(shape, QueryShape):
                     single(shape)

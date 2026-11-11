@@ -1755,3 +1755,138 @@ def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms)
         now = conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
     assert type(value) is int and value == expected_ms and kind == "bigint"
     assert type(now) is int
+
+
+def test_production_native_unsupported_shape_refused_before_slot_creation():
+    def prepare(conn, schema):
+        conn.execute(f'ALTER TABLE "{schema}".items ADD COLUMN flag BOOLEAN')
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        parsed = parse_sql(
+            f'SELECT flag, COUNT(*) FROM {s["schema"]}.items GROUP BY flag',
+            dialect="postgres",
+        )
+        assert parsed.is_supported and parsed.shape is not None
+        catalog = RuntimeCatalog(
+            [Binding("flags", parsed.shape, ReadContext({}, source_id="pg"))]
+        )
+        slot = "smplp_pre_" + uuid.uuid4().hex[:12]
+        namespace = "production-" + slot
+        source = PostgresSource(s["dsn"], slot, catalog.relations)
+        incarnation, schema_hash = source.inspect()
+        identity = Identity(
+            "pg",
+            incarnation,
+            slot,
+            catalog.fingerprint,
+            schema_hash,
+            "native-grants-v1",
+            binary_fingerprint(),
+        )
+        authority = source.authority(namespace)
+        try:
+            lease = authority.acquire(identity, "preflight-owner", 300_000)
+            publisher = Publisher(
+                authority, identity, lease, RedisMirror(s["client"], namespace)
+            )
+            with pytest.raises(ProductionError):
+                PostgresWorker(source, catalog, publisher).bootstrap()
+            assert (
+                s["conn"]
+                .execute(
+                    "SELECT count(*) FROM pg_replication_slots WHERE slot_name=%s",
+                    (slot,),
+                )
+                .fetchone()[0]
+                == 0
+            )
+        finally:
+            authority.close()
+            source.close()
+            with __import__("psycopg").connect(s["dsn"], autocommit=True) as cleanup:
+                cleanup.execute(
+                    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name=%s",
+                    (slot,),
+                )
+                cleanup.execute(
+                    "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
+                )
+
+
+def test_production_native_c_collation_utf8_order_and_grouping_match_postgres():
+    from smplcache import AggregateCache, TopKCache
+
+    values = [
+        "",
+        " ",
+        "abc",
+        "abc ",
+        "abc  ",
+        "Abc",
+        "café",
+        "cafe",
+        "café",
+        "é",
+        "z",
+        "￿",
+        "\U0001f600",
+        "日本",
+    ]
+
+    def prepare(conn, schema):
+        conn.execute(
+            f'CREATE TABLE "{schema}".words (id INTEGER PRIMARY KEY, txt TEXT COLLATE "C")'
+        )
+        for index, value in enumerate(values + values[:5]):
+            conn.execute(
+                f'INSERT INTO "{schema}".words VALUES (%s, %s)', (index, value)
+            )
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        conn, schema = s["conn"], s["schema"]
+        assert conn.execute("SHOW server_encoding").fetchone()[0] == "UTF8"
+        rows = [
+            {"id": i, "txt": t}
+            for i, t in conn.execute(
+                f'SELECT id, txt FROM "{schema}".words ORDER BY id'
+            ).fetchall()
+        ]
+        for direction in ("ASC", "DESC"):
+            native_order = [
+                r[0]
+                for r in conn.execute(
+                    f'SELECT id FROM "{schema}".words ORDER BY txt COLLATE "C" {direction}, id ASC'
+                ).fetchall()
+            ]
+            parsed = parse_sql(
+                f"SELECT id, txt FROM {schema}.words ORDER BY txt {direction}, id ASC LIMIT {len(rows)}",
+                dialect="postgres",
+                unique_key=("id",),
+                text_profile="postgres_c",
+            )
+            assert parsed.is_supported, parsed.reason
+            cache = TopKCache.from_rows(parsed.shape, rows)
+            assert [cache.values[i][0] for i in sorted(cache.values)] == native_order
+        grouped = dict(
+            conn.execute(
+                f'SELECT txt, count(*) FROM "{schema}".words GROUP BY txt'
+            ).fetchall()
+        )
+        parsed = parse_sql(
+            f"SELECT txt, COUNT(*) FROM {schema}.words GROUP BY txt",
+            dialect="postgres",
+            text_profile="postgres_c",
+        )
+        assert parsed.is_supported, parsed.reason
+        assert dict(AggregateCache.from_rows(parsed.shape, rows).values) == grouped
+        assert grouped["abc"] == 2 and grouped["abc "] == 2 and grouped["café"] == 1
+        distinct = parse_sql(
+            f"SELECT COUNT(DISTINCT txt) FROM {schema}.words",
+            dialect="postgres",
+            text_profile="postgres_c",
+        )
+        assert AggregateCache.from_rows(distinct.shape, rows).values == {
+            (): conn.execute(
+                f'SELECT count(DISTINCT txt) FROM "{schema}".words'
+            ).fetchone()[0]
+        }

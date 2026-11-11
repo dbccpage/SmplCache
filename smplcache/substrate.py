@@ -47,7 +47,6 @@ from smplcache.smplcache import (
     UNCACHEABLE_FLOAT_AGGREGATE,
     UNCACHEABLE_SOURCE_TYPE,
     SourceTypeRefused,
-    _checked_group_atom,
     _normalize_group_atom,
     _decimal_add,
     FloatNotExact,
@@ -208,12 +207,15 @@ class ColdRebuildSubstrate:
         self._table_float_cols: dict[str, set[str]] = {}
         # Exactness is certified only for writes the adapter observed: its
         # per-column source kinds are the provenance, not SQLite's storage
-        # affinity (which turns "2" into 2 and a verified 0.1 into REAL). On
-        # SQLite, any write to the connection the adapter did not make is
-        # detected through ``total_changes`` and revokes exact-decimal SUM
-        # eligibility everywhere; DuckDB has no such counter, so direct
-        # writes there are outside the guarantee.
+        # affinity (which turns "2" into 2 and a verified 0.1 into REAL).
+        # The adapter owns the substrate's writes. On SQLite a write it did
+        # not make is detected, on this connection through ``total_changes``
+        # and from any other connection through ``PRAGMA data_version``, and
+        # revokes exact-decimal SUM eligibility everywhere, for good: the lost
+        # source types cannot be recovered, only refused. DuckDB has neither
+        # counter, so there the guarantee covers adapter writes only.
         self._observed_changes: int = 0
+        self._observed_data_version: int | None = None
         self._table_untyped_null_cols: dict[str, set[str]] = {}
         self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
@@ -221,16 +223,36 @@ class ColdRebuildSubstrate:
         self._applied_event_ids: set[str] = set()
         self._current_batch_lsn: str | None = None
         self.cold_rebuild_count: int = 0
+        self._sync_observed_changes()
+
+    def _data_version(self) -> int | None:
+        if self.backend != "sqlite":
+            return None
+        try:
+            row = self.conn.execute("PRAGMA data_version").fetchone()
+        except Exception:
+            return None
+        return int(row[0]) if row else None
 
     def _sync_observed_changes(self) -> None:
+        """Record the adapter's own writes as observed.
+
+        Callers audit first, so an unobserved write is revoked before the
+        counters move past it; this never absorbs one.
+        """
         self._observed_changes = int(getattr(self.conn, "total_changes", 0) or 0)
+        self._observed_data_version = self._data_version()
 
     def _audit_unobserved_writes(self) -> None:
         """Revoke exact-decimal eligibility if rows changed behind the adapter."""
         changes = getattr(self.conn, "total_changes", None)
         if self.backend != "sqlite" or changes is None:
             return
-        if int(changes) == self._observed_changes:
+        version = self._data_version()
+        if int(changes) == self._observed_changes and (
+            self._observed_data_version is None
+            or version == self._observed_data_version
+        ):
             return
         for rel, dec_cols in self._table_decimal_cols.items():
             self._table_float_cols.setdefault(rel, set()).update(dec_cols)
@@ -397,6 +419,10 @@ class ColdRebuildSubstrate:
         return str(row[0])
 
     def set_watermark(self, lsn: str, stream_id: str = "default") -> None:
+        self._audit_unobserved_writes()
+        self._write_watermark(lsn, stream_id)
+
+    def _write_watermark(self, lsn: str, stream_id: str = "default") -> None:
         lsn_str = str(lsn).strip()
         if not lsn_str:
             return
@@ -494,6 +520,7 @@ class ColdRebuildSubstrate:
         columns: Sequence[str] | None = None,
         pk_col: str = "id",
     ) -> None:
+        self._audit_unobserved_writes()
         self._check_decimal_storage(rows)
         rel = normalize_relation(table_name)
         q_table = _quote_ident(rel)
@@ -812,7 +839,8 @@ class ColdRebuildSubstrate:
             and parse_postgres_lsn(evt_lsn) is not None
             and (stream_id is not None or self._watermarks_initialized)
         ):
-            self.set_watermark(evt_lsn, eff_stream)
+            self._sync_observed_changes()
+            self._write_watermark(evt_lsn, eff_stream)
             self._current_batch_lsn = evt_lsn
         self._sync_observed_changes()
 
@@ -1078,8 +1106,11 @@ class ColdRebuildSubstrate:
                 pass
         if isinstance(val, float):
             if not is_decimal_col:
-                # Same refusal as the exact fold's group keys.
-                return _checked_group_atom(val)
+                # Same refusal as the exact fold's group keys, typed so it
+                # reaches the uncacheable outcome.
+                raise FloatNotExact(
+                    "Boolean and float group keys are unsupported (float_not_exact)"
+                )
             # A verified decimal column read back through NUMERIC affinity.
             val = Decimal(repr(val))
         return _normalize_group_atom(val)
@@ -1280,14 +1311,22 @@ class ColdRebuildSubstrate:
             decision = cache.process(event)
             if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR):
                 return decision, cache, False
-            self.rebuild_topk_cache(cache)
+            try:
+                self.rebuild_topk_cache(cache)
+            except SourceTypeRefused as refused:
+                return self._uncacheable(decision, refused), cache, False
             return decision, cache, True
 
         if isinstance(cache, SortedMultisetExtremumCache):
             decision = cache.process(event)
             if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR):
                 return decision, cache, False
-            self.rebuild_extremum_cache(cache)
+            try:
+                self.rebuild_extremum_cache(cache)
+            except SourceTypeRefused as refused:
+                cache.uncacheable_reason = refused.reason
+                return self._uncacheable(decision, refused), cache, False
+            cache.uncacheable_reason = None
             return decision, cache, True
 
         decision = process_event(shape, cache, event)
@@ -1298,16 +1337,7 @@ class ColdRebuildSubstrate:
             rebuilt = self.rebuild_aggregate_cache(shape)
         except SourceTypeRefused as refused:
             _mark_uncacheable(cache, refused.reason)
-            outcome = (
-                UNCACHEABLE_FLOAT_AGGREGATE
-                if isinstance(refused, FloatNotExact)
-                else UNCACHEABLE_SOURCE_TYPE
-            )
-            return (
-                Decision.unsupported(outcome, decision.certificate),
-                cache,
-                False,
-            )
+            return self._uncacheable(decision, refused), cache, False
         cache.uncacheable_reason = None
         cache.values = dict(rebuilt.values)
         cache._group_state = dict(rebuilt._group_state)
@@ -1319,6 +1349,15 @@ class ColdRebuildSubstrate:
         cache._feature_identity = rebuilt._feature_identity
         cache._from_rows = True
         return decision, cache, True
+
+    @staticmethod
+    def _uncacheable(decision: Decision, refused: SourceTypeRefused) -> Decision:
+        outcome = (
+            UNCACHEABLE_FLOAT_AGGREGATE
+            if isinstance(refused, FloatNotExact)
+            else UNCACHEABLE_SOURCE_TYPE
+        )
+        return Decision.unsupported(outcome, decision.certificate)
 
     def rebuild_join_manager(self, manager: JoinCacheManager) -> AggregateCache:
         self.cold_rebuild_count += 1
@@ -1609,8 +1648,17 @@ class ColdRebuildSubstrate:
             ext_cache.rebuild(rows)
             return ext_cache
 
+        self._audit_unobserved_writes()
         rel = normalize_relation(shape.relation)
         dec_cols = self._table_decimal_cols.get(rel, set())
+        # Same policy as the row path: float extrema are refused, never
+        # converted. Verified decimals read back as REAL stay admitted.
+        if "float" in self._observed_kinds(rel, agg_col):
+            raise FloatNotExact(
+                "Boolean and float extremum values are unsupported (float_not_exact)"
+            )
+        for column in shape.group_cols:
+            self._require_group_kinds(rel, column)
         sql, group_col_keys = self.build_extremum_window_sql(ext_cache)
         cur = self.conn.execute(sql)
         fetched = cur.fetchall()
@@ -1639,9 +1687,7 @@ class ColdRebuildSubstrate:
             rn = int(raw[num_g + 1])
             grp_cnt = int(raw[num_g + 2])
 
-            if raw_agg is not None and (
-                agg_col in dec_cols or isinstance(raw_agg, float)
-            ):
+            if raw_agg is not None and agg_col in dec_cols:
                 comp_v = _comparable_extremum_val(Decimal(str(raw_agg)))
             else:
                 comp_v = _comparable_extremum_val(raw_agg)

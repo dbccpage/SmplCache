@@ -23,6 +23,7 @@ from smplcache.smplcache import (
     Decision,
     DecisionKind,
     FloatNotExact,
+    SourceTypeRefused,
     Predicate,
     QueryShape,
     WriteEvent,
@@ -1741,8 +1742,12 @@ def detect_fd_redundant_group_cols(
 
 
 def _comparable_extremum_val(raw_val: Any) -> Decimal | str | int:
-    if isinstance(raw_val, bool) or isinstance(raw_val, float):
-        raise TypeError("Boolean and float extremum values are unsupported")
+    if isinstance(raw_val, float):
+        raise FloatNotExact(
+            "Boolean and float extremum values are unsupported (float_not_exact)"
+        )
+    if isinstance(raw_val, bool):
+        raise SourceTypeRefused("Boolean and float extremum values are unsupported")
     if isinstance(raw_val, Decimal):
         if not raw_val.is_finite():
             raise ValueError("Non-finite Decimal extremum value")
@@ -1793,6 +1798,8 @@ class SortedMultisetExtremumCache:
     _truncated_groups: set[Any] = field(default_factory=set, repr=False)
     _truncation_bound: dict[Any, Any] = field(default_factory=dict, repr=False)
     _from_rows: bool = field(default=False, repr=False)
+    # Set when a cold rebuild refused the source evidence; see AggregateCache.
+    uncacheable_reason: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         fn = (self.shape.agg_fn or self.agg_fn or "min").lower()

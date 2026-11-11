@@ -20,6 +20,7 @@ replace it with an integer literal, which exercises the same ``_locked`` path.
 """
 
 from decimal import Decimal
+from types import SimpleNamespace
 
 import fakeredis
 import pytest
@@ -367,3 +368,100 @@ def test_defaults_are_integer_nanosecond_clocks():
     for cls in (TokenAuthority, SignedMirror, BoundedReader):
         default = inspect.signature(cls.__init__).parameters["clock"].default
         assert default is time.time_ns, cls.__name__
+
+
+# RD-4: a backward wall-clock step must not freeze a cached attestation.
+
+
+class MonotonicNs:
+    def __init__(self) -> None:
+        self.ns = 0
+
+    def __call__(self) -> int:
+        return self.ns
+
+
+@pytest.fixture
+def stepping(tmp_path, monkeypatch):
+    authority_clock = AuthorityClock(monkeypatch)
+    host = HostNsClock(T0 + SKEW)
+    tick = MonotonicNs()
+    identity = _identity()
+    authority = Authority.sqlite(str(tmp_path / "control.db"), "test")
+    lease = authority.acquire(identity, "worker", 300_000)
+    client = fakeredis.FakeRedis()
+    signer = HeadSigner(b"k" * 32)
+    granted = {"alice": frozenset({"tenant-a"})}
+    calls: list[int] = []
+
+    def attest(manifest):
+        calls.append(manifest["generation"])
+        return dict(granted)
+
+    mirror = SignedMirror(
+        client,
+        "test",
+        authority=authority,
+        identity=identity,
+        lease=lease,
+        signer=signer,
+        attest=attest,
+        policy=HeadPolicy(head_ttl_ms=HEAD_TTL, attest_ttl_ms=6_000),
+        clock=host,
+        monotonic=tick,
+    )
+    tokens = TokenAuthority(b"t" * 32, "test", clock=host)
+    reader = BoundedReader(
+        client, "test", identity, tokens, HeadVerifier(signer.public_key), clock=host
+    )
+    Publisher(authority, identity, lease, mirror).publish(
+        acknowledge=lambda _: None, **_generation()
+    )
+    grant = tokens.issue(identity, subject="alice", context="tenant-a", policy_epoch=1)
+    return SimpleNamespace(
+        authority_clock=authority_clock,
+        host=host,
+        tick=tick,
+        authority=authority,
+        mirror=mirror,
+        reader=reader,
+        grant=grant,
+        granted=granted,
+        calls=calls,
+    )
+
+
+def test_backward_wall_step_forces_reattestation(stepping):
+    s = stepping
+    assert s.reader.read("a", s.grant).hit and s.calls == [1]
+    del s.granted["alice"]  # native REVOKE commits
+    # The shared host clock steps back 20 s (NTP/VM step); 100 ms pass on the
+    # authority and monotonic clocks, well inside the 2 s refresh interval.
+    s.host.at_ms(T0 + SKEW - 20_000 + 100)
+    s.tick.ns += 100 * NS_PER_MS
+    s.authority_clock.set(T0 + 100)
+    head = s.mirror.sign(s.authority.view()[0]["manifest"])
+    assert s.calls == [1, 1], "cached attestation reused across a backward step"
+    assert head["attested_ms"] == head["issued_ms"] == T0 + SKEW - 20_000 + 100
+    assert head["subjects"] == {}
+    result = s.reader.read("a", s.grant)
+    assert not result.hit and result.reason == "authorization_not_attested"
+
+
+def test_monotonic_age_forces_reattestation_when_the_wall_clock_stalls(stepping):
+    s = stepping
+    s.tick.ns += 2_000 * NS_PER_MS  # refresh interval 6 s // 3, wall clock frozen
+    s.mirror.sign(s.authority.view()[0]["manifest"])
+    assert s.calls == [1, 1]
+    s.tick.ns += 1_999 * NS_PER_MS
+    s.mirror.sign(s.authority.view()[0]["manifest"])
+    assert s.calls == [1, 1]
+
+
+def test_reader_refuses_an_attestation_newer_than_its_head(stepping):
+    s = stepping
+    future = T0 + SKEW + 20_000
+    s.mirror._subjects = lambda manifest, now: (future, {"alice": ["tenant-a"]})
+    s.mirror.sign(s.authority.view()[0]["manifest"])
+    result = s.reader.read("a", s.grant)
+    assert not result.hit and result.reason == "attestation_clock_regressed"

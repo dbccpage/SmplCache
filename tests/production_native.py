@@ -788,6 +788,11 @@ def test_production_read_contention_during_publication(mode):
                 ),
                 "commits": len(commits),
                 "commits_seen_by_a_hit": len(visible_lag),
+                # Coalescing skips intermediate states on purpose, so
+                # commit_to_visible covers only the commits a hit observed.
+                "fraction_of_commits_observed": (
+                    len(visible_lag) / len(commits) if commits else None
+                ),
                 "commit_to_visible": _distribution_ms(visible_lag),
                 "worker_errors": worker_errors,
             },
@@ -879,6 +884,43 @@ def test_production_continuous_writes_keep_bounded_reads_fresh_past_max_lag():
         assert_oracle(s)
 
 
+def test_production_coalesced_peek_decodes_a_bounded_wal_window():
+    """Review P1-3: one poll decodes at most max_bytes of WAL past the offset."""
+    limits = Limits(max_bytes=128 * 1024)
+    with native(limits=limits) as s:
+        table = f'"{s["schema"]}".items'
+        for _ in range(3000):  # several max_bytes windows of WAL
+            s["conn"].execute(f"UPDATE {table} SET amount = amount + 1 WHERE id = 1")
+        source = s["worker"].source
+        # A large coalesce cap, so the WAL window (not the count) binds; the
+        # oversized generations it yields also exercise prefix publication.
+        s["worker"].max_coalesce = 1024
+        uptos: list[tuple[int, int]] = []
+        original = source._peek_rows
+
+        def recorded(conn, upto, count, origin):
+            uptos.append((upto, count))
+            return original(conn, upto, count, origin)
+
+        source._peek_rows = recorded
+        steps, windowed = [], 0
+        for _ in range(400):
+            before = s["authority"].view()[0]["manifest"]["offset"]
+            uptos.clear()
+            if not s["worker"].poll():
+                break
+            after = s["authority"].view()[0]["manifest"]["offset"]
+            steps.append(after - before)
+            coalesced = [upto for upto, count in uptos if count > 1]
+            assert coalesced and coalesced[0] <= before + limits.max_bytes
+            windowed += coalesced[0] == before + limits.max_bytes
+            assert after <= before + limits.max_bytes or uptos[-1][1] == 1
+        assert len(steps) > 1, steps  # the backlog took several bounded polls
+        assert windowed, "the WAL window never bounded a peek"
+        catch_up(s)
+        assert_oracle(s)
+
+
 def test_production_worker_phase_profile_under_backlog():
     """Attribute worker time per phase while draining a committed backlog.
 
@@ -913,16 +955,31 @@ def test_production_worker_phase_profile_under_backlog():
         source, authority = s["worker"].source, s["publisher"].authority
         publisher, catalog = s["publisher"], s["catalog"]
         for owner, name, label in (
-            (source, "peek", "source.peek"),
+            (source, "peek_many", "source.peek_many"),
             (source, "health", "source.health"),
             (source, "assert_identity", "source.assert_identity"),
             (source, "acknowledge", "source.acknowledge"),
             (authority, "view", "authority.view"),
             (authority, "publish", "authority.publish"),
-            (catalog, "apply", "catalog.apply"),
+            (catalog, "apply_many", "catalog.apply_many"),
             (publisher.mirror, "put", "mirror.put"),
         ):
             timed(owner, name, label)
+        # Count committed transactions actually published, not polls: one
+        # coalesced poll can publish up to max_coalesce transactions.
+        applied = {"transactions": 0, "generations": 0}
+        counted_apply_many = catalog.apply_many
+
+        def counting_apply_many(publisher, transactions, *args, **kwargs):
+            receipt = counted_apply_many(publisher, transactions, *args, **kwargs)
+            if not receipt.get("duplicate"):
+                applied["generations"] += 1
+                applied["transactions"] += sum(
+                    1 for _, offset in transactions if offset <= receipt["offset"]
+                )
+            return receipt
+
+        catalog.apply_many = counting_apply_many
         connections = {"count": 0}
         original_connect = psycopg.connect
 
@@ -957,11 +1014,18 @@ def test_production_worker_phase_profile_under_backlog():
             "version": 1,
             "backlog_commits": backlog,
             "polls_with_work": published,
+            "generations_published": applied["generations"],
+            "transactions_published": applied["transactions"],
             "drain_s": drain_s,
-            "transactions_per_s": published / drain_s if drain_s else None,
+            "transactions_per_s": (
+                applied["transactions"] / drain_s if drain_s else None
+            ),
+            "generations_per_s": applied["generations"] / drain_s if drain_s else None,
             "connections_opened": connections["count"],
             "connections_per_transaction": (
-                connections["count"] / published if published else None
+                connections["count"] / applied["transactions"]
+                if applied["transactions"]
+                else None
             ),
             "slot_before": list(slot_before),
             "slot_after": list(slot_after),

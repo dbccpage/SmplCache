@@ -29,25 +29,35 @@ from smplcache.production import (
 from smplcache.production_postgres import PostgresSource, PostgresWorker
 from smplcache.production_runtime import Binding, RuntimeCatalog
 
+OPTIONAL_FIELDS = frozenset({"max_coalesce"})
+DEFAULT_MAX_COALESCE = 64
+
 
 def configuration(path: Path) -> dict[str, Any]:
     require(path.stat().st_size <= 65536, "configuration_too_large")
     config = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+    required = {
+        "namespace",
+        "source_id",
+        "slot",
+        "policy_version",
+        "postgres_dsn_env",
+        "redis_url_env",
+        "redis_cluster",
+        "bindings",
+        "limits",
+    }
     require(
-        type(config) is dict
-        and set(config)
-        == {
-            "namespace",
-            "source_id",
-            "slot",
-            "policy_version",
-            "postgres_dsn_env",
-            "redis_url_env",
-            "redis_cluster",
-            "bindings",
-            "limits",
-        },
+        type(config) is dict and required <= set(config) <= required | OPTIONAL_FIELDS,
         "invalid_configuration_fields",
+    )
+    # 1 is strict per-transaction publication: one generation, signed head
+    # and slot acknowledgement per committed transaction. Larger values
+    # coalesce up to that many already-committed transactions per poll.
+    coalesce = config.get("max_coalesce", DEFAULT_MAX_COALESCE)
+    require(
+        type(coalesce) is int and 1 <= coalesce <= 1024,
+        "invalid_configuration_max_coalesce",
     )
     for name in (
         "namespace",
@@ -141,13 +151,18 @@ def main(argv: list[str] | None = None) -> int:
     authority = None
     source: PostgresSource | None = None
     try:
-        source, catalog, identity, authority, mirror = prepare(
-            configuration(args.config)
-        )
+        config = configuration(args.config)
+        source, catalog, identity, authority, mirror = prepare(config)
         if args.command == "check":
             print(
                 json.dumps(
-                    {"identity": asdict(identity), "limits": asdict(authority.limits)}
+                    {
+                        "identity": asdict(identity),
+                        "limits": asdict(authority.limits),
+                        "max_coalesce": config.get(
+                            "max_coalesce", DEFAULT_MAX_COALESCE
+                        ),
+                    }
                 )
             )
             return 0
@@ -156,7 +171,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         lease = authority.acquire(identity, "worker-" + uuid.uuid4().hex)
         worker = PostgresWorker(
-            source, catalog, Publisher(authority, identity, lease, mirror)
+            source,
+            catalog,
+            Publisher(authority, identity, lease, mirror),
+            max_coalesce=config.get("max_coalesce", DEFAULT_MAX_COALESCE),
         )
         if args.command == "bootstrap":
             print(json.dumps(worker.bootstrap()))

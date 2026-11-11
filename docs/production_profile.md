@@ -226,6 +226,18 @@ an overflow refuses publication without acknowledging its transaction. Query
 literals and bound context constants receive the same checks at registration,
 before empty-source results or fingerprints can hide an out-of-range constant.
 Limits include outputs **and** auxiliary/snapshot/receipt state.
+
+Publication mode is the optional `max_coalesce` configuration field (1–1024,
+default 64). With `"max_coalesce": 1` publication is strict: one generation,
+one signed head and one slot acknowledgement per committed transaction, so a
+reader can observe every committed state. With a larger value the worker folds
+up to that many already-committed transactions into one generation per poll.
+The final state is the same as publishing them one by one, but intermediate
+states are never published, so readers skip them. A coalesced peek decodes at
+most `max_bytes` of WAL past the durable offset, and each empty transaction
+still counts as one event. If a coalesced generation would exceed the limits,
+the worker publishes the longest prefix that fits and acknowledges only that
+prefix.
 Redis retains one generation per namespace, with an expiry; configure a bounded
 Redis `maxmemory` and a bounded number of namespaces. Run workers with an OS or
 container memory limit; a worker death is a recovery event, never permission to

@@ -33,7 +33,7 @@ from smplcache.production import (
     postgres_incarnation,
     require,
 )
-from smplcache.production_runtime import RuntimeCatalog, lsn_text
+from smplcache.production_runtime import RuntimeCatalog, event_units, lsn_text
 
 
 @dataclass(frozen=True)
@@ -422,34 +422,23 @@ class PostgresSource:
                 "SELECT roident::text FROM pg_replication_origin WHERE roname='smplcache_control_v1_' || (SELECT oid::text FROM pg_database WHERE datname=current_database())"
             ).fetchone()
             require(origin is not None, "control_origin_required")
-            # Server-side byte cap prevents an oversized transaction from being
-            # transferred/decoded in the worker. It is refused without an ack.
-            # Later rows are only transferred while the running total fits.
-            rows = conn.execute(
-                "SELECT lsn, CASE WHEN n <= %s THEN data ELSE NULL END, n, total FROM ("
-                "SELECT c.lsn::text AS lsn, c.data, octet_length(c.data) AS n, c.ord,"
-                " count(*) OVER () AS total,"
-                " sum(octet_length(c.data)) OVER (ORDER BY c.ord) AS running"
-                " FROM pg_logical_slot_peek_changes(%s, %s::pg_lsn, %s,"
-                " 'format-version', '1', 'include-lsn', 'true', 'include-xids', 'true',"
-                " 'include-types', 'true', 'filter-origins', %s, 'add-tables', %s)"
-                " WITH ORDINALITY AS c(lsn, xid, data, ord)"
-                ") AS t WHERE ord = 1 OR running <= %s ORDER BY ord",
-                (
-                    self.limits.max_bytes,
-                    self.slot,
-                    frontier,
-                    max_transactions,
-                    origin[0],
-                    ",".join(sorted(self.relations)),
-                    self.limits.max_bytes,
-                ),
-            ).fetchall()
+            frontier_lsn = parse_postgres_lsn(frontier)
+            if frontier_lsn is None:
+                raise ProductionError("native_idle_lsn_required")
+            # Server-side decode bound: a coalesced peek decodes only commits
+            # within ``max_bytes`` of WAL past the durable offset, so one poll
+            # cannot make PostgreSQL decode and materialize up to
+            # ``max_transactions * max_bytes``. A transaction committing past
+            # that window is then peeked alone, as before coalescing.
+            upto = frontier_lsn
+            if max_transactions > 1:
+                upto = min(frontier_lsn, durable_offset + self.limits.max_bytes)
+            rows = self._peek_rows(conn, upto, max_transactions, origin[0])
+            if not rows and upto < frontier_lsn:
+                upto = frontier_lsn
+                rows = self._peek_rows(conn, upto, 1, origin[0])
             if not rows:
-                boundary = parse_postgres_lsn(frontier)
-                if boundary is None:
-                    raise ProductionError("native_idle_lsn_required")
-                return IdleBoundary(boundary)
+                return IdleBoundary(frontier_lsn)
             batch: list[tuple[dict[str, Any], int]] = []
             events = 0
             for row in rows:
@@ -470,7 +459,10 @@ class PostgresSource:
                     len(payload["change"]) <= self.limits.max_events,
                     "transaction_event_limit",
                 )
-                if batch and events + len(payload["change"]) > self.limits.max_events:
+                # An empty transaction still yields a decision and a receipt
+                # per binding, so it costs at least one budget unit.
+                units = event_units(payload)
+                if batch and events + units > self.limits.max_events:
                     break
                 offset = parse_postgres_lsn(row[0])
                 # The SQL function's LSN is the authoritative consumption
@@ -478,12 +470,44 @@ class PostgresSource:
                 if offset is None:
                     raise ProductionError("native_commit_lsn_required")
                 require(not batch or offset > batch[-1][1], "source_gap_or_reorder")
-                events += len(payload["change"])
+                events += units
                 batch.append((payload, offset))
-            # Every row decoded up to the frontier was admitted, and decoding
-            # stopped short of the requested count, so nothing was left behind.
-            exhausted = len(batch) == rows[0][3] < max_transactions
+            # Decoding reached the frontier (not a shorter window), stopped
+            # short of the requested count, and every decoded row was admitted:
+            # nothing committed through the frontier was left behind.
+            exhausted = (
+                upto == frontier_lsn and len(batch) == rows[0][3] < max_transactions
+            )
             return PeekedBatch(batch, exhausted)
+
+    def _peek_rows(
+        self, conn: Any, upto: int, max_transactions: int, origin: str
+    ) -> list[Any]:
+        # Server-side byte cap prevents an oversized transaction from being
+        # transferred/decoded in the worker. It is refused without an ack.
+        # Later rows are only transferred while the running total fits.
+        return list(
+            conn.execute(
+                "SELECT lsn, CASE WHEN n <= %s THEN data ELSE NULL END, n, total FROM ("
+                "SELECT c.lsn::text AS lsn, c.data, octet_length(c.data) AS n, c.ord,"
+                " count(*) OVER () AS total,"
+                " sum(octet_length(c.data)) OVER (ORDER BY c.ord) AS running"
+                " FROM pg_logical_slot_peek_changes(%s, %s::pg_lsn, %s,"
+                " 'format-version', '1', 'include-lsn', 'true', 'include-xids', 'true',"
+                " 'include-types', 'true', 'filter-origins', %s, 'add-tables', %s)"
+                " WITH ORDINALITY AS c(lsn, xid, data, ord)"
+                ") AS t WHERE ord = 1 OR running <= %s ORDER BY ord",
+                (
+                    self.limits.max_bytes,
+                    self.slot,
+                    lsn_text(upto),
+                    max_transactions,
+                    origin,
+                    ",".join(sorted(self.relations)),
+                    self.limits.max_bytes,
+                ),
+            ).fetchall()
+        )
 
     def acknowledge(
         self,

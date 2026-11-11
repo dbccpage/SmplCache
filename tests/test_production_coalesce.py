@@ -89,10 +89,79 @@ def test_the_group_is_held_to_max_events(tmp_path):
     cat, p = setup(tmp_path / "state.db")
     p.authority.limits = Limits(max_events=3)
     cat.bootstrap(p, {"public.items": [_row(3)]}, 10, lambda _: None)
-    with pytest.raises(ProductionError, match="transaction_event_limit"):
-        cat.apply_many(p, _updates(4), 10, lambda _: None)
-    cat.apply_many(p, _updates(3), 10, lambda _: None)
+    acks: list[int] = []
+    txs = _updates(4)
+    # The longest prefix within the budget is published; the rest waits.
+    cat.apply_many(p, txs, 10, acks.append)
     assert values(p)["tenant-1"] == {(): Decimal(6)}
+    assert acks == [40] and p.authority.view()[0]["manifest"]["offset"] == 40
+    cat.apply_many(p, txs[3:], 40, acks.append)
+    assert values(p)["tenant-1"] == {(): Decimal(7)} and acks == [40, 50]
+
+
+def test_a_single_transaction_over_max_events_is_still_refused(tmp_path):
+    cat, p = setup(tmp_path / "state.db")
+    p.authority.limits = Limits(max_events=1)
+    cat.bootstrap(p, {"public.items": [_row(3)]}, 10, lambda _: None)
+    two = {"xid": 20, "change": _updates(2)[0][0]["change"] * 2}
+    with pytest.raises(ProductionError, match="transaction_event_limit"):
+        cat.apply_many(p, [(two, 20)], 10, lambda _: None)
+    assert p.authority.view()[0]["manifest"]["offset"] == 10
+
+
+def test_empty_transactions_count_against_the_receipt_budget(tmp_path):
+    """Review P1-1: each empty transaction still yields a receipt."""
+    cat, p = setup(tmp_path / "state.db")  # two bindings
+    # Receipts are bounded by max_events * max_outputs; with as many bindings
+    # as outputs, two empty transactions overflow it unless each costs one.
+    p.authority.limits = Limits(max_events=1, max_outputs=2)
+    cat.bootstrap(p, {"public.items": [_row(3)]}, 10, lambda _: None)
+    acks: list[int] = []
+    empties = [({"xid": 20, "change": []}, 20), ({"xid": 21, "change": []}, 30)]
+    cat.apply_many(p, empties, 10, acks.append)  # admissible prefix: one
+    assert acks == [20]
+    cat.apply_many(p, empties[1:], 20, acks.append)
+    assert acks == [20, 30]
+    assert p.authority.view()[0]["status"] == "ready"
+
+
+def test_an_oversized_generation_publishes_the_largest_prefix_that_fits(tmp_path):
+    """Review P1-2: never block a valid stream because a batch was too big."""
+    cat, p = _bootstrapped(tmp_path / "state.db")
+    txs = _updates(8)
+    sizes = []
+    original = p.authority.publish
+
+    def small_budget(lease, identity, **generation):
+        sizes.append(len(generation["receipts"]))
+        if len(generation["receipts"]) > 4:
+            raise ProductionError("state_bytes_limit")
+        return original(lease, identity, **generation)
+
+    p.authority.publish = small_budget
+    acks: list[int] = []
+    previous = 10
+    while previous < txs[-1][1]:
+        receipt = cat.apply_many(
+            p, [t for t in txs if t[1] > previous], previous, acks.append
+        )
+        previous = receipt["offset"]
+    assert p.authority.view()[0]["status"] == "ready"
+    assert values(p)["tenant-1"] == {(): Decimal(11)}
+    assert acks == sorted(acks) and acks[-1] == txs[-1][1]
+    assert all(a in {o for _, o in txs} for a in acks)  # never past a prefix
+
+
+def test_a_batch_overlapping_the_durable_offset_is_refused(tmp_path):
+    """Review P2-6: the first transaction must be newer than the offset."""
+    cat, p = _bootstrapped(tmp_path / "state.db")
+    cat.apply_many(p, _updates(1, first_offset=20), 10, lambda _: None)
+    overlap = [_updates(1, start=4, first_xid=30, first_offset=15)[0]] + _updates(
+        1, start=4, first_xid=31, first_offset=30
+    )
+    with pytest.raises(ProductionError, match="old_or_reordered_source_offset"):
+        cat.apply_many(p, overlap, 20, lambda _: None)
+    assert p.authority.view()[0]["manifest"]["offset"] == 20
 
 
 def test_a_gap_before_the_group_is_refused(tmp_path):

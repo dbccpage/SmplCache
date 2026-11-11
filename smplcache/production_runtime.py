@@ -18,6 +18,7 @@ from smplcache.stateful_spec import AGGREGATE_VALUE
 from smplcache.production import (
     Identity,
     ProductionError,
+    PostCommitError,
     Publisher,
     _postgres_decimal,
     binary_fingerprint,
@@ -50,6 +51,28 @@ def _numeric_constants(value: Any) -> None:
     elif isinstance(value, (list, tuple, set, frozenset)):
         for item in value:
             _numeric_constants(item)
+
+
+# Refusals that only mean "this coalesced generation is too large": a shorter
+# prefix of the same committed transactions may still fit.
+GENERATION_BUDGET_REASONS = frozenset(
+    {
+        "state_limit",
+        "state_bytes_limit",
+        "invalid_generation_state",
+        "transaction_event_limit",
+    }
+)
+
+
+def event_units(payload: Mapping[str, Any]) -> int:
+    """Budget units of one transaction: its changes, and at least one.
+
+    The WAL processor emits a decision (``empty_transaction``) even for a
+    transaction with no admitted change, so counting changes alone lets a
+    run of empty transactions overflow the receipt budget.
+    """
+    return max(1, len(payload["change"]))
 
 
 def lsn_text(offset: int) -> str:
@@ -386,6 +409,53 @@ class RuntimeCatalog:
         state: tuple[dict[str, Any], int] | None = None,
         observed_at: int | None = None,
     ) -> dict[str, Any]:
+        """Publish the longest prefix of ``transactions`` that fits one generation.
+
+        A coalesced generation also carries every binding's checkpoint and a
+        receipt per decision, so admissible source limits do not guarantee the
+        combined generation fits ``Limits``. When it does not, the prefix is
+        halved and retried before anything commits; the slot is acknowledged
+        only through the published prefix, and the rest is applied by later
+        polls. A single transaction that does not fit is refused exactly as
+        before. ``observed_at`` is kept only if the whole batch is published.
+        """
+        count = len(transactions) if type(transactions) in (list, tuple) else 0
+        if count > 1:
+            # The event budget is known up front: cut to the longest prefix
+            # within it (at least one transaction, refused alone if too big).
+            budget, used, fits = publisher.authority.limits.max_events, 0, 0
+            for payload, _ in transactions:
+                used += event_units(payload) if type(payload) is dict else 1
+                if used > budget:
+                    break
+                fits += 1
+            count = max(1, fits)
+        while True:
+            try:
+                return self._apply_prefix(
+                    publisher,
+                    transactions[:count] if count else transactions,
+                    previous_offset,
+                    acknowledge,
+                    state=state,
+                    observed_at=(observed_at if count == len(transactions) else None),
+                )
+            except PostCommitError:
+                raise
+            except ProductionError as exc:
+                if count <= 1 or str(exc) not in GENERATION_BUDGET_REASONS:
+                    raise
+                count //= 2
+
+    def _apply_prefix(
+        self,
+        publisher: Publisher,
+        transactions: Sequence[tuple[dict[str, Any], int]],
+        previous_offset: int,
+        acknowledge: Callable[[int], None],
+        state: tuple[dict[str, Any], int] | None = None,
+        observed_at: int | None = None,
+    ) -> dict[str, Any]:
         """Publish consecutive committed transactions as one generation.
 
         Only complete wal2json-v1 committed transaction envelopes are admitted,
@@ -393,8 +463,9 @@ class RuntimeCatalog:
         it would be one generation at a time; only the intermediate states are
         not published. The generation's offset is the last commit LSN, so the
         slot is acknowledged once, after the single durable publish. The
-        events of all transactions together stay within ``max_events``, which
-        also bounds the receipts.
+        transactions together stay within ``max_events`` budget units (see
+        :func:`event_units`: an empty transaction still costs one, because
+        it still yields a decision and a receipt per binding).
 
         ``state`` is the caller's authority view from the same poll. Reusing it
         avoids a second read; it is only an early check, because
@@ -424,7 +495,7 @@ class RuntimeCatalog:
                 "old_or_reordered_source_offset",
             )
             last = tx_offset
-            total_events += len(payload["change"])
+            total_events += event_units(payload)
             require(total_events <= limits.max_events, "transaction_event_limit")
             hashes.append(digest(encode(payload, limits)))
         require(
@@ -468,7 +539,9 @@ class RuntimeCatalog:
                     receipts=[],
                 )
         require(current["offset"] == previous_offset, "source_gap_or_reorder")
-        require(offset > previous_offset, "old_or_reordered_source_offset")
+        # Every transaction, not only the last, must be newer than the
+        # durable offset: an overlapping batch would re-apply old ones.
+        require(transactions[0][1] > previous_offset, "old_or_reordered_source_offset")
         normalized_all: list[dict[str, Any]] = []
         for payload, tx_offset in transactions:
             normalized = deepcopy(payload)
@@ -551,6 +624,10 @@ class RuntimeCatalog:
                 }
                 for d in decisions
             )
+        require(
+            len(receipts) <= limits.max_events * limits.max_outputs,
+            "invalid_generation_state",
+        )
         return publisher.publish(
             acknowledge=acknowledge,
             expected_generation=doc["generation"],

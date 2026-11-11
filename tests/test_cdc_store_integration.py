@@ -2375,8 +2375,9 @@ def test_store_adapter_in_place_repair_and_cold_rebuild_oracle() -> None:
         new_image_complete=True,
         changed_cols_complete=False,
     )
-    # Apply the actual ground-truth change in SQLite before cold rebuild runs
-    sub.conn.execute("UPDATE orders SET amount = 25, notes = 'n2_mod' WHERE id = 2")
+    # Apply the actual ground-truth change through the adapter before cold
+    # rebuild runs: a write behind it would revoke integer provenance.
+    sub.apply_write_event(evt_inval, pk_col="id")
     res_inval = registry.process_write_event(evt_inval)
     assert all(r["decision"] == "invalidate" for r in res_inval)
     assert registry.decision_counts["invalidate"] == 3

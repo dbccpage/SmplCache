@@ -106,10 +106,23 @@ cache hit. A read-your-writes offset beyond the published source offset causes a
 origin read. Without a minimum offset, reads use the declared bounded-lag
 READ COMMITTED contract, not a promise of the latest source commit.
 
+A strict read that loses a race with the worker is retried once, as a complete
+independent check, only on evidence of movement: Redis already holds a later
+generation (`mirror_superseded`), or a slot-health refusal
+(`source_offset_gap`, `source_slot_competing_consumer`) coincides with a later
+authority generation or offset. Eviction (`mirror_miss`), a corrupt or foreign
+copy, and slot-health refusals without movement are returned as refusals.
+`Reader(..., retry_races=False)` disables the retry.
+
 ### Opt-in bounded mode: signed heads (`smplcache.production_heads`)
 
 The strict `Reader` above remains the default. `BoundedReader` is an explicit,
 separately configured alternative that never contacts PostgreSQL on a read.
+
+The strict `Reader` is correct but **performance-unqualified**: under write load
+it has been measured far slower than origin SQL. See
+[Strict-read performance](production_release_gates.md#strict-read-performance-unqualified)
+for the evidence and the qualification target.
 
 After each durable generation (and on each idle heartbeat), `SignedMirror`
 writes every output record to Redis and then a head signed with a worker-only

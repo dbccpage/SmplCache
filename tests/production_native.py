@@ -369,6 +369,120 @@ def test_production_native_publication_ack_crash_and_restart():
         assert_oracle(s)
 
 
+def _confirmed_flush(stack):
+    return (
+        stack["conn"]
+        .execute(
+            "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=%s",
+            (stack["slot"],),
+        )
+        .fetchone()[0]
+    )
+
+
+def test_production_native_control_session_killed_after_preflight():
+    """The reuse probe succeeds, then PostgreSQL terminates that backend before
+    the publication's first statement. The probe cannot close this window, so
+    the call must fail without a commit or acknowledgement, and the worker's
+    restart path (recover, then poll) must publish the transaction once."""
+    with native() as s:
+        import psycopg
+
+        authority = s["publisher"].authority  # the worker's persistent session
+        before = s["authority"].view()[0]
+        slot_before = _confirmed_flush(s)
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+3')
+        armed, killed = [], []
+
+        def arm(point):
+            if point == "before_commit":
+                armed.append(True)
+
+        probe = authority._alive
+
+        def probe_then_terminate(conn):
+            alive = probe(conn)
+            if armed and alive:
+                armed.clear()
+                pid = conn.info.backend_pid
+                killed.append(
+                    s["conn"]
+                    .execute("SELECT pg_terminate_backend(%s, 5000)", (pid,))
+                    .fetchone()[0]
+                )
+            return alive
+
+        s["publisher"].fault = arm
+        authority._alive = probe_then_terminate
+        with pytest.raises(psycopg.OperationalError):
+            s["worker"].poll()
+        assert killed == [True]
+        after_failure = s["authority"].view()[0]
+        assert after_failure["generation"] == before["generation"]
+        assert after_failure["manifest"] == before["manifest"]
+        assert _confirmed_flush(s) == slot_before  # nothing acknowledged
+
+        s["publisher"].fault = lambda _: None
+        s["worker"].recover()
+        catch_up(s)
+        recovered = s["authority"].view()[0]
+        assert recovered["generation"] > before["generation"]
+        assert_oracle(s)
+
+
+@pytest.mark.parametrize("after", ["publish", "publish_and_revoke"])
+def test_production_native_publication_races_a_strict_read(after):
+    """A strict read views G and pauses before its Redis read; the real worker
+    publishes G+1. The retry must re-check everything against G+1."""
+    import threading
+
+    with native() as s:
+        reader, mirror = s["reader"], s["reader"].mirror
+        token = grant(s, 1)
+        before = s["authority"].view()[0]["generation"]
+        at_redis, published = threading.Event(), threading.Event()
+        original, outcomes, result = mirror.get, [], {}
+
+        def paused(manifest):
+            if not outcomes:
+                outcomes.append(("viewed", manifest["generation"]))
+                at_redis.set()
+                assert published.wait(60)
+            try:
+                value = original(manifest)
+                outcomes.append(("got", manifest["generation"]))
+                return value
+            except ProductionError as exc:
+                outcomes.append((str(exc), manifest["generation"]))
+                raise
+
+        # Only this reader's lookups pause: Publisher writes via mirror.put.
+        mirror.get = paused
+        thread = threading.Thread(
+            target=lambda: result.update(read=reader.read("tenant-1", token))
+        )
+        thread.start()
+        try:
+            assert at_redis.wait(30)
+            s["conn"].execute(
+                f'UPDATE "{s["schema"]}".items SET amount=amount+5 WHERE id=1'
+            )
+            catch_up(s)
+            if after == "publish_and_revoke":
+                s["authority"].revoke()
+        finally:
+            published.set()
+            thread.join(60)
+            del mirror.get
+        assert outcomes[:2] == [("viewed", before), ("mirror_superseded", before)]
+        read = result["read"]
+        if after == "publish":
+            assert read.hit and read.generation > before, read.reason
+            assert read.value == {(): Decimal(15)}
+        else:
+            assert not read.hit and read.reason == "revoked_token"
+
+
 def test_production_concurrent_control_sessions_and_owner_election():
     with native() as s:
 
@@ -474,7 +588,10 @@ def test_production_read_contention_during_publication(mode):
 
     Correctness is asserted: every hit equals an origin value committed by the
     writer and each reader observes non-decreasing generations. Latency, hit
-    rate, lag and source cost are recorded as evidence, not asserted as targets.
+    rate, lag and source cost are recorded as evidence, not asserted as targets:
+    shared runners are too noisy for a latency gate. Performance qualification
+    is separate (scripts/qualify_read_contention.py on a controlled host; see
+    docs/production_release_gates.md).
     """
     import threading
 

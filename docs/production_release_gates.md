@@ -50,6 +50,48 @@ checks pass on their review head. Native receipts are retained as the
 PostgreSQL primary promotion requires origin fallback and a new aligned
 namespace; transparent promotion is outside this first profile.
 
+## Strict-read performance: unqualified
+
+The strict `Reader` is **performance-unqualified**. Its correctness gates pass,
+but no run has met the acceptance target below, and the CI evidence shows it is
+far slower than origin SQL under write load. Do not choose strict mode for
+latency or origin offload until a qualification run passes. The bounded
+`BoundedReader` has the stronger performance case, with the weaker freshness
+and revocation guarantees stated in the [production profile](production_profile.md).
+
+Latest recorded evidence (CI run
+[42956256217](https://github.com/dbccpage/smplcache/actions/runs/42956256217),
+PR #43 head `4b0fe3d`, shared GitHub runner, 8 readers, about 20 source
+writes/s, 15 s per phase):
+
+| Metric | Strict cache | Bounded cache | Origin SQL |
+| --- | ---: | ---: | ---: |
+| Reads | 294 | 58,764 | 87,997 |
+| Hit rate | 28.6% | 99.4% | n/a |
+| p50 latency | 434 ms | 1.74 ms | 1.02 ms |
+| p99 latency | 605 ms | 6.41 ms | 7.92 ms |
+
+The 48.15 source transactions per completed strict read in that artifact is a
+whole-workload ratio that includes the writer and worker, not a per-read count.
+
+**Separation from CI.** `test_production_read_contention_during_publication`
+asserts correctness only (every hit equals a committed origin value; generations
+never regress per reader). It records latency and hit rate as evidence and is
+not a latency gate: shared runners are too noisy for a merge blocker.
+
+**Qualification.** Run the contention test on a controlled host (dedicated
+machine, no other load, PostgreSQL 16 and Redis 7 on the same LAN, versions and
+hardware recorded in the run manifest), at least three independent times, then:
+
+```sh
+python scripts/qualify_read_contention.py run1/read-contention-strict.json run2/... run3/...
+```
+
+**Acceptance target** (proposed, encoded in that script): in every run, at 8
+readers and about 20 writes/s, a strict hit rate of at least 90%, and strict
+p50 and p99 latency no higher than origin SQL at the same load, with no worker
+errors. Strict mode stays unqualified until this passes on the review head.
+
 ## Reproducible competitive comparison
 
 No competitive result is claimed by Phase 7. Use the current

@@ -25,11 +25,16 @@ from smplcache.setops import (
 from smplcache.stateful_spec import TopKSpec, OrderTerm
 from smplcache.smplcache import (
     NULL_GROUP_KEY,
+    UNCACHEABLE_FLOAT_AGGREGATE,
+    UNCACHEABLE_SOURCE_TYPE,
     AggregateCache,
     Certificate,
     Decision,
     DecisionKind,
+    FloatKey,
+    FloatNotExact,
     Predicate,
+    SourceTypeRefused,
     QueryShape,
     WriteEvent,
     certify_event,
@@ -163,6 +168,11 @@ from smplcache.store_adapter import (
 from smplcache.substrate import ColdRebuildAdapter, ColdRebuildSubstrate, HAS_DUCKDB
 
 __all__ = [
+    "UNCACHEABLE_FLOAT_AGGREGATE",
+    "UNCACHEABLE_SOURCE_TYPE",
+    "SourceTypeRefused",
+    "FloatKey",
+    "FloatNotExact",
     "WindowShape",
     "WindowExtractorResult",
     "WindowPartitionedCache",

@@ -33,6 +33,8 @@ from smplcache.smplcache import (
     _decimal_add,
     _normalize_group_atom,
     _checked_group_atom,
+    FloatNotExact,
+    SourceTypeRefused,
     _aggregate_decimal,
     _supported_row_value,
     _to_decimal,
@@ -1123,9 +1125,9 @@ class JoinAuxState:
                 lower = {str(k).lower(): v for k, v in row.items()}
                 if not required <= lower.keys() or lower.get(pk_col) is None:
                     raise ValueError(f"Incomplete seed evidence for {rel}")
-                if any(
-                    isinstance(lower.get(col), (bool, float)) for col in join_key_cols
-                ):
+                if any(isinstance(lower.get(col), float) for col in join_key_cols):
+                    raise FloatNotExact("Boolean and float join keys are unsupported")
+                if any(isinstance(lower.get(col), bool) for col in join_key_cols):
                     raise ValueError("Boolean and float join keys are unsupported")
                 if shape.membership is not None:
                     from smplcache.stateful_spec import exact_value_key
@@ -1735,6 +1737,17 @@ class JoinAuxState:
         self._index_row_fks(rel, new_pk, merged)
 
 
+def _refusal_reason(exc: BaseException) -> str | None:
+    """The refusal's reason (``float_not_exact``, ...), or None for a failure."""
+    return exc.reason if isinstance(exc, SourceTypeRefused) else None
+
+
+def _mark_uncacheable(cache: AggregateCache, reason: str) -> None:
+    """Empty and unseed a cache whose rebuild was refused, so no stale value
+    survives; ``uncacheable_reason`` tells the caller to answer from origin."""
+    cache._drop_state(reason)
+
+
 def rebuild_join_cache(
     shape: MultiTableJoinShape,
     tables: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -2075,14 +2088,15 @@ def certify_join_event(
                     membership_predicate.matches(row)
             except (TypeError, ValueError, InvalidOperation):
                 return Decision.invalidate("invalid_evidence_type", cert)
-        if any(isinstance(row.get(col), (bool, float)) for col in group_cols):
+        typed_cols = list(group_cols) + list(join_key_cols)
+        if agg_col is not None:
+            typed_cols.append(agg_col)
+        if any(isinstance(row.get(col), bool) for col in typed_cols):
             return Decision.invalidate("invalid_evidence_type", cert)
-        if agg_col is not None and isinstance(row.get(agg_col), (bool, float)):
-            return Decision.invalidate("invalid_evidence_type", cert)
-        if any(isinstance(row.get(col), float) for col in predicate_cols):
-            return Decision.invalidate("invalid_evidence_type", cert)
-        if any(isinstance(row.get(col), (bool, float)) for col in join_key_cols):
-            return Decision.invalidate("invalid_evidence_type", cert)
+        if any(
+            isinstance(row.get(col), float) for col in [*typed_cols, *predicate_cols]
+        ):
+            return Decision.invalidate(FloatNotExact.reason, cert)
         try:
             for col in join_key_cols & row.keys():
                 hash(_normalize_group_atom(row[col]))
@@ -2555,27 +2569,34 @@ class JoinCacheManager:
         *,
         preserve_telemetry: bool = False,
     ) -> None:
-        self.aux_state = JoinAuxState.from_tables(
-            self.shape,
-            tables,
-            primary_keys=self.primary_keys,
-            eviction_policy=self.eviction_policy,
-            lfu_decay_window=self.lfu_decay_window,
-            lfu_decay_factor=self.lfu_decay_factor,
-            window_ratio=self.window_ratio,
-            adapt_epoch_size=self.adapt_epoch_size,
-            max_total_rows=self.max_total_rows,
-            max_rows_per_table=self.max_rows_per_table,
-            max_fk_fanout=self.max_fk_fanout,
-            max_tombstones=self.max_tombstones,
-            prior_state=self.aux_state if preserve_telemetry else None,
-        )
-        self.cache = rebuild_join_cache(
-            self.shape,
-            tables,
-            primary_keys=self.primary_keys,
-            aux_state=self.aux_state,
-        )
+        try:
+            self.aux_state = JoinAuxState.from_tables(
+                self.shape,
+                tables,
+                primary_keys=self.primary_keys,
+                eviction_policy=self.eviction_policy,
+                lfu_decay_window=self.lfu_decay_window,
+                lfu_decay_factor=self.lfu_decay_factor,
+                window_ratio=self.window_ratio,
+                adapt_epoch_size=self.adapt_epoch_size,
+                max_total_rows=self.max_total_rows,
+                max_rows_per_table=self.max_rows_per_table,
+                max_fk_fanout=self.max_fk_fanout,
+                max_tombstones=self.max_tombstones,
+                prior_state=self.aux_state if preserve_telemetry else None,
+            )
+            self.cache = rebuild_join_cache(
+                self.shape,
+                tables,
+                primary_keys=self.primary_keys,
+                aux_state=self.aux_state,
+            )
+        except Exception as exc:
+            # Refused or failed, not stale: whichever step raised (the seed
+            # preflight or the fold), the old values must not stay servable.
+            self.aux_state.is_invalidated = True
+            self.cache._drop_state(_refusal_reason(exc))
+            raise
 
 
 class SharedJoinAuxPool:
@@ -3115,8 +3136,7 @@ class SharedJoinAuxPool:
                     self.aux_state.apply_disjoint_update(event_rel, old_map, new_map)
 
         if any_invalidated and on_invalidate is not None:
-            live_tables = on_invalidate()
-            self.rebuild(live_tables, preserve_telemetry=True, only_invalidated=True)
+            self._rebuild_invalidated(on_invalidate)
 
         return decisions
 
@@ -3174,9 +3194,9 @@ class SharedJoinAuxPool:
                 lower = {str(k).lower(): v for k, v in row.items()}
                 if not required <= lower.keys() or lower.get(pk_col) is None:
                     raise ValueError(f"Incomplete seed evidence for {rel}")
-                if any(
-                    isinstance(lower.get(col), (bool, float)) for col in join_key_cols
-                ):
+                if any(isinstance(lower.get(col), float) for col in join_key_cols):
+                    raise FloatNotExact("Boolean and float join keys are unsupported")
+                if any(isinstance(lower.get(col), bool) for col in join_key_cols):
                     raise ValueError("Boolean and float join keys are unsupported")
                 pk = _normalize_group_atom(lower[pk_col])
                 try:
@@ -3291,40 +3311,52 @@ class SharedJoinAuxPool:
         if not only_invalidated and shape_names is None:
             prior = self.aux_state if preserve_telemetry else None
             self.invalidated_queries.clear()
-            self.aux_state = JoinAuxState.from_tables(
-                self.shapes[0],
-                tables,
-                primary_keys=self.primary_keys,
-                eviction_policy=self.eviction_policy,
-                lfu_decay_window=self.lfu_decay_window,
-                lfu_decay_factor=self.lfu_decay_factor,
-                window_ratio=self.window_ratio,
-                adapt_epoch_size=self.adapt_epoch_size,
-                extra_shapes=self.shapes[1:],
-                max_total_rows=self.max_total_rows,
-                max_rows_per_table=self.max_rows_per_table,
-                max_fk_fanout=self.max_fk_fanout,
-                max_tombstones=self.max_tombstones,
-                prior_state=prior,
-            )
-            seed_aux = (
-                self.aux_state
-                if (
-                    not self.aux_state.tombstone_overflowed
-                    and all(not s for s in self.aux_state.evicted_pks.values())
-                    and all(not s for s in self.aux_state.evicted_fk_buckets.values())
-                )
-                else JoinAuxState.from_tables(
+            try:
+                self.aux_state = JoinAuxState.from_tables(
                     self.shapes[0],
                     tables,
                     primary_keys=self.primary_keys,
+                    eviction_policy=self.eviction_policy,
+                    lfu_decay_window=self.lfu_decay_window,
+                    lfu_decay_factor=self.lfu_decay_factor,
+                    window_ratio=self.window_ratio,
+                    adapt_epoch_size=self.adapt_epoch_size,
                     extra_shapes=self.shapes[1:],
+                    max_total_rows=self.max_total_rows,
+                    max_rows_per_table=self.max_rows_per_table,
+                    max_fk_fanout=self.max_fk_fanout,
+                    max_tombstones=self.max_tombstones,
+                    prior_state=prior,
                 )
-            )
+                seed_aux = (
+                    self.aux_state
+                    if (
+                        not self.aux_state.tombstone_overflowed
+                        and all(not s for s in self.aux_state.evicted_pks.values())
+                        and all(
+                            not s for s in self.aux_state.evicted_fk_buckets.values()
+                        )
+                    )
+                    else JoinAuxState.from_tables(
+                        self.shapes[0],
+                        tables,
+                        primary_keys=self.primary_keys,
+                        extra_shapes=self.shapes[1:],
+                    )
+                )
+            except Exception as exc:
+                # The shared seed failed: every shape loses its old values.
+                self._drop_shapes([s.name for s in self.shapes], exc)
+                raise
+            refused: list[str] = []
             for s in self.shapes:
-                self.caches[s.name] = rebuild_join_cache(
-                    s, tables, primary_keys=self.primary_keys, aux_state=seed_aux
-                )
+                try:
+                    self.caches[s.name] = rebuild_join_cache(
+                        s, tables, primary_keys=self.primary_keys, aux_state=seed_aux
+                    )
+                except FloatNotExact:
+                    refused.append(s.name)
+            self._refuse_float_shapes(refused)
             return
 
         target_names: set[str] = set()
@@ -3340,11 +3372,16 @@ class SharedJoinAuxPool:
 
         target_shapes = [s for s in self.shapes if s.name in target_names]
         norm_tables = {normalize_relation(r): rows for r, rows in tables.items()}
-        self._refresh_aux_relations(
-            norm_tables,
-            preserve_telemetry=preserve_telemetry,
-            target_shapes=target_shapes,
-        )
+        try:
+            self._refresh_aux_relations(
+                norm_tables,
+                preserve_telemetry=preserve_telemetry,
+                target_shapes=target_shapes,
+            )
+        except Exception as exc:
+            self._drop_shapes([s.name for s in target_shapes], exc)
+            raise
+        refused = []
         for s in target_shapes:
             merged_tables: dict[str, Sequence[Mapping[str, Any]]] = {
                 r: (
@@ -3354,10 +3391,59 @@ class SharedJoinAuxPool:
                 )
                 for r in s.relations()
             }
-            self.caches[s.name] = rebuild_join_cache(
-                s, merged_tables, primary_keys=self.primary_keys
-            )
+            try:
+                self.caches[s.name] = rebuild_join_cache(
+                    s, merged_tables, primary_keys=self.primary_keys
+                )
+            except FloatNotExact:
+                refused.append(s.name)
+                continue
             self.invalidated_queries.discard(s.name)
+        self._refuse_float_shapes(refused)
+
+    def _drop_shapes(self, names: list[str], exc: BaseException) -> None:
+        """Empty and invalidate shapes whose rebuild raised ``exc``."""
+        for name in names:
+            cache = self.caches.get(name)
+            if cache is not None:
+                cache._drop_state(_refusal_reason(exc))
+            self.invalidated_queries.add(name)
+
+    def _refuse_float_shapes(self, names: list[str]) -> None:
+        """Mark refused shapes uncacheable and invalidated, then raise once.
+
+        Other shapes in the same rebuild keep their fresh caches; the refused
+        ones hold no stale value and stay in ``invalidated_queries``.
+        """
+        if names:
+            self.refuse_shapes(
+                names,
+                FloatNotExact(
+                    f"Float evidence is not exact for {sorted(names)} (float_not_exact)"
+                ),
+            )
+
+    def refuse_shapes(self, names: Iterable[str], error: SourceTypeRefused) -> None:
+        """Empty, unseed and invalidate ``names`` for ``error``, then raise it."""
+        self._drop_shapes(list(names), error)
+        raise error
+
+    def _rebuild_invalidated(
+        self, on_invalidate: Callable[[], Mapping[str, Sequence[Mapping[str, Any]]]]
+    ) -> None:
+        """Rebuild the invalidated shapes after an event from live tables.
+
+        A float refusal is an outcome here, not an error: the refused shapes
+        are already emptied, marked uncacheable and kept in
+        ``invalidated_queries``, and the event's decisions must still reach
+        the caller instead of being lost to the exception.
+        """
+        try:
+            self.rebuild(
+                on_invalidate(), preserve_telemetry=True, only_invalidated=True
+            )
+        except FloatNotExact:
+            pass
 
     def _advance_boundary_clock(self, candidate: str | None = None) -> str:
         self._sequence_clock += 1
@@ -3487,11 +3573,7 @@ class SharedJoinAuxPool:
                             batch_lsn,
                         )
                         if on_invalidate is not None:
-                            self.rebuild(
-                                on_invalidate(),
-                                preserve_telemetry=True,
-                                only_invalidated=True,
-                            )
+                            self._rebuild_invalidated(on_invalidate)
                         return out
                     self._tx_buffer.extend(parsed_records)
                     return {s.name: [] for s in self.shapes}
@@ -3504,11 +3586,7 @@ class SharedJoinAuxPool:
                         batch_lsn,
                     )
                     if on_invalidate is not None:
-                        self.rebuild(
-                            on_invalidate(),
-                            preserve_telemetry=True,
-                            only_invalidated=True,
-                        )
+                        self._rebuild_invalidated(on_invalidate)
                     return out
 
                 if not parsed_records:
@@ -3546,9 +3624,7 @@ class SharedJoinAuxPool:
                             d_list[-1].certificate.boundary_clock = b_clock
 
                 if self.invalidated_queries and on_invalidate is not None:
-                    self.rebuild(
-                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
-                    )
+                    self._rebuild_invalidated(on_invalidate)
                 return batch_decs
 
         rec = parse_wal_record(
@@ -3570,9 +3646,7 @@ class SharedJoinAuxPool:
                     rec.lsn,
                 )
                 if on_invalidate is not None:
-                    self.rebuild(
-                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
-                    )
+                    self._rebuild_invalidated(on_invalidate)
                 return out
             self._advance_boundary_clock(rec.lsn or rec.tx_id)
             self._active_tx_id = rec.tx_id or "__anonymous_tx__"
@@ -3600,9 +3674,7 @@ class SharedJoinAuxPool:
                     rec.lsn,
                 )
                 if on_invalidate is not None:
-                    self.rebuild(
-                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
-                    )
+                    self._rebuild_invalidated(on_invalidate)
                 return out
 
             sp_target = rec.savepoint_name or "__default_sp__"
@@ -3629,9 +3701,7 @@ class SharedJoinAuxPool:
                     rec.lsn,
                 )
                 if on_invalidate is not None:
-                    self.rebuild(
-                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
-                    )
+                    self._rebuild_invalidated(on_invalidate)
                 return out
 
             if rec.record_kind == "ROLLBACK_TO_SAVEPOINT":
@@ -3661,11 +3731,7 @@ class SharedJoinAuxPool:
                         rec.lsn,
                     )
                     if on_invalidate is not None:
-                        self.rebuild(
-                            on_invalidate(),
-                            preserve_telemetry=True,
-                            only_invalidated=True,
-                        )
+                        self._rebuild_invalidated(on_invalidate)
                     return out
                 return self._make_pool_tx_decisions(
                     DecisionKind.PRESERVE,
@@ -3688,9 +3754,7 @@ class SharedJoinAuxPool:
                     rec.lsn,
                 )
                 if on_invalidate is not None:
-                    self.rebuild(
-                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
-                    )
+                    self._rebuild_invalidated(on_invalidate)
                 return out
             self._tx_buffer.clear()
             self._savepoints.clear()
@@ -3725,9 +3789,7 @@ class SharedJoinAuxPool:
                     rec.lsn,
                 )
                 if on_invalidate is not None:
-                    self.rebuild(
-                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
-                    )
+                    self._rebuild_invalidated(on_invalidate)
                 return out
 
             buffered = list(self._tx_buffer)
@@ -3770,10 +3832,7 @@ class SharedJoinAuxPool:
                         d_list[-1].certificate.boundary_clock = commit_clock
 
             if self.invalidated_queries and on_invalidate is not None:
-                live_tables = on_invalidate()
-                self.rebuild(
-                    live_tables, preserve_telemetry=True, only_invalidated=True
-                )
+                self._rebuild_invalidated(on_invalidate)
 
             return per_shape_decs
 
@@ -3794,9 +3853,7 @@ class SharedJoinAuxPool:
                     rec.lsn,
                 )
                 if on_invalidate is not None:
-                    self.rebuild(
-                        on_invalidate(), preserve_telemetry=True, only_invalidated=True
-                    )
+                    self._rebuild_invalidated(on_invalidate)
                 return out
             self._tx_buffer.append(rec)
             return {s.name: [] for s in self.shapes}
@@ -3809,9 +3866,7 @@ class SharedJoinAuxPool:
                 rec.lsn,
             )
             if on_invalidate is not None:
-                self.rebuild(
-                    on_invalidate(), preserve_telemetry=True, only_invalidated=True
-                )
+                self._rebuild_invalidated(on_invalidate)
             return out
 
         assert rec.event is not None
@@ -3852,9 +3907,7 @@ class SharedJoinAuxPool:
                 dangling_tx,
             )
             if on_invalidate is not None:
-                self.rebuild(
-                    on_invalidate(), preserve_telemetry=True, only_invalidated=True
-                )
+                self._rebuild_invalidated(on_invalidate)
             return out
         return self._make_pool_tx_decisions(
             DecisionKind.PRESERVE,

@@ -12,7 +12,12 @@ from enum import Enum
 import re
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
-from smplcache.predicates import AggregateFilter, Predicate as Predicate
+from smplcache.predicates import (
+    AggregateFilter,
+    FloatNotExact as FloatNotExact,
+    Predicate as Predicate,
+    SourceTypeRefused as SourceTypeRefused,
+)
 from smplcache.stateful_spec import AGGREGATE_VALUE, TopKSpec, exact_value_key
 
 
@@ -76,6 +81,31 @@ def _is_numeric_non_bool(val: Any) -> bool:
     return isinstance(val, (int, float, Decimal)) and not isinstance(val, bool)
 
 
+# Decision reason when a cold rebuild refuses float evidence: the query is not
+# cacheable and the caller answers it from the origin query instead.
+UNCACHEABLE_FLOAT_AGGREGATE = "uncacheable_float_aggregate"
+# Decision reason for any other refused source type; the cache's
+# ``uncacheable_reason`` carries the specific refusal.
+UNCACHEABLE_SOURCE_TYPE = "uncacheable_source_type"
+
+
+@dataclass(frozen=True)
+class FloatKey:
+    """Identity key for a float value normalized by ``_normalize_group_atom``.
+
+    Tagged so a float key matches only an IEEE-equal float key (``0.0`` and
+    ``-0.0`` match), never an int or Decimal: the same type-strict rule as
+    ``_values_equal``. Seeded join and primary keys never take this form
+    (``JoinAuxState.from_tables`` refuses float keys as ``float_not_exact``),
+    and neither do certified GROUP BY keys (``_checked_group_atom`` refuses
+    them). It does key ``AggregateCache`` values built directly with float
+    keys (``AggregateCache(values=...)``, ``add``, ``sub``), so the store wire
+    format encodes it as ``float_key``.
+    """
+
+    value: float
+
+
 def _to_decimal(val: Any) -> Decimal:
     if isinstance(val, bool):
         raise TypeError("Boolean is not a valid numeric aggregate value")
@@ -88,7 +118,7 @@ def _to_decimal(val: Any) -> Decimal:
     if isinstance(val, int):
         return Decimal(val)
     if isinstance(val, float):
-        return _to_decimal(Decimal(str(val)))
+        raise FloatNotExact("Float has no exact Decimal (float_not_exact)")
     raise TypeError(f"Expected numeric value, got {type(val).__name__}")
 
 
@@ -110,10 +140,10 @@ def _normalize_group_atom(val: Any) -> Any:
     if val is None:
         return NULL_GROUP_KEY
     if isinstance(val, float):
-        d = _to_decimal(val)
-        if d == d.to_integral_value():
-            return int(d)
-        return d
+        # Key identity only, never arithmetic, and never across types.
+        if val != val or val in (float("inf"), float("-inf")):
+            raise ValueError("Nonfinite group keys are unsupported")
+        return FloatKey(val)
     if isinstance(val, Decimal):
         if not val.is_finite():
             raise ValueError("Nonfinite group keys are unsupported")
@@ -125,7 +155,9 @@ def _normalize_group_atom(val: Any) -> Any:
 def _checked_group_atom(val: Any) -> Any:
     # Python dicts equate True with 1; database group semantics vary by type.
     # Float grouping also depends on the database's numeric representation.
-    if isinstance(val, (bool, float)):
+    if isinstance(val, float):
+        raise FloatNotExact("Boolean and float group keys are unsupported")
+    if isinstance(val, bool):
         raise TypeError("Boolean and float group keys are unsupported")
     return _normalize_group_atom(val)
 
@@ -133,7 +165,7 @@ def _checked_group_atom(val: Any) -> Any:
 def _aggregate_decimal(val: Any) -> Decimal:
     # Decimal(str(float)) does not reproduce a database's binary float SUM.
     if isinstance(val, float):
-        raise TypeError("Float SUM/AVG evidence is unsupported")
+        raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
     return _to_decimal(val)
 
 
@@ -175,8 +207,10 @@ def _values_equal(a: Any, b: Any, depth: int = 0) -> bool:
             _values_equal(x, y, depth + 1) for x, y in zip(a, b)
         )
     if _is_numeric_non_bool(a) and _is_numeric_non_bool(b):
-        if type(a) is not type(b) and (isinstance(a, float) or isinstance(b, float)):
-            return False
+        if isinstance(a, float) or isinstance(b, float):
+            # IEEE equality between two floats; a float never equals an
+            # exact number here (no conversion, so no fake equality).
+            return type(a) is type(b) and a == b
         try:
             return _to_decimal(a) == _to_decimal(b)
         except (TypeError, ValueError, InvalidOperation):
@@ -638,6 +672,21 @@ class AggregateCache:
     )
     _having: Predicate | None = field(default=None, init=False, repr=False)
     _feature_identity: str | None = field(default=None, init=False, repr=False)
+    # Set when a cold rebuild refused the query (e.g. "float_not_exact"):
+    # ``values`` then certify nothing and the answer comes from origin.
+    uncacheable_reason: str | None = field(default=None, init=False)
+
+    def _drop_state(self, uncacheable_reason: str | None = None) -> None:
+        """Empty and unseed the cache so no stale value stays servable.
+
+        With a reason, the query is marked uncacheable: ``process_event`` then
+        never PRESERVEs or REPAIRs it, so every event leads to a rebuild.
+        """
+        self.values.clear()
+        self._group_state.clear()
+        self._distinct_counts.clear()
+        self._from_rows = False
+        self.uncacheable_reason = uncacheable_reason
 
     def _set_shape_profile(self, shape: QueryShape) -> None:
         from smplcache.context import semantic_identity
@@ -1096,16 +1145,20 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
             return Decision.invalidate("old_image_incomplete", cert)
 
     for row in (old_map, new_map):
-        if any(isinstance(row.get(col), (bool, float)) for col in shape.group_cols):
+        group_vals = [row.get(col) for col in shape.group_cols]
+        agg_val = (
+            row.get(shape.agg_col)
+            if shape.agg_fn in ("sum", "avg") and shape.agg_col is not None
+            else None
+        )
+        if any(isinstance(v, bool) for v in group_vals) or isinstance(agg_val, bool):
             return Decision.invalidate("invalid_evidence_type", cert)
         if (
-            shape.agg_fn in ("sum", "avg")
-            and shape.agg_col is not None
-            and isinstance(row.get(shape.agg_col), (bool, float))
+            any(isinstance(v, float) for v in group_vals)
+            or isinstance(agg_val, float)
+            or any(isinstance(row.get(col), float) for col in shape.predicate_cols)
         ):
-            return Decision.invalidate("invalid_evidence_type", cert)
-        if any(isinstance(row.get(col), float) for col in shape.predicate_cols):
-            return Decision.invalidate("invalid_evidence_type", cert)
+            return Decision.invalidate(FloatNotExact.reason, cert)
 
     if not (
         all(_supported_row_value(v) for v in old_map.values())
@@ -1273,6 +1326,8 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
         for row in (old_map, new_map):
             if row:
                 hash(shape.extract_group_key(row))
+    except FloatNotExact:
+        return Decision.invalidate(FloatNotExact.reason, cert)
     except (TypeError, ValueError, InvalidOperation):
         return Decision.invalidate("invalid_evidence_type", cert)
 
@@ -1318,6 +1373,13 @@ def process_event(
     shape: QueryShape, cache: AggregateCache, event: WriteEvent
 ) -> Decision:
     decision = certify_event(shape, event)
+    if cache.uncacheable_reason is not None and decision.kind in (
+        DecisionKind.PRESERVE,
+        DecisionKind.REPAIR,
+    ):
+        # A refused cache holds nothing to preserve or repair; only a clean
+        # rebuild may make the query cacheable again.
+        return Decision.invalidate(cache.uncacheable_reason, decision.certificate)
     if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR) and (
         shape.count_distinct
         or shape.having is not None
@@ -1419,12 +1481,17 @@ def process_event(
             cache._refresh_group_value(g_key, shape.agg_fn, is_grouped)
         cache._apply_having(touched_groups)
 
-    except (TypeError, ValueError, InvalidOperation, ZeroDivisionError):
+    except (TypeError, ValueError, InvalidOperation, ZeroDivisionError) as exc:
+        reason = (
+            FloatNotExact.reason
+            if isinstance(exc, FloatNotExact)
+            else "repair_type_error"
+        )
         if shape.count_distinct or shape.having is not None:
             cache.values.clear()
             cache._group_state.clear()
             cache._distinct_counts.clear()
             cache._from_rows = False
-        return Decision.invalidate("repair_type_error", decision.certificate)
+        return Decision.invalidate(reason, decision.certificate)
 
     return decision

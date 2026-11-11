@@ -1070,6 +1070,10 @@ class RegisteredShapesRegistry:
             )
             if isinstance(cache, (AggregateCache, SortedMultisetExtremumCache)):
                 cache.uncacheable_reason = refused.reason
+            if isinstance(runtime_state, SetCache):
+                # Set rebuilds keep their established contract: the refusal
+                # propagates (the state is already invalidated above).
+                raise
             return
         self.store.set(shape.name, _extract_runtime_values(runtime_state))
 

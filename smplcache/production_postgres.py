@@ -54,6 +54,22 @@ class PeekedBatch(list[tuple[dict[str, Any], int]]):
         self.exhausted = exhausted
 
 
+def _context_scopes(catalog: RuntimeCatalog | None) -> dict[str, frozenset[str]]:
+    """Context digest -> the relations of the bindings that carry it."""
+    scopes: dict[str, frozenset[str]] = {}
+    for binding in catalog.bindings if catalog is not None else ():
+        digest_ = binding.context.digest
+        scopes[digest_] = scopes.get(digest_, frozenset()) | frozenset(
+            binding.relations
+        )
+    return scopes
+
+
+def owner_application_name(owner: str) -> str:
+    """The session tag of a lease owner's source backend (63-byte limit safe)."""
+    return "smplcache-" + digest(owner)[:40]
+
+
 class PostgresSource:
     def __init__(
         self,
@@ -82,6 +98,7 @@ class PostgresSource:
         self.relations, self.limits = frozenset(relations), limits
         self.persistent = persistent
         self._session: Any = None
+        self._app_name: str | None = None
         self._guard = threading.RLock()
 
     @contextmanager
@@ -109,6 +126,11 @@ class PostgresSource:
                 self._session = self.connect(
                     self.dsn, connect_timeout=5, autocommit=True
                 )
+                if self._app_name is not None:
+                    self._session.execute(
+                        "SELECT set_config('application_name', %s, false)",
+                        (self._app_name,),
+                    ).fetchone()
             conn = self._session
             try:
                 yield conn
@@ -362,11 +384,31 @@ class PostgresSource:
                 yield tables, offset
                 conn.commit()
 
-    def health(self, identity: Identity, durable_offset: int) -> None:
+    def bind_owner(self, owner: str) -> None:
+        """Tag this worker's persistent session with its lease owner.
+
+        ``health`` then recognizes the owner's own backend (it holds the slot
+        while peeking) and does not mistake it for a competing consumer.
+        """
+        self._app_name = owner_application_name(owner)
+        with self._guard:
+            if self._session is not None:
+                self._session.execute(
+                    "SELECT set_config('application_name', %s, false)",
+                    (self._app_name,),
+                ).fetchone()
+
+    def health(
+        self,
+        identity: Identity,
+        durable_offset: int,
+        owner: str | None = None,
+    ) -> None:
+        """``owner`` is the live lease owner; its own slot holder is not a rival."""
         self.assert_identity(identity)
         with self.connection(autocommit=True) as conn:
             row = conn.execute(
-                "SELECT plugin, slot_type, database, active, restart_lsn::text, confirmed_flush_lsn::text, wal_status FROM pg_replication_slots WHERE slot_name=%s",
+                "SELECT plugin, slot_type, database, active, restart_lsn::text, confirmed_flush_lsn::text, wal_status, active_pid FROM pg_replication_slots WHERE slot_name=%s",
                 (self.slot,),
             ).fetchone()
             require(
@@ -377,7 +419,21 @@ class PostgresSource:
                 row[2] == conn.execute("SELECT current_database()").fetchone()[0],
                 "foreign_slot_database",
             )
-            require(not row[3], "source_slot_competing_consumer")
+            if row[3]:
+                holder = (
+                    conn.execute(
+                        "SELECT application_name FROM pg_stat_activity WHERE pid=%s AND datname=current_database()",
+                        (row[7],),
+                    ).fetchone()
+                    if owner is not None and row[7] is not None
+                    else None
+                )
+                require(
+                    holder is not None
+                    and owner is not None
+                    and holder[0] == owner_application_name(owner),
+                    "source_slot_competing_consumer",
+                )
             require(row[6] in ("reserved", "extended"), "source_retention_gap")
             restart, confirmed = parse_postgres_lsn(row[4]), parse_postgres_lsn(row[5])
             require(
@@ -554,33 +610,48 @@ class PostgresSource:
         identity: Identity,
         grants: Mapping[str, frozenset[str]],
         authority: Authority,
-    ) -> Callable[[str, str], bool]:
+        catalog: RuntimeCatalog | None = None,
+    ) -> Callable[..., bool]:
         """Each read checks current PostgreSQL SELECT privilege and source catalog.
 
         ``grants`` is trusted server configuration mapping a database role to the
         context digests it may use. It is never supplied by the requesting client.
+        With ``catalog``, a context is checked only against the relations of the
+        bindings that carry it, not every relation the source replicates.
         """
         allowed = {subject: frozenset(contexts) for subject, contexts in grants.items()}
+        scopes = _context_scopes(catalog)
 
-        def authorize(subject: str, context: str) -> bool:
+        def authorize(
+            subject: str,
+            context: str,
+            view: tuple[dict[str, Any], int] | None = None,
+        ) -> bool:
             if context not in allowed.get(subject, frozenset()):
                 return False
-            state, _ = authority.view()
+            # ``Reader`` hands over the one authority snapshot it is certifying
+            # against; a second read could straddle a publication.
+            state, now = view if view is not None else authority.view()
             require(state["manifest"] is not None, "aligned_snapshot_required")
-            self.health(identity, state["manifest"]["offset"])
+            owner = state["owner"] if state["expires"] > now else None
+            self.health(identity, state["manifest"]["offset"], owner)
             with self.connection(autocommit=True) as conn:
                 return all(
                     conn.execute(
                         "SELECT has_table_privilege(%s, %s, 'SELECT') AND has_schema_privilege(%s, %s, 'USAGE')",
                         (subject, relation, subject, relation.split(".")[0]),
                     ).fetchone()[0]
-                    for relation in self.relations
+                    for relation in sorted(scopes.get(context, self.relations))
                 )
 
+        authorize.takes_view = True  # type: ignore[attr-defined]
         return authorize
 
     def attestation(
-        self, identity: Identity, grants: Mapping[str, frozenset[str]]
+        self,
+        identity: Identity,
+        grants: Mapping[str, frozenset[str]],
+        catalog: RuntimeCatalog | None = None,
     ) -> Callable[[dict[str, Any]], dict[str, frozenset[str]]]:
         """Worker-side permission reconciliation for signed heads.
 
@@ -592,7 +663,7 @@ class PostgresSource:
         failure withdraws every grant rather than reusing an older result.
         """
         allowed = {subject: frozenset(contexts) for subject, contexts in grants.items()}
-        relations = sorted(self.relations)
+        scopes = _context_scopes(catalog)
 
         def attest(manifest: dict[str, Any]) -> dict[str, frozenset[str]]:
             try:
@@ -605,12 +676,17 @@ class PostgresSource:
                         ).fetchone()
                         if exists is None or not contexts:
                             continue
-                        readable = conn.execute(
-                            "SELECT bool_and(has_table_privilege(%s, r, 'SELECT') AND has_schema_privilege(%s, split_part(r, '.', 1), 'USAGE')) FROM unnest(%s::text[]) AS r",
-                            (subject, subject, relations),
-                        ).fetchone()[0]
-                        if readable is True:
-                            granted[subject] = contexts
+                        kept = set()
+                        for context in sorted(contexts):
+                            relations = sorted(scopes.get(context, self.relations))
+                            readable = conn.execute(
+                                "SELECT bool_and(has_table_privilege(%s, r, 'SELECT') AND has_schema_privilege(%s, split_part(r, '.', 1), 'USAGE')) FROM unnest(%s::text[]) AS r",
+                                (subject, subject, relations),
+                            ).fetchone()[0]
+                            if readable is True:
+                                kept.add(context)
+                        if kept:
+                            granted[subject] = frozenset(kept)
                 return granted
             except ProductionError:
                 raise
@@ -659,6 +735,7 @@ class PostgresWorker:
         require(source.limits == publisher.authority.limits, "source_limit_mismatch")
         source.validate_catalog(catalog)
         self.source, self.catalog, self.publisher = source, catalog, publisher
+        source.bind_owner(publisher.lease.owner)
 
     def bootstrap(self) -> dict[str, Any]:
         p = self.publisher

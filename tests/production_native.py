@@ -1755,3 +1755,86 @@ def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms)
         now = conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
     assert type(value) is int and value == expected_ms and kind == "bigint"
     assert type(now) is int
+
+
+def _hold_slot(stack, application_name):
+    """A walsender that streams the slot (without acknowledging) under a name."""
+    import psycopg
+    from psycopg import ClientCursor
+
+    holder = psycopg.connect(
+        stack["dsn"],
+        autocommit=True,
+        replication="database",
+        application_name=application_name,
+        cursor_factory=ClientCursor,
+    )
+    holder.execute(f'START_REPLICATION SLOT {stack["slot"]} LOGICAL 0/0')
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        row = (
+            stack["conn"]
+            .execute(
+                "SELECT active FROM pg_replication_slots WHERE slot_name=%s",
+                (stack["slot"],),
+            )
+            .fetchone()
+        )
+        if row and row[0]:
+            return holder
+        time.sleep(0.05)
+    holder.close()
+    pytest.fail("the slot never became active")
+
+
+def test_production_native_lease_owner_backend_is_not_a_competing_consumer():
+    from smplcache.production_postgres import owner_application_name
+
+    with native() as s:
+        offset = s["authority"].view()[0]["manifest"]["offset"]
+        tag = owner_application_name("native-owner")
+        # The worker tags its own persistent session once the lease is bound.
+        assert (
+            s["conn"]
+            .execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name=%s",
+                (tag,),
+            )
+            .fetchone()[0]
+            >= 1
+        )
+        holder = _hold_slot(s, tag)
+        try:
+            s["source"].health(s["identity"], offset, "native-owner")
+            # A different lease owner, no live owner, or a foreign consumer
+            # holding the slot are still refused.
+            for owner in ("someone-else", None):
+                with pytest.raises(
+                    ProductionError, match="source_slot_competing_consumer"
+                ):
+                    s["source"].health(s["identity"], offset, owner)
+        finally:
+            holder.close()
+        stranger = _hold_slot(s, "pg_recvlogical")
+        try:
+            with pytest.raises(ProductionError, match="source_slot_competing_consumer"):
+                s["source"].health(s["identity"], offset, "native-owner")
+            assert not s["reader"].read("tenant-1", grant(s)).hit
+        finally:
+            stranger.close()
+
+
+def test_production_native_strict_read_uses_one_authority_snapshot():
+    with native() as s:
+        authority = s["authority"]
+        token = grant(s)
+        real, calls = authority.view, {"n": 0}
+
+        def counting():
+            calls["n"] += 1
+            return real()
+
+        authority.view = counting
+        result = s["reader"].read("tenant-1", token)
+        assert result.hit, result.reason
+        assert calls["n"] == 1

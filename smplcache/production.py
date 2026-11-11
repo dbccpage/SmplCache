@@ -23,7 +23,7 @@ import threading
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, cast
 
 from smplcache.smplcache import NULL_GROUP_KEY
 
@@ -794,9 +794,43 @@ class Authority:
             self.last_committed = doc
             return {"duplicate": False, **receipt}
 
+    def _raw_document(self) -> str | None:
+        """The stored document text, undecoded; ``None`` if there is no row."""
+        with self._connection(write=False) as conn:
+            conn.execute("BEGIN")
+            try:
+                row = conn.execute(
+                    f"SELECT document FROM smplcache_control WHERE namespace = {self.marker}",
+                    (self.namespace,),
+                ).fetchone()
+            finally:
+                conn.rollback()
+        return None if row is None else row[0]
+
     def incident(self) -> dict[str, Any]:
-        """Bounded diagnostics without SQL results, credentials or tenant claims."""
-        doc, now = self.view()
+        """Bounded diagnostics without SQL results, credentials or tenant claims.
+
+        An uninitialized or corrupt control row is exactly when an operator needs
+        this report, so it yields a redacted bundle (the error code and a SHA-256
+        of the stored bytes, never the document) instead of raising.
+        """
+        try:
+            doc, now = self.view()
+        except ProductionError as exc:
+            if str(exc) == "authority_is_replica":
+                raise
+            raw = self._raw_document()
+            return {
+                "version": 1,
+                "namespace_digest": digest(self.namespace),
+                "status": "unreadable",
+                "error": str(exc),
+                "document_sha256": (
+                    None if raw is None else hashlib.sha256(raw.encode()).hexdigest()
+                ),
+                "document_bytes": None if raw is None else len(raw.encode()),
+                "limits": asdict(self.limits),
+            }
         return {
             "version": 1,
             "namespace_digest": digest(self.namespace),
@@ -1083,10 +1117,16 @@ class Reader:
             seen = self._position(doc)
             require(doc["identity"] == asdict(self.identity), "identity_mismatch")
             grant = self.tokens.verify(token, self.identity, doc["policy_epoch"])
-            require(
-                self.authorize(grant["subject"], grant["context"]),
-                "authorization_denied",
-            )
+            # A snapshot-aware authorizer reuses this attempt's single authority
+            # view (its slot and lease checks must judge the same document this
+            # read is certified against) instead of re-reading the row.
+            if getattr(self.authorize, "takes_view", False):
+                authorized = cast(Any, self.authorize)(
+                    grant["subject"], grant["context"], (doc, now)
+                )
+            else:
+                authorized = self.authorize(grant["subject"], grant["context"])
+            require(authorized, "authorization_denied")
             require(doc["status"] == "ready", "source_not_ready")
             require(doc["expires"] > now, "owner_offline")
             # ``updated`` is never written above the authority's own ``now``,

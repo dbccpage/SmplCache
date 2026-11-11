@@ -33,7 +33,9 @@ import time
 from typing import Any, Callable, Mapping
 
 from smplcache.production import (
+    NS_PER_MS,
     Authority,
+    HostClock,
     Identity,
     Lease,
     Limits,
@@ -45,6 +47,7 @@ from smplcache.production import (
     decode,
     digest,
     encode,
+    host_clock_floor,
     require,
 )
 
@@ -104,8 +107,8 @@ class HeadVerifier:
             raise ProductionError("invalid_head_signature") from exc
 
 
-def _now_ms(clock: Callable[[], float]) -> int:
-    return int(clock() * 1000)
+def _now_ms(clock: HostClock) -> int:
+    return host_clock_floor(clock, NS_PER_MS)
 
 
 class _Keys:
@@ -177,7 +180,7 @@ class SignedMirror(RedisMirror):
         policy: HeadPolicy = HeadPolicy(),
         ttl_seconds: int = 120,
         limits: Limits = Limits(),
-        clock: Callable[[], float] = time.time,
+        clock: HostClock = time.time_ns,
     ) -> None:
         super().__init__(client, namespace, ttl_seconds=ttl_seconds, limits=limits)
         policy.validate(limits)
@@ -241,7 +244,8 @@ class SignedMirror(RedisMirror):
         # reader compares one clock with one clock (plus inter-host skew).
         # Using t0 makes the observation time conservative (never fresher).
         lag = authority_now - doc["updated"]
-        require(0 <= lag <= self.limits.max_lag_ms, "source_lag_limit")
+        require(lag >= 0, "authority_clock_regressed")
+        require(lag <= self.limits.max_lag_ms, "source_lag_limit")
         now = t0
         attested_ms, subjects = self._subjects(manifest, now)
         blobs = {
@@ -291,7 +295,7 @@ class BoundedReader:
         verifier: HeadVerifier,
         *,
         limits: Limits = Limits(),
-        clock: Callable[[], float] = time.time,
+        clock: HostClock = time.time_ns,
     ) -> None:
         self.client, self.identity, self.tokens = client, identity, tokens
         self.verifier, self.limits, self.clock = verifier, limits, clock

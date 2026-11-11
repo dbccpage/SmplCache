@@ -627,6 +627,112 @@ def test_production_read_contention_during_publication(mode):
         assert_oracle(s)
 
 
+def test_production_worker_phase_profile_under_backlog():
+    """Attribute worker time per phase while draining a committed backlog.
+
+    Evidence only: inclusive wall time and call counts per instrumented
+    method, connections opened, and slot restart_lsn movement. Correctness is
+    asserted against origin SQL after the drain.
+    """
+    import psycopg
+
+    backlog = int(os.environ.get("SMPL_PROFILE_BACKLOG", "200"))
+    with native() as s:
+        table = f'"{s["schema"]}".items'
+        for _ in range(backlog):
+            s["conn"].execute(f"UPDATE {table} SET amount = amount + 1 WHERE id = 1")
+        timings: dict[str, list[float]] = {}
+
+        def timed(owner, name, label):
+            original = getattr(owner, name)
+
+            def wrapper(*args, **kwargs):
+                started = time.perf_counter()
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    timings.setdefault(label, []).append(
+                        (time.perf_counter() - started) * 1000
+                    )
+
+            setattr(owner, name, wrapper)
+
+        source, authority = s["source"], s["authority"]
+        publisher, catalog = s["publisher"], s["catalog"]
+        for owner, name, label in (
+            (source, "peek", "source.peek"),
+            (source, "health", "source.health"),
+            (source, "assert_identity", "source.assert_identity"),
+            (source, "acknowledge", "source.acknowledge"),
+            (authority, "view", "authority.view"),
+            (authority, "publish", "authority.publish"),
+            (catalog, "apply", "catalog.apply"),
+            (publisher.mirror, "put", "mirror.put"),
+        ):
+            timed(owner, name, label)
+        connections = {"count": 0}
+        original_connect = psycopg.connect
+
+        def counting_connect(*args, **kwargs):
+            connections["count"] += 1
+            return original_connect(*args, **kwargs)
+
+        # The authority's factory calls source.connect at call time, so this
+        # counts control-row and source connections alike.
+        source.connect = counting_connect
+
+        def restart_lsn():
+            return (
+                s["conn"]
+                .execute(
+                    "SELECT restart_lsn::text, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name=%s",
+                    (s["slot"],),
+                )
+                .fetchone()
+            )
+
+        slot_before = restart_lsn()
+        started = time.monotonic()
+        published = 0
+        while time.monotonic() - started < 120:
+            if not s["worker"].poll():
+                break
+            published += 1
+        drain_s = time.monotonic() - started
+        slot_after = restart_lsn()
+        evidence = {
+            "version": 1,
+            "backlog_commits": backlog,
+            "polls_with_work": published,
+            "drain_s": drain_s,
+            "transactions_per_s": published / drain_s if drain_s else None,
+            "connections_opened": connections["count"],
+            "connections_per_transaction": (
+                connections["count"] / published if published else None
+            ),
+            "slot_before": list(slot_before),
+            "slot_after": list(slot_after),
+            "phases_inclusive_ms": {
+                label: {
+                    "calls": len(samples),
+                    "total_ms": sum(samples),
+                    "mean_ms": sum(samples) / len(samples),
+                    "p99_ms": _percentile(samples, 0.99),
+                }
+                for label, samples in sorted(timings.items())
+            },
+        }
+        directory = Path(".review-results/production-native")
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "worker-phase-profile.json").write_text(
+            json.dumps(evidence, indent=2), encoding="utf-8"
+        )
+        print(json.dumps(evidence, indent=2))
+        assert published > 0
+        catch_up(s)
+        assert_oracle(s)
+
+
 def _record_bound(name, evidence):
     directory = Path(".review-results/production-native")
     directory.mkdir(parents=True, exist_ok=True)

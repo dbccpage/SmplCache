@@ -387,7 +387,11 @@ class Authority:
                 if self._session is not None and not self._alive(self._session):
                     # A source restart or idle timeout killed the reused
                     # session before this call issued any statement, so
-                    # reconnecting cannot repeat or split a transaction.
+                    # reconnecting cannot repeat or split a transaction. The
+                    # probe narrows the window but cannot close it: a session
+                    # that dies after the probe fails this call's first
+                    # statement, the call commits and acknowledges nothing,
+                    # and the next call reconnects.
                     self._discard()
                 if self._session is None:
                     self._session = self._open()
@@ -823,6 +827,16 @@ class RedisMirror:
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8")
         value = decode(raw, self.limits)
+        newer = value.get("generation") if type(value) is dict else None
+        if (
+            type(newer) is int
+            and type(manifest.get("generation")) is int
+            and newer > manifest["generation"]
+        ):
+            # The single slot already holds a later generation: the worker
+            # published after this read's authority view. This unauthenticated
+            # value only selects one complete retry, never a hit.
+            raise ProductionError("mirror_superseded")
         # Exact typed comparison: Python equality would accept True for
         # Decimal(1). The copy must be byte-identical to the canonical encoding.
         require(
@@ -959,6 +973,8 @@ class Reader:
         tokens: TokenAuthority,
         mirror: RedisMirror,
         authorize: Callable[[str, str], bool],
+        *,
+        retry_races: bool = True,
     ) -> None:
         self.authority, self.identity, self.tokens, self.mirror, self.authorize = (
             authority,
@@ -967,6 +983,7 @@ class Reader:
             mirror,
             authorize,
         )
+        self.retry_races = retry_races
 
     def read(
         self, key: str, token: str, *, isolation: str = "read_committed"
@@ -977,33 +994,60 @@ class Reader:
         The authority row read is the cache read's linearization point; an
         already in-flight read can precede a concurrent revocation/commit.
 
-        A miss caused only by the worker advancing between this read's
-        authority view and its mirror or slot check is retried once with a
-        fresh view. The retry is a complete, independent check that
+        A miss is retried at most once, and only on evidence that the worker
+        moved on during this read (``retry_races=False`` disables it):
+
+        - ``mirror_superseded``: Redis already holds a later generation than
+          this read's authority view.
+        - ``source_offset_gap`` / ``source_slot_competing_consumer``: retried
+          only if a fresh authority view shows a later generation or source
+          offset than the view this attempt used. Otherwise they are genuine
+          refusals (external slot advance, a foreign consumer).
+
+        ``mirror_miss`` (eviction, expiry) and ``mirror_corrupt_or_foreign``
+        are never retried. The retry is a complete, independent check that
         linearizes at its own later view; it never reuses the first attempt.
         """
-        result = self._attempt(key, token, isolation)
-        if not result.hit and result.reason in self.RACE_REASONS:
-            result = self._attempt(key, token, isolation)
+        result, seen = self._attempt(key, token, isolation)
+        if result.hit or not self.retry_races:
+            return result
+        if result.reason == "mirror_superseded":
+            return self._attempt(key, token, isolation)[0]
+        if result.reason in self.SOURCE_RACE_REASONS and seen is not None:
+            try:
+                fresh = self.authority.view()
+            except Exception:
+                return result
+            if self._position(fresh[0]) > seen:
+                return self._attempt(key, token, isolation, fresh)[0]
         return result
 
-    # Misses that mean "the worker moved on while this read was checking".
-    RACE_REASONS = frozenset(
-        {
-            "mirror_miss",
-            "mirror_corrupt_or_foreign",
-            "source_offset_gap",
-            "source_slot_competing_consumer",
-        }
+    # Source-health refusals a concurrent publication can also cause.
+    SOURCE_RACE_REASONS = frozenset(
+        {"source_offset_gap", "source_slot_competing_consumer"}
     )
 
-    def _attempt(self, key: str, token: str, isolation: str) -> ReadResult:
+    @staticmethod
+    def _position(doc: dict[str, Any]) -> tuple[int, int]:
+        manifest = doc.get("manifest") or {}
+        return doc["generation"], manifest.get("offset", -1)
+
+    def _attempt(
+        self,
+        key: str,
+        token: str,
+        isolation: str,
+        view: tuple[dict[str, Any], int] | None = None,
+    ) -> tuple[ReadResult, tuple[int, int] | None]:
+        """One complete check; also return the authority position it used."""
+        seen = None
         try:
             require(isolation == "read_committed", "origin_isolation_required")
             require(
                 self.identity.binary == binary_fingerprint(), "binary_version_mismatch"
             )
-            doc, now = self.authority.view()
+            doc, now = view if view is not None else self.authority.view()
+            seen = self._position(doc)
             require(doc["identity"] == asdict(self.identity), "identity_mismatch")
             grant = self.tokens.verify(token, self.identity, doc["policy_epoch"])
             require(
@@ -1031,13 +1075,13 @@ class Reader:
                 "context_miss",
             )
             require(entry.get("valid") is True, "output_invalidated")
-            return ReadResult(True, entry["value"], generation=doc["generation"])
+            return ReadResult(True, entry["value"], generation=doc["generation"]), seen
         except Exception as exc:
             # Never include an external driver's exception text (DSNs/secrets).
             reason = (
                 str(exc) if isinstance(exc, ProductionError) else "backend_unavailable"
             )
-            return ReadResult(False, reason=reason)
+            return ReadResult(False, reason=reason), seen
 
 
 class Publisher:

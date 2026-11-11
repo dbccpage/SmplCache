@@ -94,6 +94,28 @@ def postgres_incarnation(conn: Any) -> str:
     return ":".join(row)
 
 
+# Authority clock in integer Unix milliseconds, floored (so 1969-12-31
+# 23:59:59.999 is -1). Neither expression passes through a binary float:
+# julianday() is REAL and was 1 ms low for ordinary timestamps.
+POSTGRES_NOW_MS_SQL = "floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint"
+
+
+def sqlite_epoch_ms_sql(time_value: str) -> str:
+    """Integer floor-milliseconds for a SQLite time value; 'now' is fixed per step."""
+    return (
+        f"CAST(strftime('%s', {time_value}) AS INTEGER) * 1000"
+        f" + CAST(substr(strftime('%f', {time_value}), 4, 3) AS INTEGER)"
+    )
+
+
+SQLITE_NOW_MS_SQL = sqlite_epoch_ms_sql("'now'")
+
+
+def _integer_ms(value: Any) -> int:
+    require(type(value) is int, "authority_clock_not_integer")
+    return value
+
+
 def _postgres_decimal(value: Decimal) -> None:
     require(value.is_finite(), "nonfinite_decimal")
     require(
@@ -324,16 +346,12 @@ class Authority:
                     not conn.execute("SELECT pg_is_in_recovery()").fetchone()[0],
                     "authority_is_replica",
                 )
-                now = int(
-                    conn.execute(
-                        "SELECT EXTRACT(EPOCH FROM clock_timestamp()) * 1000"
-                    ).fetchone()[0]
+                now = _integer_ms(
+                    conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
                 )
             else:
-                now = int(
-                    conn.execute(
-                        "SELECT (julianday('now') - 2440587.5) * 86400000"
-                    ).fetchone()[0]
+                now = _integer_ms(
+                    conn.execute(f"SELECT {SQLITE_NOW_MS_SQL}").fetchone()[0]
                 )
             if identity is not None:
                 initial = {
@@ -363,10 +381,8 @@ class Authority:
             if self.postgres:
                 # A competing transaction may have held the row lock. Lease
                 # validation must use server time AFTER that wait, not before it.
-                now = int(
-                    conn.execute(
-                        "SELECT EXTRACT(EPOCH FROM clock_timestamp()) * 1000"
-                    ).fetchone()[0]
+                now = _integer_ms(
+                    conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
                 )
             doc = decode(row[0], self.limits)
             require(

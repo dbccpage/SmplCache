@@ -19,10 +19,12 @@ from smplcache.production import (
     Reader,
     RedisMirror,
     TokenAuthority,
+    _integer_ms,
     binary_fingerprint,
     decode,
     digest,
     encode,
+    sqlite_epoch_ms_sql,
 )
 from smplcache.smplcache import NULL_GROUP_KEY
 
@@ -409,3 +411,33 @@ def test_offline_and_blocked_reads_fall_back_and_incidents_do_not_leak(stack):
     assert "tenant-a" not in text and "snapshot" not in text and "alice" not in text
     authority.release(lease)
     assert not reader(stack).read("a", token(stack)).hit
+
+
+@pytest.mark.parametrize(
+    ("literal", "expected_ms"),
+    [
+        ("1969-12-31 23:59:58.999", -1001),
+        ("1969-12-31 23:59:59.000", -1000),
+        ("1969-12-31 23:59:59.999", -1),
+        ("1970-01-01 00:00:00.000", 0),
+        ("1970-01-01 00:00:00.001", 1),
+        ("2026-11-11 02:40:00.123", 1794364800123),
+    ],
+)
+def test_sqlite_authority_clock_is_integer_floor_milliseconds(literal, expected_ms):
+    conn = sqlite3.connect(":memory:")
+    try:
+        value = conn.execute(f"SELECT {sqlite_epoch_ms_sql(repr(literal))}").fetchone()[
+            0
+        ]
+    finally:
+        conn.close()
+    # The replaced julianday() REAL expression gave -999 and 1794364800122
+    # for the -1000 and 2026 rows (SQLite 3.53.1).
+    assert type(value) is int and value == expected_ms
+
+
+def test_authority_clock_refuses_non_integer_rows():
+    with pytest.raises(ProductionError, match="authority_clock_not_integer"):
+        _integer_ms(1794364800123.0)
+    assert _integer_ms(-1) == -1

@@ -76,6 +76,21 @@ def _is_numeric_non_bool(val: Any) -> bool:
     return isinstance(val, (int, float, Decimal)) and not isinstance(val, bool)
 
 
+class FloatNotExact(TypeError):
+    """A binary float was offered where an exact decimal is required.
+
+    Floats are admitted as source values: they pass through, compare by IEEE
+    equality and may key a row. They are never converted to ``Decimal`` for
+    arithmetic, because ``Decimal(str(x))`` shows a short decimal that is not
+    the float's value, and a repaired float SUM would not equal the engine's
+    order-dependent binary sum. Repair paths turn this into an INVALIDATE
+    decision with reason ``float_not_exact``; the result is recomputed from
+    origin. It subclasses ``TypeError`` so older handlers still fail closed.
+    """
+
+    reason = "float_not_exact"
+
+
 def _to_decimal(val: Any) -> Decimal:
     if isinstance(val, bool):
         raise TypeError("Boolean is not a valid numeric aggregate value")
@@ -88,7 +103,7 @@ def _to_decimal(val: Any) -> Decimal:
     if isinstance(val, int):
         return Decimal(val)
     if isinstance(val, float):
-        return _to_decimal(Decimal(str(val)))
+        raise FloatNotExact("Float has no exact Decimal (float_not_exact)")
     raise TypeError(f"Expected numeric value, got {type(val).__name__}")
 
 
@@ -110,10 +125,13 @@ def _normalize_group_atom(val: Any) -> Any:
     if val is None:
         return NULL_GROUP_KEY
     if isinstance(val, float):
-        d = _to_decimal(val)
-        if d == d.to_integral_value():
-            return int(d)
-        return d
+        # Key identity only, never arithmetic: ``repr`` is injective on finite
+        # floats, and SQL compares a float with an exact numeric by value.
+        if val != val or val in (float("inf"), float("-inf")):
+            raise ValueError("Nonfinite group keys are unsupported")
+        if val.is_integer():
+            return int(val)
+        return Decimal(repr(val))
     if isinstance(val, Decimal):
         if not val.is_finite():
             raise ValueError("Nonfinite group keys are unsupported")
@@ -133,7 +151,7 @@ def _checked_group_atom(val: Any) -> Any:
 def _aggregate_decimal(val: Any) -> Decimal:
     # Decimal(str(float)) does not reproduce a database's binary float SUM.
     if isinstance(val, float):
-        raise TypeError("Float SUM/AVG evidence is unsupported")
+        raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
     return _to_decimal(val)
 
 
@@ -175,8 +193,10 @@ def _values_equal(a: Any, b: Any, depth: int = 0) -> bool:
             _values_equal(x, y, depth + 1) for x, y in zip(a, b)
         )
     if _is_numeric_non_bool(a) and _is_numeric_non_bool(b):
-        if type(a) is not type(b) and (isinstance(a, float) or isinstance(b, float)):
-            return False
+        if isinstance(a, float) or isinstance(b, float):
+            # IEEE equality between two floats; a float never equals an
+            # exact number here (no conversion, so no fake equality).
+            return type(a) is type(b) and a == b
         try:
             return _to_decimal(a) == _to_decimal(b)
         except (TypeError, ValueError, InvalidOperation):
@@ -1096,16 +1116,20 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
             return Decision.invalidate("old_image_incomplete", cert)
 
     for row in (old_map, new_map):
-        if any(isinstance(row.get(col), (bool, float)) for col in shape.group_cols):
+        group_vals = [row.get(col) for col in shape.group_cols]
+        agg_val = (
+            row.get(shape.agg_col)
+            if shape.agg_fn in ("sum", "avg") and shape.agg_col is not None
+            else None
+        )
+        if any(isinstance(v, bool) for v in group_vals) or isinstance(agg_val, bool):
             return Decision.invalidate("invalid_evidence_type", cert)
         if (
-            shape.agg_fn in ("sum", "avg")
-            and shape.agg_col is not None
-            and isinstance(row.get(shape.agg_col), (bool, float))
+            any(isinstance(v, float) for v in group_vals)
+            or isinstance(agg_val, float)
+            or any(isinstance(row.get(col), float) for col in shape.predicate_cols)
         ):
-            return Decision.invalidate("invalid_evidence_type", cert)
-        if any(isinstance(row.get(col), float) for col in shape.predicate_cols):
-            return Decision.invalidate("invalid_evidence_type", cert)
+            return Decision.invalidate(FloatNotExact.reason, cert)
 
     if not (
         all(_supported_row_value(v) for v in old_map.values())
@@ -1273,6 +1297,8 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
         for row in (old_map, new_map):
             if row:
                 hash(shape.extract_group_key(row))
+    except FloatNotExact:
+        return Decision.invalidate(FloatNotExact.reason, cert)
     except (TypeError, ValueError, InvalidOperation):
         return Decision.invalidate("invalid_evidence_type", cert)
 
@@ -1419,12 +1445,17 @@ def process_event(
             cache._refresh_group_value(g_key, shape.agg_fn, is_grouped)
         cache._apply_having(touched_groups)
 
-    except (TypeError, ValueError, InvalidOperation, ZeroDivisionError):
+    except (TypeError, ValueError, InvalidOperation, ZeroDivisionError) as exc:
+        reason = (
+            FloatNotExact.reason
+            if isinstance(exc, FloatNotExact)
+            else "repair_type_error"
+        )
         if shape.count_distinct or shape.having is not None:
             cache.values.clear()
             cache._group_state.clear()
             cache._distinct_counts.clear()
             cache._from_rows = False
-        return Decision.invalidate("repair_type_error", decision.certificate)
+        return Decision.invalidate(reason, decision.certificate)
 
     return decision

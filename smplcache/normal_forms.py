@@ -22,6 +22,7 @@ from smplcache.smplcache import (
     Certificate,
     Decision,
     DecisionKind,
+    FloatNotExact,
     Predicate,
     QueryShape,
     WriteEvent,
@@ -2057,16 +2058,21 @@ class SortedMultisetExtremumCache:
 
         agg_col = (self.shape.agg_col or "").lower()
         for row in (old_map, new_map):
-            if any(
-                isinstance(row.get(col), (bool, float)) for col in self.shape.group_cols
+            group_vals = [row.get(col) for col in self.shape.group_cols]
+            agg_val = row.get(agg_col) if agg_col else None
+            if any(isinstance(v, bool) for v in group_vals) or isinstance(
+                agg_val, bool
             ):
                 return self._invalidate("invalid_evidence_type", cert)
-            if agg_col and isinstance(row.get(agg_col), (bool, float)):
-                return self._invalidate("invalid_evidence_type", cert)
-            if any(
-                isinstance(row.get(col), float) for col in self.shape.predicate.columns
+            if (
+                any(isinstance(v, float) for v in group_vals)
+                or isinstance(agg_val, float)
+                or any(
+                    isinstance(row.get(col), float)
+                    for col in self.shape.predicate.columns
+                )
             ):
-                return self._invalidate("invalid_evidence_type", cert)
+                return self._invalidate(FloatNotExact.reason, cert)
 
         if not (
             all(_supported_row_value(v) for v in old_map.values())

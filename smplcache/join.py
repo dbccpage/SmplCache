@@ -33,6 +33,7 @@ from smplcache.smplcache import (
     _decimal_add,
     _normalize_group_atom,
     _checked_group_atom,
+    FloatNotExact,
     _aggregate_decimal,
     _supported_row_value,
     _to_decimal,
@@ -2075,14 +2076,15 @@ def certify_join_event(
                     membership_predicate.matches(row)
             except (TypeError, ValueError, InvalidOperation):
                 return Decision.invalidate("invalid_evidence_type", cert)
-        if any(isinstance(row.get(col), (bool, float)) for col in group_cols):
+        typed_cols = list(group_cols) + list(join_key_cols)
+        if agg_col is not None:
+            typed_cols.append(agg_col)
+        if any(isinstance(row.get(col), bool) for col in typed_cols):
             return Decision.invalidate("invalid_evidence_type", cert)
-        if agg_col is not None and isinstance(row.get(agg_col), (bool, float)):
-            return Decision.invalidate("invalid_evidence_type", cert)
-        if any(isinstance(row.get(col), float) for col in predicate_cols):
-            return Decision.invalidate("invalid_evidence_type", cert)
-        if any(isinstance(row.get(col), (bool, float)) for col in join_key_cols):
-            return Decision.invalidate("invalid_evidence_type", cert)
+        if any(
+            isinstance(row.get(col), float) for col in [*typed_cols, *predicate_cols]
+        ):
+            return Decision.invalidate(FloatNotExact.reason, cert)
         try:
             for col in join_key_cols & row.keys():
                 hash(_normalize_group_atom(row[col]))

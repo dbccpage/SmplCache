@@ -1332,7 +1332,10 @@ def test_hypothesis_decimal_float_and_null_collation_parity_across_backends(
     assert join_shape is not None
 
     # Fail-closed check for float and bool in SUM/AVG
-    for bad_val in (12.34, True):
+    for bad_val, bad_reason in (
+        (12.34, "float_not_exact"),
+        (True, "invalid_evidence_type"),
+    ):
         bad_ev = WriteEvent(
             relation="orders",
             old=None,
@@ -1346,7 +1349,7 @@ def test_hypothesis_decimal_float_and_null_collation_parity_across_backends(
             explicit_operation="INSERT",
         )
         assert certify_event(sum_shape, bad_ev).kind == DecisionKind.INVALIDATE
-        assert certify_event(sum_shape, bad_ev).reason == "invalid_evidence_type"
+        assert certify_event(sum_shape, bad_ev).reason == bad_reason
         assert certify_event(avg_shape, bad_ev).kind == DecisionKind.INVALIDATE
         jm_tmp = JoinCacheManager(
             join_shape,
@@ -1354,7 +1357,7 @@ def test_hypothesis_decimal_float_and_null_collation_parity_across_backends(
         )
         j_dec = certify_join_event(join_shape, bad_ev, jm_tmp.aux_state)
         assert j_dec.kind == DecisionKind.INVALIDATE
-        assert j_dec.reason == "invalid_evidence_type"
+        assert j_dec.reason == bad_reason
 
     for b_name in SUBSTRATE_BACKENDS:
         sub = ColdRebuildSubstrate(backend=b_name)

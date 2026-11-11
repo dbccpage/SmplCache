@@ -41,6 +41,7 @@ from smplcache.smplcache import (
     WriteEvent,
     _normalize_group_atom,
     _decimal_add,
+    FloatNotExact,
     _to_decimal,
     normalize_relation,
     process_event,
@@ -93,12 +94,19 @@ def _sqlite_extremum_cmp(s1: str, s2: str) -> int:
     return -1 if s1 < s2 else (1 if s1 > s2 else 0)
 
 
+# Returned by SMPL_DEC_SUM when a REAL value was summed. SQLite's own SUM of
+# REAL is an order-dependent binary sum; Decimal(str(x)) would show a decimal
+# total the engine never computed, so the caller refuses it as float_not_exact.
+_FLOAT_SUM_REFUSED = "smplcache:float_not_exact"
+
+
 class _SqliteDecimalSum:
     """Custom SQLite aggregate function accumulating exact `Decimal` sums without IEEE-754 float drift."""
 
     def __init__(self) -> None:
         self.total = Decimal(0)
         self.has_value = False
+        self.float_seen = False
 
     def step(self, value: Any) -> None:
         if value is not None:
@@ -111,7 +119,24 @@ class _SqliteDecimalSum:
             self.has_value = True
 
     def finalize(self) -> str | None:
+        if self.float_seen:
+            return _FLOAT_SUM_REFUSED
         return str(self.total) if self.has_value else None
+
+
+class _SqliteStrictSum(_SqliteDecimalSum):
+    """SMPL_DEC_SUM for columns not declared decimal: a REAL value is refused.
+
+    Declared decimal columns may come back from SQLite's NUMERIC affinity as
+    REAL; seeding already verified those round-trip exactly, so they keep the
+    decimal sum. Any other REAL value is a genuine float and is not summed.
+    """
+
+    def step(self, value: Any) -> None:
+        if isinstance(value, float):
+            self.float_seen = True
+            return
+        super().step(value)
 
 
 class ColdRebuildSubstrate:
@@ -147,6 +172,7 @@ class ColdRebuildSubstrate:
 
         if self.backend == "sqlite" and hasattr(self.conn, "create_aggregate"):
             self.conn.create_aggregate("SMPL_DEC_SUM", 1, _SqliteDecimalSum)
+            self.conn.create_aggregate("SMPL_STRICT_SUM", 1, _SqliteStrictSum)
         if self.backend == "sqlite" and hasattr(self.conn, "create_collation"):
             self.conn.create_collation("SMPL_EXTREMUM_CMP", _sqlite_extremum_cmp)
 
@@ -673,6 +699,14 @@ class ColdRebuildSubstrate:
                 return f"TRY_CAST({col_expr} AS DECIMAL(38, 10))"
         return col_expr
 
+    def _sum_fn(self, relation: str, column: str | None) -> str:
+        if self.backend != "sqlite":
+            return "SUM"
+        decimal_cols = self._table_decimal_cols.get(relation, set())
+        if column is not None and column.lower() in decimal_cols:
+            return "SMPL_DEC_SUM"
+        return "SMPL_STRICT_SUM"
+
     def build_group_state_sql(
         self, shape: QueryShape | MultiTableJoinShape
     ) -> tuple[str, list[str]]:
@@ -760,6 +794,7 @@ class ColdRebuildSubstrate:
                 aq, ac = shape.agg_col
                 agg_rel = qual_to_rel.get(aq.lower(), base_rel)
                 agg_expr = f"{_quote_ident(aq)}.{_quote_ident(ac)}"
+                sum_fn = self._sum_fn(agg_rel, ac)
                 sum_arg = (
                     f"TRY_CAST({agg_expr} AS DECIMAL(38, 10))"
                     if (
@@ -824,6 +859,7 @@ class ColdRebuildSubstrate:
                 ),
             )
         if shape.agg_fn in ("sum", "avg"):
+            sum_fn = self._sum_fn(rel, shape.agg_col)
             sum_arg = (
                 f"TRY_CAST({input_sql} AS DECIMAL(38, 10))"
                 if self.backend == "duckdb"
@@ -926,11 +962,14 @@ class ColdRebuildSubstrate:
             raw_rc = int(raw[num_g + 2] or 0)
             if not is_grouped and raw_rc == 0:
                 continue
-            sum_dec = (
-                _to_decimal(Decimal(str(raw_sum)))
-                if raw_sum is not None
-                else Decimal(0)
-            )
+            # A float SUM (SQLite REAL column) is refused, not converted.
+            if raw_sum == _FLOAT_SUM_REFUSED:
+                raise FloatNotExact(
+                    "Float SUM/AVG evidence is not exact (float_not_exact)"
+                )
+            if isinstance(raw_sum, str):
+                raw_sum = Decimal(raw_sum)
+            sum_dec = _to_decimal(raw_sum) if raw_sum is not None else Decimal(0)
             if not is_grouped:
                 g_key: Any = ()
             elif num_g == 1:

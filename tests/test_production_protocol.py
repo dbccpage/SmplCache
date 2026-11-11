@@ -20,11 +20,14 @@ from smplcache.production import (
     RedisMirror,
     TokenAuthority,
     _integer_ms,
+    _postgres_epoch_ms_sql,
+    _sqlite_epoch_ms_sql,
+    POSTGRES_NOW_MS_SQL,
+    SQLITE_NOW_MS_SQL,
     binary_fingerprint,
     decode,
     digest,
     encode,
-    sqlite_epoch_ms_sql,
 )
 from smplcache.smplcache import NULL_GROUP_KEY
 
@@ -427,9 +430,9 @@ def test_offline_and_blocked_reads_fall_back_and_incidents_do_not_leak(stack):
 def test_sqlite_authority_clock_is_integer_floor_milliseconds(literal, expected_ms):
     conn = sqlite3.connect(":memory:")
     try:
-        value = conn.execute(f"SELECT {sqlite_epoch_ms_sql(repr(literal))}").fetchone()[
-            0
-        ]
+        value = conn.execute(
+            f"SELECT {_sqlite_epoch_ms_sql(':t')}", {"t": literal}
+        ).fetchone()[0]
     finally:
         conn.close()
     # The replaced julianday() REAL expression gave -999 and 1794364800122
@@ -441,3 +444,20 @@ def test_authority_clock_refuses_non_integer_rows():
     with pytest.raises(ProductionError, match="authority_clock_not_integer"):
         _integer_ms(1794364800123.0)
     assert _integer_ms(-1) == -1
+
+
+def test_sqlite_now_has_millisecond_resolution():
+    # The SQLite expression is admitted only for millisecond-resolution values.
+    conn = sqlite3.connect(":memory:")
+    try:
+        fraction, value = conn.execute(
+            f"SELECT strftime('%f', 'now'), {SQLITE_NOW_MS_SQL}"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert len(fraction) == 6 and fraction[2] == "." and type(value) is int
+
+
+def test_postgres_clock_expression_is_floor_bigint():
+    assert POSTGRES_NOW_MS_SQL == _postgres_epoch_ms_sql("clock_timestamp()")
+    assert _postgres_epoch_ms_sql("%s::timestamptz").startswith("floor(")

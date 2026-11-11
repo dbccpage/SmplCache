@@ -18,6 +18,7 @@ import pytest
 
 from smplcache import ReadContext, parse_sql
 from smplcache.production import (
+    POSTGRES_NOW_MS_SQL,
     Identity,
     Limits,
     ProductionError,
@@ -25,6 +26,7 @@ from smplcache.production import (
     Reader,
     RedisMirror,
     TokenAuthority,
+    _postgres_epoch_ms_sql,
     binary_fingerprint,
     encode,
 )
@@ -910,3 +912,31 @@ def test_production_bounded_nonroot_worker_container():
             subprocess.run(
                 ["docker", "rm", name], capture_output=True, check=True, timeout=10
             )
+
+
+@pytest.mark.parametrize(
+    ("literal", "expected_ms"),
+    [
+        ("1969-12-31 23:59:58.9995+00", -1001),
+        ("1969-12-31 23:59:59+00", -1000),
+        ("1969-12-31 23:59:59.9995+00", -1),
+        ("1970-01-01 00:00:00+00", 0),
+        ("1970-01-01 00:00:00.0005+00", 0),
+        ("1970-01-01 00:00:00.001+00", 1),
+        ("2026-11-11 02:40:59.9995+00", 1794364859999),
+    ],
+)
+def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms):
+    import psycopg
+
+    if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
+        pytest.skip("Explicit production native services are not enabled")
+    with psycopg.connect(os.environ["SMPL_TEST_PG_DSN"], autocommit=True) as conn:
+        value, kind = conn.execute(
+            f"SELECT {_postgres_epoch_ms_sql('%s::timestamptz')}, "
+            f"pg_typeof({_postgres_epoch_ms_sql('%s::timestamptz')})::text",
+            (literal, literal),
+        ).fetchone()
+        now = conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
+    assert type(value) is int and value == expected_ms and kind == "bigint"
+    assert type(now) is int

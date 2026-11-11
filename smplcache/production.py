@@ -94,21 +94,29 @@ def postgres_incarnation(conn: Any) -> str:
     return ":".join(row)
 
 
-# Authority clock in integer Unix milliseconds, floored (so 1969-12-31
-# 23:59:59.999 is -1). Neither expression passes through a binary float:
-# julianday() is REAL and was 1 ms low for ordinary timestamps.
-POSTGRES_NOW_MS_SQL = "floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint"
+# Authority clock in integer Unix milliseconds, floored, so that
+# 1969-12-31 23:59:59.999 is -1. Neither expression yields an SQL REAL; the old
+# julianday() REAL was 1 ms low for ordinary timestamps. SQLite still formats
+# %f through a C double internally, so its expression is admitted only for
+# millisecond-resolution values: 'now' is one (SQLite keeps it as integer
+# milliseconds). Sub-millisecond inputs can disagree between %s and %f by a
+# whole second on some SQLite versions (3.45.1: '1969-12-31 23:59:59.9995'
+# gives 999), so callers must not pass them.
+def _postgres_epoch_ms_sql(source: str) -> str:
+    """Trusted SQL fragment only; ``source`` is a constant or a placeholder."""
+    return f"floor(EXTRACT(EPOCH FROM {source}) * 1000)::bigint"
 
 
-def sqlite_epoch_ms_sql(time_value: str) -> str:
-    """Integer floor-milliseconds for a SQLite time value; 'now' is fixed per step."""
+def _sqlite_epoch_ms_sql(source: str) -> str:
+    """Trusted SQL fragment only; millisecond-resolution ``source`` values."""
     return (
-        f"CAST(strftime('%s', {time_value}) AS INTEGER) * 1000"
-        f" + CAST(substr(strftime('%f', {time_value}), 4, 3) AS INTEGER)"
+        f"CAST(strftime('%s', {source}) AS INTEGER) * 1000"
+        f" + CAST(substr(strftime('%f', {source}), 4, 3) AS INTEGER)"
     )
 
 
-SQLITE_NOW_MS_SQL = sqlite_epoch_ms_sql("'now'")
+POSTGRES_NOW_MS_SQL = _postgres_epoch_ms_sql("clock_timestamp()")
+SQLITE_NOW_MS_SQL = _sqlite_epoch_ms_sql("'now'")
 
 
 def _integer_ms(value: Any) -> int:

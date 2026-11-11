@@ -94,6 +94,36 @@ def postgres_incarnation(conn: Any) -> str:
     return ":".join(row)
 
 
+# Authority clock in integer Unix milliseconds, floored, so that
+# 1969-12-31 23:59:59.999 is -1. Neither expression yields an SQL REAL; the old
+# julianday() REAL was 1 ms low for ordinary timestamps. SQLite still formats
+# %f through a C double internally, so its expression is admitted only for
+# millisecond-resolution values: 'now' is one (SQLite keeps it as integer
+# milliseconds). Sub-millisecond inputs can disagree between %s and %f by a
+# whole second on some SQLite versions (3.45.1: '1969-12-31 23:59:59.9995'
+# gives 999), so callers must not pass them.
+def _postgres_epoch_ms_sql(source: str) -> str:
+    """Trusted SQL fragment only; ``source`` is a constant or a placeholder."""
+    return f"floor(EXTRACT(EPOCH FROM {source}) * 1000)::bigint"
+
+
+def _sqlite_epoch_ms_sql(source: str) -> str:
+    """Trusted SQL fragment only; millisecond-resolution ``source`` values."""
+    return (
+        f"CAST(strftime('%s', {source}) AS INTEGER) * 1000"
+        f" + CAST(substr(strftime('%f', {source}), 4, 3) AS INTEGER)"
+    )
+
+
+POSTGRES_NOW_MS_SQL = _postgres_epoch_ms_sql("clock_timestamp()")
+SQLITE_NOW_MS_SQL = _sqlite_epoch_ms_sql("'now'")
+
+
+def _integer_ms(value: Any) -> int:
+    require(type(value) is int, "authority_clock_not_integer")
+    return value
+
+
 def _postgres_decimal(value: Decimal) -> None:
     require(value.is_finite(), "nonfinite_decimal")
     require(
@@ -324,16 +354,12 @@ class Authority:
                     not conn.execute("SELECT pg_is_in_recovery()").fetchone()[0],
                     "authority_is_replica",
                 )
-                now = int(
-                    conn.execute(
-                        "SELECT EXTRACT(EPOCH FROM clock_timestamp()) * 1000"
-                    ).fetchone()[0]
+                now = _integer_ms(
+                    conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
                 )
             else:
-                now = int(
-                    conn.execute(
-                        "SELECT (julianday('now') - 2440587.5) * 86400000"
-                    ).fetchone()[0]
+                now = _integer_ms(
+                    conn.execute(f"SELECT {SQLITE_NOW_MS_SQL}").fetchone()[0]
                 )
             if identity is not None:
                 initial = {
@@ -363,10 +389,8 @@ class Authority:
             if self.postgres:
                 # A competing transaction may have held the row lock. Lease
                 # validation must use server time AFTER that wait, not before it.
-                now = int(
-                    conn.execute(
-                        "SELECT EXTRACT(EPOCH FROM clock_timestamp()) * 1000"
-                    ).fetchone()[0]
+                now = _integer_ms(
+                    conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
                 )
             doc = decode(row[0], self.limits)
             require(

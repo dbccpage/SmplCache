@@ -172,44 +172,12 @@ def grant(stack, tenant=1, **changes):
     return stack["tokens"].issue(stack["identity"], **args)
 
 
-CATCH_UP_STALL_SECONDS = 10
-CATCH_UP_CEILING_SECONDS = 600
-
-
-def _published_offset(stack):
-    manifest = stack["authority"].view()[0]["manifest"]
-    return None if manifest is None else manifest["offset"]
-
-
 def catch_up(stack):
-    """Poll until the worker reports an idle boundary.
-
-    The deadline is on progress, not on wall time. A backlog takes as long
-    as the runner needs to apply it, so a fixed window fails slow runners on
-    a healthy worker (it took 24.6 s of a 30 s window for a 260-transaction
-    backlog on a 4-core machine). The test fails when the published offset
-    stops advancing for CATCH_UP_STALL_SECONDS, which a stuck worker still
-    trips, and CATCH_UP_CEILING_SECONDS bounds one that never goes idle.
-    """
-    start = last_progress = time.monotonic()
-    last = _published_offset(stack)
-    polls = 0
-    while stack["worker"].poll():
-        polls += 1
-        now = time.monotonic()
-        offset = _published_offset(stack)
-        if offset != last:
-            last, last_progress = offset, now
-        elif now - last_progress > CATCH_UP_STALL_SECONDS:
-            pytest.fail(
-                f"native source made no progress for {CATCH_UP_STALL_SECONDS} s "
-                f"(offset {last}, {polls} polls, {now - start:.1f} s)"
-            )
-        if now - start > CATCH_UP_CEILING_SECONDS:
-            pytest.fail(
-                f"native source did not go idle within {CATCH_UP_CEILING_SECONDS} s "
-                f"(offset {last}, {polls} polls)"
-            )
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if not stack["worker"].poll():
+            return
+    pytest.fail("native source did not catch up within 30 seconds")
 
 
 def assert_oracle(stack):

@@ -4,6 +4,8 @@
 
 from decimal import Decimal
 import sqlite3
+import threading
+from types import SimpleNamespace
 
 import fakeredis
 import pytest
@@ -12,11 +14,13 @@ from smplcache.production import (
     Authority,
     Identity,
     Lease,
+    Limits,
     ProductionError,
     Publisher,
     RedisMirror,
     binary_fingerprint,
     digest,
+    encode,
 )
 from smplcache.production_postgres import PostgresSource
 
@@ -210,47 +214,277 @@ def test_persistent_source_reuses_autocommit_session_only():
     assert len(opened) == 3
 
 
-def _strict_stack(tmp_path):
+def _strict_stack(tmp_path, authorize=lambda s, c: True, **options):
+    """A worker and a reader with separate authority and Redis clients."""
     from smplcache.production import Reader, TokenAuthority
 
-    authority = Authority.sqlite(str(tmp_path / "c.db"), "ns")
-    lease = authority.acquire(IDENTITY, "w", 300_000)
-    mirror = RedisMirror(fakeredis.FakeRedis(), "ns")
-    Publisher(authority, IDENTITY, lease, mirror).publish(
-        acknowledge=lambda _: None, **bootstrap()
+    path = str(tmp_path / "c.db")
+    worker = Authority.sqlite(path, "ns")
+    lease = worker.acquire(IDENTITY, "w", 300_000)
+    server = fakeredis.FakeServer()
+    publisher = Publisher(
+        worker, IDENTITY, lease, RedisMirror(fakeredis.FakeRedis(server=server), "ns")
     )
+    publisher.publish(acknowledge=lambda _: None, **bootstrap())
+    authority = Authority.sqlite(path, "ns")
+    mirror = RedisMirror(fakeredis.FakeRedis(server=server), "ns")
     tokens = TokenAuthority(b"t" * 32, "ns")
-    reader = Reader(authority, IDENTITY, tokens, mirror, lambda s, c: True)
+    reader = Reader(authority, IDENTITY, tokens, mirror, authorize, **options)
     grant = tokens.issue(IDENTITY, subject="alice", context="c", policy_epoch=1)
-    return mirror, reader, grant
+    return SimpleNamespace(
+        worker=worker,
+        publisher=publisher,
+        authority=authority,
+        mirror=mirror,
+        reader=reader,
+        grant=grant,
+        lease=lease,
+    )
 
 
-def test_strict_read_retries_once_when_the_worker_moved_on(tmp_path):
-    mirror, reader, grant = _strict_stack(tmp_path)
-    original, calls = mirror.get, []
+def next_generation(value=2, context="c"):
+    return bootstrap(
+        expected_generation=1,
+        previous_offset=10,
+        offset=20,
+        transaction_id="tx:20",
+        payload_hash=digest("tx20"),
+        outputs={"a": {"context": context, "valid": True, "value": {(): value}}},
+        bootstrap=False,
+    )
 
-    def racing(manifest):
-        calls.append(1)
-        if len(calls) == 1:
-            raise ProductionError("mirror_corrupt_or_foreign")
+
+def _count(obj, name):
+    calls, original = [], getattr(obj, name)
+
+    def counted(*args):
+        calls.append(args)
+        return original(*args)
+
+    setattr(obj, name, counted)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "damage,reason",
+    [
+        ("evicted", "mirror_miss"),
+        ("foreign", "mirror_corrupt_or_foreign"),
+        ("older", "mirror_corrupt_or_foreign"),
+    ],
+)
+def test_strict_read_never_retries_mirror_loss_or_damage(tmp_path, damage, reason):
+    # The authority generation is unchanged throughout: nothing raced.
+    s = _strict_stack(tmp_path)
+    manifest = s.authority.view()[0]["manifest"]
+    key = s.mirror.key(manifest)
+    if damage == "evicted":
+        s.mirror.client.delete(key)
+    elif damage == "foreign":
+        s.mirror.client.set(key, encode(dict(manifest, digest="0" * 64), Limits()))
+    else:
+        older = dict(manifest, generation=manifest["generation"] - 1)
+        s.mirror.client.set(key, encode(older, Limits()))
+    gets, views = _count(s.mirror, "get"), _count(s.authority, "view")
+    assert s.reader.read("a", s.grant).reason == reason
+    assert len(gets) == 1 and len(views) == 1
+
+
+@pytest.mark.parametrize(
+    "reason", ["source_offset_gap", "source_slot_competing_consumer"]
+)
+def test_strict_read_refuses_source_health_failure_without_movement(tmp_path, reason):
+    # E.g. an external slot advance or a foreign consumer: the authority shows
+    # no new generation or offset, so the refusal is returned without a retry.
+    checks = []
+
+    def unhealthy(subject, context):
+        checks.append(1)
+        raise ProductionError(reason)
+
+    s = _strict_stack(tmp_path, unhealthy)
+    views = _count(s.authority, "view")
+    assert s.reader.read("a", s.grant).reason == reason
+    assert len(checks) == 1  # no second health/authorization check
+    assert len(views) == 2  # the attempt, then one movement check
+
+
+@pytest.mark.parametrize(
+    "reason", ["source_offset_gap", "source_slot_competing_consumer"]
+)
+def test_strict_read_retries_source_race_when_the_worker_published(tmp_path, reason):
+    stack: dict = {}
+    checks = []
+
+    def racing(subject, context):
+        checks.append(1)
+        if len(checks) == 1:
+            # The worker publishes and acknowledges during this health check.
+            stack["s"].publisher.publish(
+                acknowledge=lambda _: None, **next_generation()
+            )
+            raise ProductionError(reason)
+        return True
+
+    stack["s"] = s = _strict_stack(tmp_path, racing)
+    views = _count(s.authority, "view")
+    result = s.reader.read("a", s.grant)
+    assert result.hit and result.generation == 2 and result.value == {(): 2}
+    # The retry linearizes at the fresh view used to detect the movement.
+    assert len(checks) == 2 and len(views) == 2
+
+
+def test_strict_read_retry_can_be_disabled(tmp_path):
+    s = _strict_stack(tmp_path, retry_races=False)
+    original = s.mirror.get
+
+    def published_first(manifest):
+        s.publisher.publish(acknowledge=lambda _: None, **next_generation())
         return original(manifest)
 
-    mirror.get = racing
-    result = reader.read("a", grant)
-    assert result.hit and result.value == {(): Decimal(1)} and len(calls) == 2
+    s.mirror.get = published_first
+    assert s.reader.read("a", s.grant).reason == "mirror_superseded"
 
 
-def test_strict_read_does_not_retry_real_refusals_or_retry_twice(tmp_path):
-    mirror, reader, grant = _strict_stack(tmp_path)
-    calls = []
+@pytest.mark.parametrize(
+    "after,expected",
+    [
+        (None, "hit"),
+        ("revoke", "revoked_token"),
+        ("context", "context_miss"),
+        ("owner_released", "owner_offline"),
+    ],
+)
+def test_publication_racing_a_strict_read_gets_a_fresh_checked_view(
+    tmp_path, after, expected
+):
+    """Reader views G, pauses before its Redis read, the worker publishes G+1.
 
-    def always_foreign(manifest):
-        calls.append(1)
-        raise ProductionError("mirror_corrupt_or_foreign")
+    The publication runs on another thread through the real Publisher and
+    Redis client. The first attempt must see the newer Redis copy and refuse;
+    the single retry must re-run every authority, revocation, context and
+    liveness rule against G+1.
+    """
+    s = _strict_stack(tmp_path)
+    at_redis, published = threading.Event(), threading.Event()
+    original, outcomes = s.mirror.get, []
 
-    mirror.get = always_foreign
-    assert reader.read("a", grant).reason == "mirror_corrupt_or_foreign"
-    assert len(calls) == 2
-    calls.clear()
-    assert reader.read("a", "garbage").reason == "invalid_token"
-    assert calls == []
+    def paused(manifest):
+        if not outcomes:
+            outcomes.append(("viewed", manifest["generation"]))
+            at_redis.set()
+            assert published.wait(10)
+        try:
+            value = original(manifest)
+            outcomes.append(("got", manifest["generation"]))
+            return value
+        except ProductionError as exc:
+            outcomes.append((str(exc), manifest["generation"]))
+            raise
+
+    s.mirror.get = paused
+
+    def worker():
+        assert at_redis.wait(10)
+        s.publisher.publish(
+            acknowledge=lambda _: None,
+            **next_generation(context="d" if after == "context" else "c"),
+        )
+        if after == "revoke":
+            s.worker.revoke()
+        elif after == "owner_released":
+            s.worker.release(s.lease)
+        published.set()
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    result = s.reader.read("a", s.grant)
+    thread.join(10)
+    assert outcomes[:2] == [("viewed", 1), ("mirror_superseded", 1)]
+    if expected == "hit":
+        assert result.hit and result.generation == 2 and result.value == {(): 2}
+        assert outcomes[2:] == [("got", 2)]
+    else:
+        assert not result.hit and result.reason == expected
+
+
+def test_control_session_killed_after_preflight_refuses_then_recovers(tmp_path):
+    """The probe succeeds, then the server kills the session before the first
+    operational statement: no commit, no acknowledgement, no duplicate."""
+    factory = Counting(str(tmp_path / "c.db"))
+    authority = Authority(factory, "ns", persistent=True)
+    lease = authority.acquire(IDENTITY, "w", 300_000)
+    mirror = RedisMirror(fakeredis.FakeRedis(), "ns")
+    publisher = Publisher(authority, IDENTITY, lease, mirror)
+    publisher.publish(acknowledge=lambda _: None, **bootstrap())
+    armed, acks = [False], []
+
+    def probe_then_die(conn):
+        alive = Authority._alive(conn)
+        if armed[0]:
+            armed[0], factory.dead = False, True
+        return alive
+
+    authority._alive = probe_then_die  # type: ignore[method-assign]
+    real = factory.__call__
+
+    def reopen():
+        factory.dead = False
+        return real()
+
+    authority.connect = reopen
+    armed[0] = True
+    with pytest.raises(sqlite3.OperationalError):
+        publisher.publish(acknowledge=acks.append, **next_generation())
+    assert acks == [] and factory.opened == 1
+    independent = Authority.sqlite(str(tmp_path / "c.db"), "ns")
+    assert independent.view()[0]["generation"] == 1
+    assert mirror.get(independent.view()[0]["manifest"]) is not None
+
+    publisher.publish(acknowledge=acks.append, **next_generation())
+    assert acks == [20] and factory.opened == 2
+    assert publisher.publish(acknowledge=acks.append, **next_generation())["duplicate"]
+    assert independent.view()[0]["generation"] == 2
+
+
+def test_source_session_killed_after_preflight_is_discarded_then_reopened():
+    opened = []
+
+    class Conn:
+        dead = False
+
+        def execute(self, sql):
+            if self.dead:
+                raise RuntimeError("terminating connection")
+            return self
+
+        def fetchone(self):
+            return (1,)
+
+        def close(self):
+            self.dead = True
+
+    def connect(dsn, **kwargs):
+        opened.append(Conn())
+        return opened[-1]
+
+    source = PostgresSource(
+        "dsn", "slot", {"public.items"}, connect=connect, persistent=True
+    )
+    with source.connection(autocommit=True):
+        pass
+
+    def probe_then_die(conn):
+        alive = PostgresSource._alive(conn)
+        conn.dead = True
+        return alive
+
+    source._alive = probe_then_die  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="terminating"):
+        with source.connection(autocommit=True) as conn:
+            conn.execute("SELECT 1")
+    assert len(opened) == 1 and source._session is None
+    del source._alive
+    with source.connection(autocommit=True) as conn:
+        conn.execute("SELECT 1")
+    assert len(opened) == 2

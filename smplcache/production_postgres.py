@@ -88,12 +88,11 @@ class PostgresSource:
                 conn.close()
             return
         with self._guard:
-            if self._session is not None:
-                try:
-                    self._session.execute("SELECT 1").fetchone()
-                except Exception:
-                    # Killed by a source restart before this call used it.
-                    self.close()
+            if self._session is not None and not self._alive(self._session):
+                # Killed by a source restart before this call used it. A
+                # session that dies after this probe fails the call's first
+                # statement and is discarded below; the next call reconnects.
+                self._discard()
             if self._session is None:
                 self._session = self.connect(
                     self.dsn, connect_timeout=5, autocommit=True
@@ -105,6 +104,22 @@ class PostgresSource:
                 if not isinstance(exc, ProductionError):
                     self.close()
                 raise
+
+    @staticmethod
+    def _alive(conn: Any) -> bool:
+        try:
+            conn.execute("SELECT 1").fetchone()
+            return True
+        except Exception:
+            return False
+
+    def _discard(self) -> None:
+        try:
+            self._session.close()
+        except Exception:
+            pass
+        finally:
+            self._session = None
 
     def close(self) -> None:
         with self._guard:

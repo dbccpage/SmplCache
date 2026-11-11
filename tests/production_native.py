@@ -43,7 +43,9 @@ from smplcache.production_runtime import Binding, RuntimeCatalog
 
 
 @contextmanager
-def native(*, cluster=False, limits=Limits(), prepare=None, bootstrap=True):
+def native(
+    *, cluster=False, limits=Limits(), prepare=None, bootstrap=True, with_other=False
+):
     if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
         pytest.skip("Explicit production native services are not enabled")
     import psycopg
@@ -68,6 +70,12 @@ def native(*, cluster=False, limits=Limits(), prepare=None, bootstrap=True):
     )
     conn.execute(f'ALTER TABLE "{schema}".items REPLICA IDENTITY FULL')
     conn.execute(f'INSERT INTO "{schema}".items VALUES (1,1,10), (2,2,20)')
+    if with_other:
+        conn.execute(
+            f'CREATE TABLE "{schema}".other (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount NUMERIC)'
+        )
+        conn.execute(f'ALTER TABLE "{schema}".other REPLICA IDENTITY FULL')
+        conn.execute(f'INSERT INTO "{schema}".other VALUES (1,1,5)')
     if prepare is not None:
         prepare(conn, schema)
     parsed = parse_sql(
@@ -87,6 +95,15 @@ def native(*, cluster=False, limits=Limits(), prepare=None, bootstrap=True):
             for t, context in zip((1, 2), contexts)
         ]
     )
+    if with_other:
+        other = parse_sql(
+            f"SELECT SUM(amount) FROM {schema}.other WHERE tenant_id = current_setting('app.tenant_id')::int",
+            dialect="postgres",
+        )
+        assert other.is_supported and other.shape is not None
+        catalog = RuntimeCatalog(
+            [*catalog.bindings, Binding("other", other.shape, contexts[0])]
+        )
     source = PostgresSource(dsn, slot, catalog.relations, limits=limits)
     incarnation, schema_hash = source.inspect()
     identity = Identity(
@@ -1517,6 +1534,86 @@ def test_production_native_numeric_sum_overflow_refuses_without_ack():
             == confirmed_before
         )
         assert not s["reader"].read("tenant-1", grant(s)).hit
+
+
+def _nan_read(s, key, tenant=1):
+    return s["reader"].read(key, grant(s, tenant))
+
+
+def test_production_native_nan_at_bootstrap_refuses_only_that_binding():
+    def prepare(conn, schema):
+        conn.execute(f"INSERT INTO \"{schema}\".items VALUES (3,1,'NaN')")
+
+    with native(prepare=prepare, with_other=True) as s:
+        manifest = s["authority"].view()[0]["manifest"]
+        assert manifest["outputs"]["tenant-1"]["valid"] is False
+        assert manifest["outputs"]["tenant-2"]["valid"] is False
+        assert manifest["outputs"]["other"]["valid"] is True
+        assert any(
+            r.get("reason") == "source_numeric_nonfinite" for r in manifest["receipts"]
+        )
+        assert s["authority"].view()[0]["status"] == "ready"
+        result = _nan_read(s, "other")
+        assert result.hit and result.value == {(): 5}
+        assert _nan_read(s, "tenant-1").reason == "output_invalidated"
+        # WAL keeps flowing for the healthy binding.
+        s["conn"].execute(f'INSERT INTO "{s["schema"]}".other VALUES (2,1,7)')
+        catch_up(s)
+        assert _nan_read(s, "other").value == {(): 12}
+
+
+def test_production_native_nan_via_update_invalidates_binding_until_rebootstrap():
+    with native(with_other=True) as s:
+        conn, schema = s["conn"], s["schema"]
+        conn.execute(f"UPDATE \"{schema}\".items SET amount='NaN' WHERE id=1")
+        catch_up(s)
+        outputs = s["authority"].view()[0]["manifest"]["outputs"]
+        assert outputs["tenant-1"]["valid"] is False
+        assert s["authority"].view()[0]["status"] == "ready"
+        assert _nan_read(s, "tenant-1").reason == "output_invalidated"
+        assert _nan_read(s, "other").value == {(): 5}
+        # Removing the NaN does not heal it: recovery is a new bootstrap.
+        conn.execute(f'UPDATE "{schema}".items SET amount=3 WHERE id=1')
+        conn.execute(f'INSERT INTO "{schema}".other VALUES (2,1,1)')
+        catch_up(s)
+        assert _nan_read(s, "tenant-1").reason == "output_invalidated"
+        assert _nan_read(s, "other").value == {(): 6}
+        # Recovery is explicit: a new snapshot over the now-clean table (the
+        # old slot is dropped first) admits the binding again.
+        conn.execute("SELECT pg_drop_replication_slot(%s)", (s["slot"],))
+        s["worker"].bootstrap()
+        outputs = s["authority"].view()[0]["manifest"]["outputs"]
+        assert all(o["valid"] for o in outputs.values())
+        assert _nan_read(s, "tenant-1").value == {(): 3}
+        assert _nan_read(s, "other").value == {(): 6}
+
+
+def test_production_native_snapshot_renews_lease_longer_than_ttl(monkeypatch):
+    import smplcache.production_postgres as pg
+
+    def prepare(conn, schema):
+        conn.execute(
+            f'INSERT INTO "{schema}".items SELECT g, 1, 1 FROM generate_series(10, 3009) g'
+        )
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        worker = s["worker"]
+        # A one second lease; the snapshot below takes about three.
+        s["publisher"].authority.renew(s["publisher"].lease, 1000)
+        original = pg.json.loads
+
+        def slow(*args, **kwargs):
+            time.sleep(0.001)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(pg.json, "loads", slow)
+        started = time.monotonic()
+        worker.bootstrap()
+        assert time.monotonic() - started > 1.0
+        monkeypatch.undo()
+        catch_up(s)
+        result = _nan_read(s, "tenant-1")
+        assert result.hit and result.value == {(): 3010}
 
 
 def test_production_redis_cluster_failover_and_stale_copy():

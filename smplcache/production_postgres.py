@@ -35,6 +35,20 @@ from smplcache.production import (
 )
 from smplcache.production_runtime import RuntimeCatalog, event_units, lsn_text
 
+# Server-side cursor batch for the exported snapshot: one round trip per batch.
+SNAPSHOT_ITERSIZE = 2000
+# row_to_json spells a non-finite numeric as these strings.
+NONFINITE_JSON = ("NaN", "Infinity", "-Infinity")
+
+
+class SnapshotTables(dict[str, list[dict[str, Any]]]):
+    """Snapshot rows by relation; ``poisoned`` maps a relation that held a
+    NaN/Infinity numeric to the column (the value is read as NULL)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.poisoned: dict[str, str] = {}
+
 
 @dataclass(frozen=True)
 class IdleBoundary:
@@ -257,7 +271,28 @@ class PostgresSource:
 
     def validate_catalog(self, catalog: RuntimeCatalog) -> None:
         with self.connection(autocommit=True) as conn:
-            catalog.validate_schema(self._catalog(conn))
+            metadata = self._catalog(conn)
+            catalog.validate_schema(metadata)
+            catalog.set_numeric_guard(metadata, self.has_nonfinite_numeric)
+
+    def has_nonfinite_numeric(self, relation: str, column: str) -> bool:
+        """True when the relation currently holds a NaN or Infinity in column.
+
+        wal2json prints such a numeric as ``null``; this resolves the ambiguity
+        for a nullable column against the live table.
+        """
+        from psycopg import sql
+
+        with self.connection(autocommit=True) as conn:
+            row = conn.execute(
+                sql.SQL(
+                    "SELECT EXISTS(SELECT 1 FROM {}.{} WHERE {}::text IN ('NaN', 'Infinity', '-Infinity'))"
+                ).format(
+                    *(sql.Identifier(part) for part in relation.split(".")),
+                    sql.Identifier(column),
+                )
+            ).fetchone()
+        return bool(row[0])
 
     def assert_identity(self, identity: Identity) -> None:
         incarnation, schema = self.inspect()
@@ -267,13 +302,18 @@ class PostgresSource:
 
     @contextmanager
     def snapshot(
-        self, identity: Identity
-    ) -> Iterator[tuple[dict[str, list[dict[str, Any]]], int]]:
+        self, identity: Identity, keepalive: Callable[[], None] | None = None
+    ) -> Iterator[tuple[SnapshotTables, int]]:
         """Create a NEW persistent slot and read its exact exported snapshot.
 
         The replication connection stays open until the snapshot transaction has
         finished. A failed bootstrap leaves its slot for explicit recovery/cleanup;
         this method never drops a possibly used slot or silently reseeds one.
+
+        ``keepalive`` is called between rows (the caller throttles it) so a
+        snapshot longer than the authority lease TTL can renew the lease.
+        A NaN/Infinity numeric does not fail the snapshot: its relation is
+        recorded in ``tables.poisoned`` and the value is read as NULL.
         """
         from psycopg import ClientCursor, sql
 
@@ -309,12 +349,12 @@ class PostgresSource:
                     digest(metadata) == identity.schema,
                     "snapshot_schema_changed",
                 )
-                tables: dict[str, list[dict[str, Any]]] = {}
+                tables = SnapshotTables()
                 count = 0
                 total_bytes = 0
                 for relation in sorted(self.relations):
                     with conn.cursor(name="smpl_seed") as cursor:
-                        cursor.itersize = 1
+                        cursor.itersize = SNAPSHOT_ITERSIZE
                         cursor.execute(
                             sql.SQL(
                                 "SELECT CASE WHEN octet_length(row_to_json(t)::text) <= %s THEN row_to_json(t)::text ELSE NULL END FROM {}.{} t"
@@ -325,6 +365,8 @@ class PostgresSource:
                         )
                         rows = []
                         for row in cursor:
+                            if keepalive is not None:
+                                keepalive()
                             count += 1
                             require(
                                 count <= self.limits.max_nodes, "snapshot_row_limit"
@@ -335,6 +377,9 @@ class PostgresSource:
                             )
                             for name, typ, *_ in metadata[relation]["columns"]:
                                 scalar = value[name]
+                                if typ == "numeric" and scalar in NONFINITE_JSON:
+                                    tables.poisoned.setdefault(relation, name)
+                                    value[name] = scalar = None
                                 require(
                                     scalar is None
                                     or (
@@ -356,7 +401,7 @@ class PostgresSource:
                             )
                             rows.append(value)
                         tables[relation] = rows
-                        encode(tables, self.limits)
+                encode(tables, self.limits)
                 if offset is None:
                     raise ProductionError("exported_snapshot_required")
                 yield tables, offset
@@ -664,16 +709,30 @@ class PostgresWorker:
         p = self.publisher
         # Read before the slot is created: every commit before this instant
         # is inside the exported snapshot, so it is a sound freshness mark.
-        _, observed_at = p.authority.view()
-        with self.source.snapshot(p.identity) as (tables, offset):
+        doc, observed_at = p.authority.view()
+        lease_ttl_ms = max(100, min(300_000, doc["expires"] - observed_at))
+        renew_at = time.monotonic()
+        renew_every = lease_ttl_ms / 3000
+
+        def keepalive() -> None:
+            nonlocal renew_at
+            if time.monotonic() >= renew_at:
+                # The existing fenced renew, to the TTL this lease was taken
+                # with: a lost or expired lease still fails by name.
+                p.authority.renew(p.lease, lease_ttl_ms)
+                renew_at = time.monotonic() + renew_every
+
+        with self.source.snapshot(p.identity, keepalive) as (tables, offset):
             # The exported SQL snapshot is still open during construction. Its
             # relation data and boundary enter the same durable generation.
+            keepalive()
             receipt = self.catalog.bootstrap(
                 p,
                 tables,
                 offset,
                 lambda _: None,
                 observed_at=observed_at,
+                poisoned=getattr(tables, "poisoned", None),
             )
         self.source.acknowledge(p.authority, p.identity, offset)
         return receipt

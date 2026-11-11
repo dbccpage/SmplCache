@@ -65,6 +65,12 @@ GENERATION_BUDGET_REASONS = frozenset(
 )
 
 
+# PostgreSQL numeric admits NaN and Infinity, which this engine's exact
+# Decimal arithmetic cannot model. A relation holding one is refused for the
+# bindings that read it, never for the whole namespace.
+NONFINITE_NUMERIC_REASON = "source_numeric_nonfinite"
+
+
 def event_units(payload: Mapping[str, Any]) -> int:
     """Budget units of one transaction: its changes, and at least one.
 
@@ -146,6 +152,67 @@ class RuntimeCatalog:
             "duplicate_or_empty_bindings",
         )
         self.bindings = tuple(bindings)
+        # relation -> numeric columns (and which are NOT NULL), plus a source
+        # probe; set by the source once it has read the catalog metadata.
+        self._numeric: dict[str, dict[str, bool]] = {}
+        self._nonfinite_probe: Callable[[str, str], bool] | None = None
+
+    def set_numeric_guard(
+        self,
+        metadata: Mapping[str, Any],
+        probe: Callable[[str, str], bool] | None = None,
+    ) -> None:
+        """Enable WAL-side non-finite numeric detection.
+
+        wal2json prints a NaN/Infinity numeric as ``null``, so in the WAL it is
+        indistinguishable from SQL NULL. In a NOT NULL numeric column a null
+        can only be non-finite. In a nullable column ``probe(relation, column)``
+        asks the source whether the relation currently holds a non-finite
+        value; the check is by present state, so a value inserted and removed
+        between two polls can not be seen.
+        """
+        self._numeric = {
+            relation: {
+                col[0]: len(col) > 3 and col[3] is True
+                for col in meta["columns"]
+                if col[1] == "numeric"
+            }
+            for relation, meta in metadata.items()
+        }
+        self._nonfinite_probe = probe
+
+    def _nonfinite_in(
+        self, binding: Binding, transactions: Sequence[Mapping[str, Any]]
+    ) -> tuple[str, str] | None:
+        """First (relation, column) whose WAL value is an undetectable NaN."""
+        probed: dict[tuple[str, str], bool] = {}
+        for payload in transactions:
+            for change in payload["change"]:
+                relation = change["table"]
+                columns = self._numeric.get(relation)
+                if relation not in binding.relations or not columns:
+                    continue
+                pairs = list(
+                    zip(change.get("columnnames", ()), change.get("columnvalues", ()))
+                )
+                old = change.get("oldkeys")
+                if isinstance(old, Mapping):
+                    pairs += list(
+                        zip(old.get("keynames", ()), old.get("keyvalues", ()))
+                    )
+                for name, value in pairs:
+                    if value is not None or name not in columns:
+                        continue
+                    if columns[name]:
+                        return relation, name
+                    if self._nonfinite_probe is not None:
+                        if (relation, name) not in probed:
+                            probed[relation, name] = self._nonfinite_probe(
+                                relation, name
+                            )
+                        if probed[relation, name]:
+                            return relation, name
+        return None
 
     @property
     def fingerprint(self) -> str:
@@ -301,7 +368,10 @@ class RuntimeCatalog:
         offset: int,
         acknowledge: Callable[[int], None],
         observed_at: int | None = None,
+        poisoned: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
+        """``poisoned`` maps a relation holding a non-finite numeric (NaN or
+        Infinity) to its column; bindings reading it are published invalid."""
         require(
             publisher.identity.queries == self.fingerprint, "query_catalog_mismatch"
         )
@@ -311,26 +381,46 @@ class RuntimeCatalog:
         require(
             publisher.identity.binary == binary_fingerprint(), "binary_version_mismatch"
         )
-        encode(tables, publisher.authority.limits)
+        limits = publisher.authority.limits
+        # One encode of the source tables serves the size check and the hash.
+        tables_blob = encode(tables, limits)
+        poisoned = dict(poisoned or {})
         outputs, snapshots = {}, {}
+        receipts: list[dict[str, Any]] = [
+            {"reason": "aligned_snapshot", "offset": offset}
+        ]
+        encoded = 0
         for binding in self.bindings:
             require(
                 binding.context.source_id == publisher.identity.source,
                 "context_source_mismatch",
             )
-            runtime = binding.build(tables)
+            bad = sorted(rel for rel in binding.relations if rel in poisoned)
+            # A relation holding NaN/Infinity cannot be modelled exactly: only
+            # the bindings reading it are refused. Others keep publishing.
+            runtime = binding.build(
+                {rel: [] for rel in binding.relations} if bad else tables
+            )
             processor = self._processor(binding, publisher.identity)
             processor.watermark_lsn = lsn_text(offset)
             processor.last_boundary_clock = lsn_text(offset)
             snapshots[binding.key] = processor.checkpoint_state(runtime)
             outputs[binding.key] = {
                 "context": binding.context.digest,
-                "valid": True,
-                "value": _extract_runtime_values(runtime),
+                "valid": not bad,
+                "value": None if bad else _extract_runtime_values(runtime),
             }
-            encode(
-                {"outputs": outputs, "snapshot": snapshots}, publisher.authority.limits
-            )
+            if bad:
+                receipts.append(
+                    {
+                        "key": binding.key,
+                        "kind": "unsupported",
+                        "reason": NONFINITE_NUMERIC_REASON,
+                        "relation": bad[0],
+                        "column": poisoned[bad[0]],
+                    }
+                )
+            encoded = self._account(encoded, outputs, snapshots, binding.key, limits)
         doc, _ = publisher.authority.view()
         previous = None if doc["manifest"] is None else doc["manifest"]["offset"]
         return publisher.publish(
@@ -339,13 +429,36 @@ class RuntimeCatalog:
             previous_offset=previous,
             offset=offset,
             transaction_id=f"snapshot:{offset}:{doc['policy_epoch']}",
-            payload_hash=digest(encode(tables, publisher.authority.limits)),
+            payload_hash=digest(tables_blob),
             outputs=outputs,
             snapshot=snapshots,
-            receipts=[{"reason": "aligned_snapshot", "offset": offset}],
+            receipts=receipts,
             bootstrap=True,
             observed_at=observed_at,
         )
+
+    @staticmethod
+    def _account(
+        encoded: int,
+        outputs: Mapping[str, Any],
+        snapshots: Mapping[str, Any],
+        key: str,
+        limits: Any,
+    ) -> int:
+        """Encode one binding's output and checkpoint, once, and add it up.
+
+        Re-encoding the accumulated generation per binding is O(B^2); the sum
+        of the pieces is the early bound and ``Publisher.publish`` still
+        enforces every limit on the whole generation.
+        """
+        encoded += len(
+            encode(
+                {"outputs": {key: outputs[key]}, "snapshot": {key: snapshots[key]}},
+                limits,
+            ).encode()
+        )
+        require(encoded <= limits.max_bytes, "state_bytes_limit")
+        return encoded
 
     def advance_idle(
         self,
@@ -559,6 +672,7 @@ class RuntimeCatalog:
             normalized_all.append(normalized)
         outputs, snapshots = {}, {}
         receipts: list[dict[str, Any]] = []
+        encoded = 0
         for binding in self.bindings:
             require(
                 binding.key in current["snapshot"]
@@ -573,6 +687,32 @@ class RuntimeCatalog:
             if not before["valid"]:
                 outputs[binding.key] = deepcopy(before)
                 snapshots[binding.key] = deepcopy(current["snapshot"][binding.key])
+                encoded = self._account(
+                    encoded, outputs, snapshots, binding.key, limits
+                )
+                continue
+            nonfinite = self._nonfinite_in(binding, normalized_all)
+            if nonfinite is not None:
+                # Refused for this binding only; it stays invalid (even if the
+                # value is later updated to a number) until a new snapshot.
+                outputs[binding.key] = {
+                    "context": binding.context.digest,
+                    "valid": False,
+                    "value": None,
+                }
+                snapshots[binding.key] = deepcopy(current["snapshot"][binding.key])
+                receipts.append(
+                    {
+                        "key": binding.key,
+                        "kind": "unsupported",
+                        "reason": NONFINITE_NUMERIC_REASON,
+                        "relation": nonfinite[0],
+                        "column": nonfinite[1],
+                    }
+                )
+                encoded = self._account(
+                    encoded, outputs, snapshots, binding.key, limits
+                )
                 continue
             # Empty seed is only a type/shape constructor; restore decodes the
             # complete auxiliary state before this private object sees any event.
@@ -593,10 +733,6 @@ class RuntimeCatalog:
                     # Per-transaction publication would freeze this binding at
                     # the invalidating transaction; later ones skip it.
                     break
-            encode(
-                {"outputs": outputs, "snapshot": snapshots, "receipts": receipts},
-                publisher.authority.limits,
-            )
             outputs[binding.key] = {
                 "context": binding.context.digest,
                 "valid": valid,
@@ -607,6 +743,7 @@ class RuntimeCatalog:
             processor._committed_tx_ids.clear()
             processor._committed_event_ids.clear()
             snapshots[binding.key] = processor.checkpoint_state(runtime)
+            encoded = self._account(encoded, outputs, snapshots, binding.key, limits)
             receipts.extend(
                 {
                     "key": binding.key,

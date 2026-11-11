@@ -16,6 +16,7 @@ from decimal import Decimal
 import hashlib
 import hmac
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -118,6 +119,26 @@ def _sqlite_epoch_ms_sql(source: str) -> str:
 
 POSTGRES_NOW_MS_SQL = _postgres_epoch_ms_sql("clock_timestamp()")
 SQLITE_NOW_MS_SQL = _sqlite_epoch_ms_sql("'now'")
+
+
+# Host clocks. The default is ``time.time_ns``: integer nanoseconds, floored
+# to the unit a check needs, with no float on the authorization path. A float
+# ``time.time``-style clock (seconds) is still accepted so existing callers
+# keep working, but it is imprecise: a 2026 epoch in a double has about 240 ns
+# resolution, and about 1 in 10,000 readings lands in the next millisecond.
+# Anything else (bool, NaN, infinity, strings) is refused by name.
+HostClock = Callable[[], int | float]
+NS_PER_MS = 1_000_000
+NS_PER_S = 1_000_000_000
+
+
+def host_clock_floor(clock: HostClock, ns_per_unit: int) -> int:
+    """Read ``clock`` once and floor it to integer units (ms or s)."""
+    value = clock()
+    if type(value) is int:
+        return value // ns_per_unit
+    require(type(value) is float and math.isfinite(value), "invalid_host_clock")
+    return math.floor(value * (NS_PER_S // ns_per_unit))
 
 
 def _integer_ms(value: Any) -> int:
@@ -797,7 +818,7 @@ class TokenAuthority:
     """
 
     def __init__(
-        self, key: bytes, audience: str, *, clock: Callable[[], float] = time.time
+        self, key: bytes, audience: str, *, clock: HostClock = time.time_ns
     ) -> None:
         require(type(key) is bytes and len(key) >= 32, "token_key_requires_256_bits")
         require(type(audience) is str and bool(audience), "token_audience_required")
@@ -838,7 +859,7 @@ class TokenAuthority:
             "context": context,
             "epoch": policy_epoch,
             "minimum_offset": minimum_offset,
-            "expires": int(self.clock()) + ttl_seconds,
+            "expires": host_clock_floor(self.clock, NS_PER_S) + ttl_seconds,
         }
         payload = base64.urlsafe_b64encode(canonical(data).encode()).rstrip(b"=")
         signature = hmac.new(self.key, payload, hashlib.sha256).hexdigest().encode()
@@ -882,7 +903,8 @@ class TokenAuthority:
         )
         require(type(data["epoch"]) is int and data["epoch"] == epoch, "revoked_token")
         require(
-            type(data["expires"]) is int and data["expires"] > self.clock(),
+            type(data["expires"]) is int
+            and data["expires"] > host_clock_floor(self.clock, NS_PER_S),
             "expired_token",
         )
         require(
@@ -947,6 +969,9 @@ class Reader:
             )
             require(doc["status"] == "ready", "source_not_ready")
             require(doc["expires"] > now, "owner_offline")
+            # ``updated`` is never written above the authority's own ``now``,
+            # so seeing it in the future proves the authority clock stepped back.
+            require(now >= doc["updated"], "authority_clock_regressed")
             require(
                 0 <= now - doc["updated"] <= self.authority.limits.max_lag_ms,
                 "source_lag_limit",

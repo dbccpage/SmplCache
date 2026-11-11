@@ -85,8 +85,9 @@ def test_float_equality_is_ieee_and_never_crosses_types(a, b, equal):
 
 
 def test_float_row_keys_keep_identity():
-    assert _normalize_group_atom(1.0) == 1
-    assert _normalize_group_atom(0.1) == Decimal("0.1")
+    assert _normalize_group_atom(1.0) != _normalize_group_atom(1)
+    assert _normalize_group_atom(0.1) != _normalize_group_atom(Decimal("0.1"))
+    assert _normalize_group_atom(0.1) == _normalize_group_atom(0.1)
     assert _normalize_group_atom(0.1) != _normalize_group_atom(0.1 + 0.2 - 0.2)
     for bad in (float("nan"), float("inf")):
         with pytest.raises(ValueError):

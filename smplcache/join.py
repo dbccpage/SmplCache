@@ -1736,6 +1736,16 @@ class JoinAuxState:
         self._index_row_fks(rel, new_pk, merged)
 
 
+def _mark_uncacheable(cache: AggregateCache, reason: str) -> None:
+    """Empty and unseed a cache whose rebuild was refused, so no stale value
+    survives; ``uncacheable_reason`` tells the caller to answer from origin."""
+    cache.values.clear()
+    cache._group_state.clear()
+    cache._distinct_counts.clear()
+    cache._from_rows = False
+    cache.uncacheable_reason = reason
+
+
 def rebuild_join_cache(
     shape: MultiTableJoinShape,
     tables: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -2572,12 +2582,18 @@ class JoinCacheManager:
             max_tombstones=self.max_tombstones,
             prior_state=self.aux_state if preserve_telemetry else None,
         )
-        self.cache = rebuild_join_cache(
-            self.shape,
-            tables,
-            primary_keys=self.primary_keys,
-            aux_state=self.aux_state,
-        )
+        try:
+            self.cache = rebuild_join_cache(
+                self.shape,
+                tables,
+                primary_keys=self.primary_keys,
+                aux_state=self.aux_state,
+            )
+        except FloatNotExact:
+            # Refused, not stale: the old values must not stay servable.
+            self.aux_state.is_invalidated = True
+            _mark_uncacheable(self.cache, FloatNotExact.reason)
+            raise
 
 
 class SharedJoinAuxPool:
@@ -3323,10 +3339,15 @@ class SharedJoinAuxPool:
                     extra_shapes=self.shapes[1:],
                 )
             )
+            refused: list[str] = []
             for s in self.shapes:
-                self.caches[s.name] = rebuild_join_cache(
-                    s, tables, primary_keys=self.primary_keys, aux_state=seed_aux
-                )
+                try:
+                    self.caches[s.name] = rebuild_join_cache(
+                        s, tables, primary_keys=self.primary_keys, aux_state=seed_aux
+                    )
+                except FloatNotExact:
+                    refused.append(s.name)
+            self._refuse_float_shapes(refused)
             return
 
         target_names: set[str] = set()
@@ -3347,6 +3368,7 @@ class SharedJoinAuxPool:
             preserve_telemetry=preserve_telemetry,
             target_shapes=target_shapes,
         )
+        refused = []
         for s in target_shapes:
             merged_tables: dict[str, Sequence[Mapping[str, Any]]] = {
                 r: (
@@ -3356,10 +3378,30 @@ class SharedJoinAuxPool:
                 )
                 for r in s.relations()
             }
-            self.caches[s.name] = rebuild_join_cache(
-                s, merged_tables, primary_keys=self.primary_keys
-            )
+            try:
+                self.caches[s.name] = rebuild_join_cache(
+                    s, merged_tables, primary_keys=self.primary_keys
+                )
+            except FloatNotExact:
+                refused.append(s.name)
+                continue
             self.invalidated_queries.discard(s.name)
+        self._refuse_float_shapes(refused)
+
+    def _refuse_float_shapes(self, names: list[str]) -> None:
+        """Mark refused shapes uncacheable and invalidated, then raise once.
+
+        Other shapes in the same rebuild keep their fresh caches; the refused
+        ones hold no stale value and stay in ``invalidated_queries``.
+        """
+        if not names:
+            return
+        for name in names:
+            _mark_uncacheable(self.caches[name], FloatNotExact.reason)
+            self.invalidated_queries.add(name)
+        raise FloatNotExact(
+            f"Float SUM/AVG evidence is not exact for {sorted(names)} (float_not_exact)"
+        )
 
     def _advance_boundary_clock(self, candidate: str | None = None) -> str:
         self._sequence_clock += 1

@@ -91,6 +91,24 @@ class FloatNotExact(TypeError):
     reason = "float_not_exact"
 
 
+# Decision reason when a cold rebuild refuses float evidence: the query is not
+# cacheable and the caller answers it from the origin query instead.
+UNCACHEABLE_FLOAT_AGGREGATE = "uncacheable_float_aggregate"
+
+
+@dataclass(frozen=True)
+class FloatKey:
+    """Row-identity key for a float join or primary-key value.
+
+    Tagged so a float key matches only an IEEE-equal float key (``0.0`` and
+    ``-0.0`` match), never an int or Decimal: the same type-strict rule as
+    ``_values_equal``. GROUP BY keys never take this form; floats there are
+    refused by ``_checked_group_atom``.
+    """
+
+    value: float
+
+
 def _to_decimal(val: Any) -> Decimal:
     if isinstance(val, bool):
         raise TypeError("Boolean is not a valid numeric aggregate value")
@@ -125,13 +143,10 @@ def _normalize_group_atom(val: Any) -> Any:
     if val is None:
         return NULL_GROUP_KEY
     if isinstance(val, float):
-        # Key identity only, never arithmetic: ``repr`` is injective on finite
-        # floats, and SQL compares a float with an exact numeric by value.
+        # Key identity only, never arithmetic, and never across types.
         if val != val or val in (float("inf"), float("-inf")):
             raise ValueError("Nonfinite group keys are unsupported")
-        if val.is_integer():
-            return int(val)
-        return Decimal(repr(val))
+        return FloatKey(val)
     if isinstance(val, Decimal):
         if not val.is_finite():
             raise ValueError("Nonfinite group keys are unsupported")
@@ -658,6 +673,9 @@ class AggregateCache:
     )
     _having: Predicate | None = field(default=None, init=False, repr=False)
     _feature_identity: str | None = field(default=None, init=False, repr=False)
+    # Set when a cold rebuild refused the query (e.g. "float_not_exact"):
+    # ``values`` then certify nothing and the answer comes from origin.
+    uncacheable_reason: str | None = field(default=None, init=False)
 
     def _set_shape_profile(self, shape: QueryShape) -> None:
         from smplcache.context import semantic_identity

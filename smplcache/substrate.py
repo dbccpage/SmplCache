@@ -39,6 +39,8 @@ from smplcache.smplcache import (
     DecisionKind,
     QueryShape,
     WriteEvent,
+    UNCACHEABLE_FLOAT_AGGREGATE,
+    _checked_group_atom,
     _normalize_group_atom,
     _decimal_add,
     FloatNotExact,
@@ -98,6 +100,10 @@ def _sqlite_extremum_cmp(s1: str, s2: str) -> int:
 # REAL is an order-dependent binary sum; Decimal(str(x)) would show a decimal
 # total the engine never computed, so the caller refuses it as float_not_exact.
 _FLOAT_SUM_REFUSED = "smplcache:float_not_exact"
+# Returned by SMPL_STRICT_SUM for a TEXT or BLOB value. SQLite's SUM parses
+# numeric text into a binary float; the exact fold refuses non-numeric
+# evidence, so the cold path refuses it the same way.
+_TEXT_SUM_REFUSED = "smplcache:invalid_evidence_type"
 
 
 class _SqliteDecimalSum:
@@ -107,6 +113,7 @@ class _SqliteDecimalSum:
         self.total = Decimal(0)
         self.has_value = False
         self.float_seen = False
+        self.text_seen = False
 
     def step(self, value: Any) -> None:
         if value is not None:
@@ -121,20 +128,29 @@ class _SqliteDecimalSum:
     def finalize(self) -> str | None:
         if self.float_seen:
             return _FLOAT_SUM_REFUSED
+        if self.text_seen:
+            return _TEXT_SUM_REFUSED
         return str(self.total) if self.has_value else None
 
 
 class _SqliteStrictSum(_SqliteDecimalSum):
-    """SMPL_DEC_SUM for columns not declared decimal: a REAL value is refused.
+    """SUM for columns not declared decimal: it admits INTEGER values only.
 
     Declared decimal columns may come back from SQLite's NUMERIC affinity as
-    REAL; seeding already verified those round-trip exactly, so they keep the
-    decimal sum. Any other REAL value is a genuine float and is not summed.
+    REAL or TEXT; every such value was verified to round-trip exactly, and a
+    column loses that declaration the moment a float enters it, so they keep
+    the decimal sum. In any other column a REAL is a genuine float (refused as
+    float_not_exact) and TEXT or BLOB is not numeric evidence (refused as
+    invalid_evidence_type), matching the exact fold rather than SQLite's
+    float parse of numeric text.
     """
 
     def step(self, value: Any) -> None:
         if isinstance(value, float):
             self.float_seen = True
+            return
+        if isinstance(value, (str, bytes)):
+            self.text_seen = True
             return
         super().step(value)
 
@@ -179,6 +195,10 @@ class ColdRebuildSubstrate:
         self._table_columns: dict[str, tuple[str, ...]] = {}
         self._predicate_kinds: dict[str, dict[str, set[str]]] = {}
         self._table_decimal_cols: dict[str, set[str]] = {}
+        # Columns that have ever held a float. Sticky: once a float is stored,
+        # NUMERIC/DECIMAL storage can no longer tell it from an exact value,
+        # so the column never regains exact-decimal aggregate eligibility.
+        self._table_float_cols: dict[str, set[str]] = {}
         self._table_untyped_null_cols: dict[str, set[str]] = {}
         self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
@@ -357,6 +377,7 @@ class ColdRebuildSubstrate:
             col_order = [pk_col.lower()]
 
         dec_cols: set[str] = set()
+        float_cols: set[str] = set()
         untyped_null_cols: set[str] = set()
         col_types: dict[str, str] = {}
         col_defs: list[str] = []
@@ -381,6 +402,8 @@ class ColdRebuildSubstrate:
                 else:
                     has_other = True
 
+            if has_float:
+                float_cols.add(c)
             if has_other:
                 sql_t = "TEXT"
             elif has_decimal and not has_float:
@@ -403,6 +426,7 @@ class ColdRebuildSubstrate:
         }
         self._table_columns[rel] = tuple(col_order)
         self._table_decimal_cols[rel] = dec_cols
+        self._table_float_cols[rel] = float_cols
         self._table_untyped_null_cols[rel] = untyped_null_cols
         self._table_col_types[rel] = col_types
         self._table_pk_cols[rel] = pk_col.lower()
@@ -450,6 +474,7 @@ class ColdRebuildSubstrate:
             kinds.setdefault(column, set()).add(self._scalar_kind(value))
         q_table = _quote_ident(rel)
         dec_cols = self._table_decimal_cols.setdefault(rel, set())
+        float_cols = self._table_float_cols.setdefault(rel, set())
         untyped_null_cols = self._table_untyped_null_cols.setdefault(rel, set())
         col_types = self._table_col_types.setdefault(rel, {})
         known_cols = (
@@ -465,9 +490,11 @@ class ColdRebuildSubstrate:
                     new_t = "BOOLEAN" if self.backend == "duckdb" else "INTEGER"
                 elif isinstance(v, Decimal):
                     new_t = "DECIMAL(38, 10)" if self.backend == "duckdb" else "NUMERIC"
-                    dec_cols.add(c)
+                    if c not in float_cols:
+                        dec_cols.add(c)
                 elif isinstance(v, float):
                     new_t = "DOUBLE" if self.backend == "duckdb" else "REAL"
+                    float_cols.add(c)
                 elif isinstance(v, int):
                     new_t = "BIGINT" if self.backend == "duckdb" else "INTEGER"
                 else:
@@ -487,9 +514,11 @@ class ColdRebuildSubstrate:
                     new_t = "BOOLEAN" if self.backend == "duckdb" else "INTEGER"
                 elif isinstance(v, Decimal):
                     new_t = "DECIMAL(38, 10)" if self.backend == "duckdb" else "NUMERIC"
-                    dec_cols.add(c)
+                    if c not in float_cols:
+                        dec_cols.add(c)
                 elif isinstance(v, float):
                     new_t = "DOUBLE" if self.backend == "duckdb" else "REAL"
+                    float_cols.add(c)
                 elif isinstance(v, int):
                     new_t = "BIGINT" if self.backend == "duckdb" else "INTEGER"
                 else:
@@ -512,7 +541,7 @@ class ColdRebuildSubstrate:
                             )
                         except Exception:
                             pass
-            elif isinstance(v, Decimal) and c not in dec_cols:
+            elif isinstance(v, Decimal) and c not in dec_cols and c not in float_cols:
                 dec_cols.add(c)
                 cur_t = col_types.get(c)
                 if self.backend == "duckdb" and cur_t in ("BIGINT", "INTEGER", None):
@@ -523,8 +552,17 @@ class ColdRebuildSubstrate:
                         f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})"
                     )
             elif isinstance(v, float):
+                # A float revokes exact-decimal eligibility for good: stored
+                # beside verified decimals it is indistinguishable from them,
+                # so an exact SUM over the column would invent a decimal.
+                float_cols.add(c)
+                dec_cols.discard(c)
                 cur_t = col_types.get(c)
-                if self.backend == "duckdb" and cur_t in ("BIGINT", "INTEGER"):
+                if self.backend == "duckdb" and cur_t in (
+                    "BIGINT",
+                    "INTEGER",
+                    "DECIMAL(38, 10)",
+                ):
                     new_t = "DOUBLE"
                     col_types[c] = new_t
                     self.conn.execute(
@@ -676,12 +714,9 @@ class ColdRebuildSubstrate:
                     row_dict[c_name] = (
                         abs(d_val) if (d_val == 0 and d_val.is_signed()) else d_val
                     )
-                elif isinstance(val, float) and not preserve_types:
-                    d_val = Decimal(str(val))
-                    row_dict[c_name] = (
-                        abs(d_val) if (d_val == 0 and d_val.is_signed()) else d_val
-                    )
                 else:
+                    # A float stays a float on every path, typed or not: the
+                    # exact folds refuse it by name (float_not_exact).
                     row_dict[c_name] = val
             out.append(row_dict)
         return out
@@ -899,6 +934,12 @@ class ColdRebuildSubstrate:
                 val = Decimal(val)
             except Exception:
                 pass
+        if isinstance(val, float):
+            if not is_decimal_col:
+                # Same refusal as the exact fold's group keys.
+                return _checked_group_atom(val)
+            # A verified decimal column read back through NUMERIC affinity.
+            val = Decimal(repr(val))
         return _normalize_group_atom(val)
 
     def query_group_state(
@@ -966,6 +1007,10 @@ class ColdRebuildSubstrate:
             if raw_sum == _FLOAT_SUM_REFUSED:
                 raise FloatNotExact(
                     "Float SUM/AVG evidence is not exact (float_not_exact)"
+                )
+            if raw_sum == _TEXT_SUM_REFUSED:
+                raise TypeError(
+                    "Non-numeric SUM/AVG evidence is unsupported (invalid_evidence_type)"
                 )
             if isinstance(raw_sum, str):
                 raw_sum = Decimal(raw_sum)
@@ -1062,6 +1107,12 @@ class ColdRebuildSubstrate:
         When the boundary decision is `PRESERVE` or `REPAIR`, returns `(decision, cache, False)`.
         When the boundary decision is `INVALIDATE` or `UNSUPPORTED` (`REREAD`), executes
         a grouped cold rebuild on the SQL substrate and returns `(decision, rebuilt_cache, True)`.
+
+        If that rebuild refuses float evidence (`FloatNotExact`), the query is not
+        cacheable: the cache is emptied and unseeded, `cache.uncacheable_reason` is
+        set to `"float_not_exact"`, and `(UNSUPPORTED "uncacheable_float_aggregate",
+        cache, False)` is returned. The caller answers from the origin query and
+        must not read `cache.values`, which certify nothing.
         """
         if apply_to_substrate:
             self.apply_write_event(event, pk_col=pk_col)
@@ -1086,7 +1137,20 @@ class ColdRebuildSubstrate:
         if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR):
             return decision, cache, False
 
-        rebuilt = self.rebuild_aggregate_cache(shape)
+        try:
+            rebuilt = self.rebuild_aggregate_cache(shape)
+        except FloatNotExact:
+            cache.values.clear()
+            cache._group_state.clear()
+            cache._distinct_counts.clear()
+            cache._from_rows = False
+            cache.uncacheable_reason = FloatNotExact.reason
+            return (
+                Decision.unsupported(UNCACHEABLE_FLOAT_AGGREGATE, decision.certificate),
+                cache,
+                False,
+            )
+        cache.uncacheable_reason = None
         cache.values = dict(rebuilt.values)
         cache._group_state = dict(rebuilt._group_state)
         cache._distinct_counts = {

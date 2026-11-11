@@ -42,6 +42,19 @@ from smplcache.production_postgres import PostgresSource, PostgresWorker
 from smplcache.production_runtime import Binding, RuntimeCatalog
 
 
+def drop_control_origin(conn, namespace):
+    """Per-namespace control origins hold a replication-state slot until dropped."""
+    from smplcache.production import control_origin_name
+
+    oid = conn.execute(
+        "SELECT oid::text FROM pg_database WHERE datname=current_database()"
+    ).fetchone()[0]
+    conn.execute(
+        "SELECT pg_replication_origin_drop(roname) FROM pg_replication_origin WHERE roname=%s",
+        (control_origin_name(oid, namespace),),
+    )
+
+
 @contextmanager
 def native(*, cluster=False, limits=Limits(), prepare=None, bootstrap=True):
     if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
@@ -164,6 +177,7 @@ def native(*, cluster=False, limits=Limits(), prepare=None, bootstrap=True):
                     "SELECT 1 FROM pg_replication_slots WHERE slot_name=%s", (slot,)
                 ).fetchone():
                     cleanup.execute("SELECT pg_drop_replication_slot(%s)", (slot,))
+                drop_control_origin(cleanup, namespace)
                 cleanup.execute(f'DROP SCHEMA "{schema}" CASCADE')
                 cleanup.execute(
                     "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
@@ -1755,3 +1769,149 @@ def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms)
         now = conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
     assert type(value) is int and value == expected_ms and kind == "bigint"
     assert type(now) is int
+
+
+def _slot_exists(stack):
+    return (
+        stack["conn"]
+        .execute(
+            "SELECT 1 FROM pg_replication_slots WHERE slot_name=%s", (stack["slot"],)
+        )
+        .fetchone()
+        is not None
+    )
+
+
+def test_production_native_bootstrap_failure_after_slot_creation_drops_the_slot():
+    """SUC-1: a refusal after CREATE_REPLICATION_SLOT must not pin WAL."""
+    with native(bootstrap=False) as s:
+        s["conn"].execute(f'ALTER TABLE "{s["schema"]}".items ADD COLUMN extra INT')
+        with pytest.raises(ProductionError, match="snapshot_schema_changed"):
+            s["worker"].bootstrap()
+        assert not _slot_exists(s)
+
+
+def test_production_native_bootstrap_publish_refusal_drops_the_slot():
+    with native(bootstrap=False) as s:
+
+        def refuse(*args, **kwargs):
+            raise ProductionError("injected_publish_refusal")
+
+        s["catalog"].bootstrap = refuse
+        with pytest.raises(ProductionError, match="injected_publish_refusal"):
+            s["worker"].bootstrap()
+        assert not _slot_exists(s)
+        # The next attempt starts clean and succeeds.
+        del s["catalog"].bootstrap
+        s["worker"].bootstrap()
+        assert _slot_exists(s)
+        assert_oracle(s)
+
+
+def test_production_native_bootstrap_failure_keeps_a_preexisting_slot():
+    with native(bootstrap=False) as s:
+        s["conn"].execute(
+            "SELECT pg_create_logical_replication_slot(%s, 'wal2json')", (s["slot"],)
+        )
+        with pytest.raises(Exception):
+            s["worker"].bootstrap()
+        assert _slot_exists(s)
+
+
+def test_production_native_slot_lag_guard_refuses_with_a_named_reason():
+    with native() as s:
+        source = s["worker"].source
+        assert source.max_slot_lag_bytes > 0
+        s["conn"].execute(
+            f'INSERT INTO "{s["schema"]}".items SELECT g, 1, 1 FROM generate_series(100, 400) g'
+        )
+        offset = s["authority"].view()[0]["manifest"]["offset"]
+        source.health(s["identity"], offset)  # default bound holds
+        source.max_slot_lag_bytes = 1
+        with pytest.raises(ProductionError, match="source_slot_lag_exceeded"):
+            source.health(s["identity"], offset)
+
+
+def test_production_native_lock_and_origin_are_per_namespace():
+    """SUC-2: namespaces contend only on their own hashed key and origin."""
+    import threading
+
+    import psycopg
+
+    from smplcache.production import _namespace_hash, advisory_lock_key
+
+    with native() as s:
+        other = s["source"].authority(s["namespace"] + "-other")
+        try:
+            key_a = advisory_lock_key(s["namespace"])
+            assert key_a != advisory_lock_key(s["namespace"] + "-other")
+            assert -(2**63) <= key_a < 2**63
+            done = []
+
+            def write_other():
+                with other._connection(True) as conn:
+                    conn.execute("SELECT 1")
+                done.append(True)
+
+            with psycopg.connect(s["dsn"], autocommit=True) as holder:
+                holder.execute("SELECT pg_advisory_lock(%s)", (key_a,))
+                thread = threading.Thread(target=write_other)
+                thread.start()
+                thread.join(4)
+                # The same namespace does wait on its own key (lock_timeout 5s).
+                with pytest.raises(
+                    (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled)
+                ):
+                    with s["authority"]._connection(True):
+                        pass
+                holder.execute("SELECT pg_advisory_unlock(%s)", (key_a,))
+            assert done == [True]
+            names = [
+                r[0]
+                for r in s["conn"]
+                .execute(
+                    "SELECT roname FROM pg_replication_origin WHERE roname LIKE %s",
+                    ("%\\_" + _namespace_hash(s["namespace"])[:8].hex(),),
+                )
+                .fetchall()
+            ]
+            assert len(names) == 1 and names[0].startswith("smplcache_control_v1_")
+        finally:
+            other.close()
+            with psycopg.connect(s["dsn"], autocommit=True) as cleanup:
+                drop_control_origin(cleanup, s["namespace"] + "-other")
+
+
+def test_production_native_unbound_relation_writes_are_not_decoded():
+    """SUC-2: ``add-tables`` limits decoding to the bound relations, so a busy
+    unrelated table in the same database costs the worker no events and does
+    not advance a generation. Only the exact bound relation names are passed."""
+    with native() as s:
+        source = s["worker"].source
+        s["conn"].execute(f'CREATE TABLE "{s["schema"]}".noise (id INT, v TEXT)')
+        s["conn"].execute(f'ALTER TABLE "{s["schema"]}".noise REPLICA IDENTITY FULL')
+        generation = s["authority"].view()[0]["generation"]
+        for i in range(25):
+            s["conn"].execute(
+                f'INSERT INTO "{s["schema"]}".noise VALUES (%s, %s)', (i, "x")
+            )
+        offset = s["authority"].view()[0]["manifest"]["offset"]
+        with source.connection(autocommit=True) as conn:
+            rows = conn.execute(
+                "SELECT data FROM pg_logical_slot_peek_changes(%s, NULL, NULL,"
+                " 'format-version','1','add-tables',%s)",
+                (source.slot, ",".join(sorted(source.relations))),
+            ).fetchall()
+        decoded = [json.loads(r[0]) for r in rows]
+        assert all(
+            c["schema"] + "." + c["table"] in source.relations
+            for d in decoded
+            for c in d["change"]
+        )
+        # And the worker's own peek publishes nothing new for the noise.
+        for _ in range(10):
+            s["worker"].poll()
+        assert (
+            s["authority"].view()[0]["generation"] - generation <= 1
+        ), "noise must not advance generations per transaction"
+        assert_oracle(s)

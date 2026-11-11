@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from smplcache.debezium import parse_postgres_lsn
 from smplcache.production import (
+    CONTROL_ORIGIN_PREFIX,
     Authority,
     Identity,
     Limits,
@@ -54,6 +55,12 @@ class PeekedBatch(list[tuple[dict[str, Any], int]]):
         self.exhausted = exhausted
 
 
+# One GiB of WAL pinned by the slot's restart_lsn: far above a healthy
+# worker's lag, far below a typical disk, so an abandoned or stuck slot is
+# refused before it fills the primary's volume.
+DEFAULT_MAX_SLOT_LAG_BYTES = 1 << 30
+
+
 class PostgresSource:
     def __init__(
         self,
@@ -64,8 +71,15 @@ class PostgresSource:
         limits: Limits = Limits(),
         connect: Callable[..., Any] | None = None,
         persistent: bool = False,
+        max_slot_lag_bytes: int = DEFAULT_MAX_SLOT_LAG_BYTES,
     ) -> None:
+        """``max_slot_lag_bytes`` bounds the WAL the slot may pin: ``health``
+        refuses with ``source_slot_lag_exceeded`` past it."""
         require(bool(re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", slot)), "invalid_slot_name")
+        require(
+            type(max_slot_lag_bytes) is int and max_slot_lag_bytes > 0,
+            "invalid_slot_lag_limit",
+        )
         require(
             bool(relations)
             and all(
@@ -81,6 +95,7 @@ class PostgresSource:
         self.connect, self.dsn, self.slot = connect, dsn, slot
         self.relations, self.limits = frozenset(relations), limits
         self.persistent = persistent
+        self.max_slot_lag_bytes = max_slot_lag_bytes
         self._session: Any = None
         self._guard = threading.RLock()
 
@@ -272,9 +287,48 @@ class PostgresSource:
         """Create a NEW persistent slot and read its exact exported snapshot.
 
         The replication connection stays open until the snapshot transaction has
-        finished. A failed bootstrap leaves its slot for explicit recovery/cleanup;
-        this method never drops a possibly used slot or silently reseeds one.
+        finished. If this attempt created the slot and then fails before the
+        bootstrap generation is durably committed, the slot is dropped (it pins
+        WAL forever otherwise) once its replication connection is closed and it
+        is inactive. A slot this attempt did not create, or one whose bootstrap
+        may have committed (``PostCommitError``), is never dropped.
         """
+        created: list[bool] = []
+        try:
+            with self._snapshot(identity, created) as opened:
+                yield opened
+        except PostCommitError:
+            raise
+        except BaseException:
+            if created:
+                self._drop_orphan_slot()
+            raise
+
+    def _drop_orphan_slot(self) -> None:
+        """Best-effort drop of the slot this attempt created; never masks the
+        original failure. Waits briefly for the dying walsender to release it."""
+        try:
+            for _ in range(50):
+                with self.connection(autocommit=True) as conn:
+                    row = conn.execute(
+                        "SELECT active FROM pg_replication_slots WHERE slot_name=%s",
+                        (self.slot,),
+                    ).fetchone()
+                    if row is None:
+                        return
+                    if not row[0]:
+                        conn.execute(
+                            "SELECT pg_drop_replication_slot(%s)", (self.slot,)
+                        )
+                        return
+                time.sleep(0.1)
+        except Exception:
+            pass
+
+    @contextmanager
+    def _snapshot(
+        self, identity: Identity, made: list[bool]
+    ) -> Iterator[tuple[dict[str, list[dict[str, Any]]], int]]:
         from psycopg import ClientCursor, sql
 
         with self.connection(
@@ -290,18 +344,19 @@ class PostgresSource:
                 str(system[0]) == identity.incarnation.split(":")[0],
                 "source_incarnation_changed",
             )
-            created = replication.execute(
+            slot_row = replication.execute(
                 sql.SQL(
                     "CREATE_REPLICATION_SLOT {} LOGICAL wal2json (SNAPSHOT 'export')"
                 ).format(sql.Identifier(self.slot))
             ).fetchone()
-            offset = parse_postgres_lsn(created[1])
-            require(offset is not None and created[2], "exported_snapshot_required")
+            made.append(True)
+            offset = parse_postgres_lsn(slot_row[1])
+            require(offset is not None and slot_row[2], "exported_snapshot_required")
             with self.connection() as conn:
                 conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 conn.execute(
                     sql.SQL("SET TRANSACTION SNAPSHOT {}").format(
-                        sql.Literal(created[2])
+                        sql.Literal(slot_row[2])
                     )
                 )
                 metadata = self._catalog(conn)
@@ -366,7 +421,7 @@ class PostgresSource:
         self.assert_identity(identity)
         with self.connection(autocommit=True) as conn:
             row = conn.execute(
-                "SELECT plugin, slot_type, database, active, restart_lsn::text, confirmed_flush_lsn::text, wal_status FROM pg_replication_slots WHERE slot_name=%s",
+                "SELECT plugin, slot_type, database, active, restart_lsn::text, confirmed_flush_lsn::text, wal_status, pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::text FROM pg_replication_slots WHERE slot_name=%s",
                 (self.slot,),
             ).fetchone()
             require(
@@ -379,6 +434,11 @@ class PostgresSource:
             )
             require(not row[3], "source_slot_competing_consumer")
             require(row[6] in ("reserved", "extended"), "source_retention_gap")
+            # Retained WAL is current - restart_lsn (numeric, exact: no float).
+            require(
+                row[7] is not None and Decimal(row[7]) <= self.max_slot_lag_bytes,
+                "source_slot_lag_exceeded",
+            )
             restart, confirmed = parse_postgres_lsn(row[4]), parse_postgres_lsn(row[5])
             require(
                 restart is not None
@@ -419,9 +479,15 @@ class PostgresSource:
                 "SELECT pg_current_wal_flush_lsn()::text"
             ).fetchone()[0]
             origin = conn.execute(
-                "SELECT roident::text FROM pg_replication_origin WHERE roname='smplcache_control_v1_' || (SELECT oid::text FROM pg_database WHERE datname=current_database())"
+                "SELECT string_agg(roident::text, ',' ORDER BY roident) FROM pg_replication_origin"
+                " WHERE left(roname, length(%s || (SELECT oid::text FROM pg_database WHERE datname=current_database()) || '_'))"
+                " = %s || (SELECT oid::text FROM pg_database WHERE datname=current_database()) || '_'"
+                " OR roname = %s || (SELECT oid::text FROM pg_database WHERE datname=current_database())",
+                (CONTROL_ORIGIN_PREFIX, CONTROL_ORIGIN_PREFIX, CONTROL_ORIGIN_PREFIX),
             ).fetchone()
-            require(origin is not None, "control_origin_required")
+            require(
+                origin is not None and origin[0] is not None, "control_origin_required"
+            )
             frontier_lsn = parse_postgres_lsn(frontier)
             if frontier_lsn is None:
                 raise ProductionError("native_idle_lsn_required")

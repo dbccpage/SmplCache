@@ -540,3 +540,68 @@ def test_publisher_block_survives_redis_failure(tmp_path):
     s.publisher.mirror.client.delete = down
     s.publisher.block("source_schema_changed")
     assert s.authority.view()[0]["status"] == "blocked"
+
+
+def test_advisory_lock_key_is_stable_per_namespace_and_int64():
+    from smplcache.production import advisory_lock_key
+
+    keys = {advisory_lock_key(f"ns-{i}") for i in range(200)}
+    assert len(keys) == 200
+    assert all(-(2**63) <= k < 2**63 for k in keys)
+    assert advisory_lock_key("a") == advisory_lock_key("a")
+    assert advisory_lock_key("a") != 734981206
+
+
+def test_origin_session_reset_failure_discards_the_connection():
+    from smplcache.production import advisory_lock_key
+
+    log: list[str] = []
+
+    class Conn:
+        closed = False
+
+        def __init__(self):
+            self.last = None
+
+        def execute(self, sql, params=()):
+            log.append(sql)
+            self.last = sql
+            if "session_reset" in sql and armed:
+                raise RuntimeError("reset failed")
+            return self
+
+        def fetchone(self):
+            if "oid::text" in (self.last or ""):
+                return ("16384",)
+            return (1,)
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    conns = []
+    armed = []
+
+    def connect():
+        conns.append(Conn())
+        return conns[-1]
+
+    authority = Authority(connect, "ns", postgres=True, persistent=True)
+    armed.append(True)
+    with pytest.raises(RuntimeError, match="reset failed"):
+        with authority._connection(True):
+            pass
+    assert conns[-1].closed and authority._session is None
+    assert any("pg_advisory_lock" in q for q in log)
+    assert advisory_lock_key("ns") != 734981206
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "1"])
+def test_slot_lag_limit_must_be_a_positive_int(bad):
+    with pytest.raises(ProductionError, match="invalid_slot_lag_limit"):
+        PostgresSource("dsn", "slot", {"public.items"}, max_slot_lag_bytes=bad)

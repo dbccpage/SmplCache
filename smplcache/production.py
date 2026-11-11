@@ -66,6 +66,35 @@ class Limits:
         )
 
 
+CONTROL_ORIGIN_PREFIX = "smplcache_control_v1_"
+
+
+def _namespace_hash(namespace: str) -> bytes:
+    return hashlib.sha256(b"smplcache.control.v1:" + namespace.encode()).digest()
+
+
+def advisory_lock_key(namespace: str) -> int:
+    """Stable per-namespace ``pg_advisory_lock`` key (signed int64).
+
+    The first 8 bytes of SHA-256 over a fixed domain tag plus the namespace,
+    read big-endian and signed, so the key is deterministic across processes
+    and releases, always inside PostgreSQL's bigint range, and namespaces
+    contend only when their hashes collide (probability about 2**-64).
+    """
+    return int.from_bytes(_namespace_hash(namespace)[:8], "big", signed=True)
+
+
+def control_origin_name(database_oid: int | str, namespace: str) -> str:
+    """Per-namespace replication origin name within one database.
+
+    PostgreSQL allows one active session per origin, so isolating the lock per
+    namespace requires isolating the origin too; both derive from one hash.
+    """
+    return (
+        f"{CONTROL_ORIGIN_PREFIX}{database_oid}_{_namespace_hash(namespace)[:8].hex()}"
+    )
+
+
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
@@ -318,9 +347,7 @@ class Authority:
         self.marker = "%s" if postgres else "?"
         with self._connection() as conn:
             if postgres:
-                origin = conn.execute(
-                    "SELECT 'smplcache_control_v1_' || oid::text FROM pg_database WHERE datname=current_database()"
-                ).fetchone()[0]
+                origin = self._origin_name(conn)
                 if not conn.execute(
                     "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
                 ).fetchone():
@@ -355,6 +382,12 @@ class Authority:
                 conn.close()
                 raise
         return conn
+
+    def _origin_name(self, conn: Any) -> str:
+        oid = conn.execute(
+            "SELECT oid::text FROM pg_database WHERE datname=current_database()"
+        ).fetchone()[0]
+        return control_origin_name(oid, self.namespace)
 
     @staticmethod
     def _alive(conn: Any) -> bool:
@@ -414,11 +447,12 @@ class Authority:
             healthy = True
             try:
                 if self.postgres and write:
-                    conn.execute("SELECT pg_advisory_lock(734981206)")
+                    conn.execute(
+                        "SELECT pg_advisory_lock(%s)",
+                        (advisory_lock_key(self.namespace),),
+                    )
                     locked = True
-                    origin = conn.execute(
-                        "SELECT 'smplcache_control_v1_' || oid::text FROM pg_database WHERE datname=current_database()"
-                    ).fetchone()[0]
+                    origin = self._origin_name(conn)
                     exists = conn.execute(
                         "SELECT 1 FROM pg_replication_origin WHERE roname=%s",
                         (origin,),
@@ -444,7 +478,10 @@ class Authority:
                         if origin_selected:
                             conn.execute("SELECT pg_replication_origin_session_reset()")
                         if locked:
-                            conn.execute("SELECT pg_advisory_unlock(734981206)")
+                            conn.execute(
+                                "SELECT pg_advisory_unlock(%s)",
+                                (advisory_lock_key(self.namespace),),
+                            )
                         conn.commit()
                 except Exception:
                     healthy = False

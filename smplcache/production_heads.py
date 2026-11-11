@@ -181,6 +181,7 @@ class SignedMirror(RedisMirror):
         ttl_seconds: int = 120,
         limits: Limits = Limits(),
         clock: HostClock = time.time_ns,
+        monotonic: Callable[[], int] = time.monotonic_ns,
     ) -> None:
         super().__init__(client, namespace, ttl_seconds=ttl_seconds, limits=limits)
         policy.validate(limits)
@@ -191,8 +192,10 @@ class SignedMirror(RedisMirror):
         self.authority, self.identity, self.signer = authority, identity, signer
         self.lease = lease
         self.attest, self.policy, self.clock = attest, policy, clock
+        self.monotonic = monotonic
         self.keys = _Keys(namespace)
-        self._attested: tuple[int, dict[str, list[str]]] | None = None
+        # (wall ms, monotonic ns, subjects) of the last attestation.
+        self._attested: tuple[int, int, dict[str, list[str]]] | None = None
         self.last_withdrawal = ""
 
     def withdraw(self, reason: str) -> None:
@@ -200,17 +203,32 @@ class SignedMirror(RedisMirror):
         self.client.delete(self.keys.head)
 
     def _subjects(self, manifest: dict[str, Any], now: int) -> tuple[int, Any]:
+        """Reuse an attestation only while it is young on BOTH clocks.
+
+        The wall clock alone is not enough: after a backward step (NTP, VM
+        restore) ``now - cached`` is negative, the old result would be reused
+        indefinitely, and its ``attested_ms`` would lie in the new clock's
+        future, so readers on that clock would honor a revoked subject for
+        ``attest_ttl_ms`` plus the step. Any backward wall step, or a cache
+        older than the refresh interval on the monotonic clock, re-attests.
+        """
+        refresh_ms = self.policy.attest_ttl_ms // 3
+        tick = self.monotonic()
         cached = self._attested
-        if cached is None or now - cached[0] >= self.policy.attest_ttl_ms // 3:
+        if (
+            cached is None
+            or not 0 <= now - cached[0] < refresh_ms
+            or not 0 <= tick - cached[1] < refresh_ms * NS_PER_MS
+        ):
             granted = self.attest(manifest)
             subjects = {
                 subject: sorted(contexts)
                 for subject, contexts in sorted(granted.items())
                 if contexts
             }
-            cached = (now, subjects)
+            cached = (now, tick, subjects)
             self._attested = cached
-        return cached
+        return cached[0], cached[2]
 
     def put(self, manifest: dict[str, Any]) -> None:
         super().put(manifest)
@@ -353,6 +371,13 @@ class BoundedReader:
             now = _now_ms(self.clock)
             require(now < head["expires_ms"], "head_expired")
             require(now < head["attest_expires_ms"], "attestation_expired")
+            # An attestation can never postdate the head that carries it, nor
+            # this reader's clock: either means a clock stepped backwards.
+            require(
+                head["attested_ms"] <= head["issued_ms"]
+                and 0 <= now - head["attested_ms"],
+                "attestation_clock_regressed",
+            )
             require(
                 0 <= now - head["observed_ms"] <= self.limits.max_lag_ms,
                 "source_lag_limit",

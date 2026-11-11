@@ -666,7 +666,7 @@ class PostgresWorker:
     def _block(self, reason: str) -> None:
         """Record a safety block; a lost lease must not mask the cause."""
         try:
-            self.publisher.authority.block(self.publisher.lease, reason)
+            self.publisher.block(reason)
         except ProductionError:
             # Only the current owner may block. A fenced-out worker raises
             # the original refusal; the new owner re-verifies the source.

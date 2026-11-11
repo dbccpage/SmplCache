@@ -43,7 +43,7 @@ from smplcache.production_runtime import Binding, RuntimeCatalog
 
 
 @contextmanager
-def native(*, cluster=False, limits=Limits(), prepare=None):
+def native(*, cluster=False, limits=Limits(), prepare=None, bootstrap=True):
     if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
         pytest.skip("Explicit production native services are not enabled")
     import psycopg
@@ -122,7 +122,8 @@ def native(*, cluster=False, limits=Limits(), prepare=None):
     started = time.monotonic()
     stack: dict = {}
     try:
-        worker.bootstrap()
+        if bootstrap:
+            worker.bootstrap()
         stack = {
             "schema": schema,
             "slot": slot,
@@ -599,7 +600,7 @@ def _source_activity(conn):
 HEAD_TEST_POLICY = HeadPolicy(head_ttl_ms=9_000, attest_ttl_ms=9_000)
 
 
-def bounded(stack, grants=None, policy=HEAD_TEST_POLICY):
+def bounded(stack, grants=None, policy=HEAD_TEST_POLICY, *, recover=True):
     """Switch the stack's worker to signed heads; return (mirror, reader)."""
     import redis
 
@@ -618,8 +619,9 @@ def bounded(stack, grants=None, policy=HEAD_TEST_POLICY):
         policy=policy,
     )
     stack["publisher"].mirror = mirror
-    stack["publisher"].recover()
-    assert mirror.last_withdrawal == ""
+    if recover:
+        stack["publisher"].recover()
+        assert mirror.last_withdrawal == ""
     # A separate client, as an application reader host would hold.
     if isinstance(stack["client"], redis.RedisCluster):
         client = redis.RedisCluster(host="127.0.0.1", port=7000, socket_timeout=3)
@@ -979,6 +981,37 @@ def test_production_bounded_revocation_within_bound(kind):
             if kind == "inherited":
                 conn.execute(f'DROP OWNED BY "{group}"')
                 conn.execute(f'DROP ROLE "{group}"')
+
+
+def test_production_bounded_bootstrap_signs_its_own_head():
+    """RD-2A: bootstrap through SignedMirror must not refuse its own slot."""
+    with native(bootstrap=False) as s:
+        mirror, reader = bounded(s, recover=False)
+        s["worker"].bootstrap()
+        assert mirror.last_withdrawal == "", mirror.last_withdrawal
+        result = reader.read("tenant-1", grant(s, 1, ttl_seconds=300))
+        assert result.hit, result.reason
+        assert result.value == {(): Decimal(10)} and result.generation == 1
+
+
+@pytest.mark.parametrize("operation", ["truncate", "schema_change"])
+def test_production_bounded_block_withdraws_head_at_once(operation):
+    """RD-2B: a durable block stops bounded hits now, not head_ttl_ms later."""
+    with native() as s:
+        mirror, reader = bounded(s)
+        token = grant(s, 1, ttl_seconds=300)
+        assert reader.read("tenant-1", token).hit
+        table = f'"{s["schema"]}".items'
+        if operation == "truncate":
+            s["conn"].execute(f"TRUNCATE {table}")
+        else:
+            s["conn"].execute(f"ALTER TABLE {table} ADD COLUMN extra INTEGER")
+        with pytest.raises(ProductionError):
+            s["worker"].poll()
+        assert s["authority"].view()[0]["status"] == "blocked"
+        result = reader.read("tenant-1", token)
+        assert not result.hit and result.reason == "head_miss", result.reason
+        assert s["client"].get(mirror.prefix + "current") is None
 
 
 def test_production_bounded_worker_failure_stops_hits():

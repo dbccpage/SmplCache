@@ -519,3 +519,24 @@ def test_ack_failure_after_commit_is_post_commit(tmp_path):
     with pytest.raises(PostCommitError, match="source_offset_gap"):
         s.publisher.publish(acknowledge=refuse, **next_generation())
     assert s.authority.view()[0]["status"] == "ready"
+
+
+def test_publisher_block_withdraws_the_redis_copy(tmp_path):
+    s = _strict_stack(tmp_path)
+    assert s.reader.read("a", s.grant).hit
+    s.publisher.block("source_schema_changed")
+    doc = s.authority.view()[0]
+    assert doc["status"] == "blocked" and doc["reason"] == "source_schema_changed"
+    assert s.mirror.client.get(s.mirror.prefix + "current") is None
+    assert s.reader.read("a", s.grant).reason == "source_not_ready"
+
+
+def test_publisher_block_survives_redis_failure(tmp_path):
+    s = _strict_stack(tmp_path)
+
+    def down(*_):
+        raise ConnectionError("redis down")
+
+    s.publisher.mirror.client.delete = down
+    s.publisher.block("source_schema_changed")
+    assert s.authority.view()[0]["status"] == "blocked"

@@ -199,6 +199,11 @@ class SignedMirror(RedisMirror):
         self.last_withdrawal = reason
         self.client.delete(self.keys.head)
 
+    def withdraw_all(self, reason: str) -> None:
+        # Head first: without it no record can be served.
+        self.withdraw(reason)
+        super().withdraw_all(reason)
+
     def _subjects(self, manifest: dict[str, Any], now: int) -> tuple[int, Any]:
         cached = self._attested
         if cached is None or now - cached[0] >= self.policy.attest_ttl_ms // 3:

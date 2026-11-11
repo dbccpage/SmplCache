@@ -1741,7 +1741,9 @@ def detect_fd_redundant_group_cols(
 
 
 def _comparable_extremum_val(raw_val: Any) -> Decimal | str | int:
-    if isinstance(raw_val, bool) or isinstance(raw_val, float):
+    if isinstance(raw_val, float):
+        raise FloatNotExact("Boolean and float extremum values are unsupported")
+    if isinstance(raw_val, bool):
         raise TypeError("Boolean and float extremum values are unsupported")
     if isinstance(raw_val, Decimal):
         if not raw_val.is_finite():

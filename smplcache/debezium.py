@@ -860,6 +860,13 @@ _CacheT = TypeVar(
 InvalidateCallback = Callable[[], Any]
 
 
+def _checkpoint_uncacheable_reason(cache_state: Mapping[str, Any]) -> str | None:
+    reason = cache_state.get("uncacheable_reason")
+    if reason is not None and type(reason) is not str:
+        raise ValueError("checkpoint uncacheable reason invalid")
+    return reason
+
+
 def _serialize_aggregate_cache(c: AggregateCache) -> dict[str, Any]:
     from smplcache.store_adapter import _encode_typed_item, _serialize_cache_values
 
@@ -877,6 +884,9 @@ def _serialize_aggregate_cache(c: AggregateCache) -> dict[str, Any]:
         ],
         "_from_rows": bool(c._from_rows),
     }
+    if c.uncacheable_reason is not None:
+        # Restored with the empty state, so a refused query stays refused.
+        result["uncacheable_reason"] = c.uncacheable_reason
     if c._feature_identity is not None:
         result["feature_identity"] = c._feature_identity
         result["distinct_refcounts"] = [
@@ -1353,6 +1363,9 @@ class WalStreamProcessor:
                     }
                 if "_from_rows" in cache_state:
                     target_cache._from_rows = bool(cache_state["_from_rows"])
+                target_cache.uncacheable_reason = _checkpoint_uncacheable_reason(
+                    cache_state
+                )
                 if feature_identity is not None:
                     from smplcache.stateful_spec import exact_value_key
 
@@ -1541,6 +1554,9 @@ class WalStreamProcessor:
                         }
                     if "_from_rows" in c_st:
                         inner_cache._from_rows = bool(c_st["_from_rows"])
+                    inner_cache.uncacheable_reason = _checkpoint_uncacheable_reason(
+                        c_st
+                    )
                 if "aux_state" in cache_state:
                     inner_aux = target_cache.aux_state
                     a_st = cache_state["aux_state"]

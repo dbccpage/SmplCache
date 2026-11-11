@@ -32,6 +32,18 @@ class ProductionError(RuntimeError):
     """The production boundary cannot establish safe publication or service."""
 
 
+class PostCommitError(ProductionError):
+    """The authority committed this generation; a later step did not finish.
+
+    Raised by :meth:`Publisher.publish` when the Redis mirror write or the
+    source acknowledgement fails after ``Authority.publish`` returned. The
+    durable state is valid and complete, so the namespace stays ``ready``:
+    :meth:`Publisher.recover` (or the next replayed poll) repopulates the
+    mirror and acknowledges the committed offset. The message is the
+    underlying refusal reason.
+    """
+
+
 def require(condition: Any, reason: str) -> None:
     if not condition:
         raise ProductionError(reason)
@@ -1115,12 +1127,20 @@ class Publisher:
         doc = self.authority.last_committed
         if doc is None:
             doc, _ = self.authority.view()
-        # A replay of an old transaction must not overwrite the current output.
-        self.mirror.put(doc["manifest"])
-        self.fault("after_mirror")
-        self.fault("before_ack")
-        acknowledge(receipt["offset"])
-        self.fault("after_ack")
+        try:
+            # A replay of an old transaction must not overwrite the current output.
+            self.mirror.put(doc["manifest"])
+            self.fault("after_mirror")
+            self.fault("before_ack")
+            acknowledge(receipt["offset"])
+            self.fault("after_ack")
+        except PostCommitError:
+            raise
+        except ProductionError as exc:
+            # The generation is durable; only its disposable copy or the
+            # source acknowledgement is missing. Never report that as a
+            # safety refusal that would block a valid namespace.
+            raise PostCommitError(str(exc)) from exc
         return receipt
 
     def recover(self) -> dict[str, Any]:

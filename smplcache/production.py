@@ -10,7 +10,7 @@ must use a fenced, durable database primary; SQLite is the local reference backe
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 import hashlib
@@ -18,6 +18,7 @@ import hmac
 import json
 import re
 import sqlite3
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -266,6 +267,7 @@ class Authority:
         *,
         postgres: bool = False,
         limits: Limits = Limits(),
+        persistent: bool = False,
     ) -> None:
         require(
             type(namespace) is str and 0 < len(namespace) <= 256, "invalid_namespace"
@@ -276,6 +278,10 @@ class Authority:
             postgres,
             limits,
         )
+        self.persistent = persistent
+        self._session: Any = None
+        self._guard = threading.RLock()
+        self.last_committed: dict[str, Any] | None = None
         self.marker = "%s" if postgres else "?"
         with self._connection() as conn:
             if postgres:
@@ -304,49 +310,99 @@ class Authority:
 
         return cls(connect, namespace, limits=limits)
 
-    @contextmanager
-    def _connection(self) -> Iterator[Any]:
+    def _open(self) -> Any:
         conn = self.connect()
-        origin_selected = False
-        try:
-            if self.postgres:
-                # PostgreSQL 16 permits one active session per replication
-                # origin. Serialize control sessions per database before setup;
-                # the session lock survives commits and is released on close.
+        if self.postgres:
+            try:
                 conn.execute("SET search_path = pg_catalog, public")
                 conn.execute("SET statement_timeout = '5s'")
                 conn.execute("SET lock_timeout = '5s'")
-                conn.execute("SELECT pg_advisory_lock(734981206)")
-                origin = conn.execute(
-                    "SELECT 'smplcache_control_v1_' || oid::text FROM pg_database WHERE datname=current_database()"
-                ).fetchone()[0]
-                exists = conn.execute(
-                    "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
-                ).fetchone()
-                if exists:
-                    conn.execute(
-                        "SELECT pg_replication_origin_session_setup(%s)", (origin,)
-                    )
-                    origin_selected = True
                 conn.commit()
-            yield conn
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            try:
-                if origin_selected:
-                    conn.rollback()
-                    conn.execute("SELECT pg_replication_origin_session_reset()")
-                    conn.commit()
-            finally:
+            except BaseException:
                 conn.close()
+                raise
+        return conn
+
+    def close(self) -> None:
+        """Close a persistent control session (no effect otherwise)."""
+        with self._guard:
+            if self._session is not None:
+                try:
+                    self._session.close()
+                finally:
+                    self._session = None
+
+    @contextmanager
+    def _connection(self, write: bool = True) -> Iterator[Any]:
+        """Yield a control connection; writes run inside the replication origin.
+
+        PostgreSQL 16 permits one active session per replication origin, so
+        origin setup is serialized by a session advisory lock that is held only
+        for the duration of one write and released afterwards. With
+        ``persistent=True`` (one worker process), the same connection is reused
+        across calls; any non-refusal failure discards it.
+        """
+        # Only a shared persistent session needs in-process serialization;
+        # independent connections keep concurrent reads concurrent.
+        with self._guard if self.persistent else nullcontext():
+            if self.persistent:
+                if self._session is None:
+                    self._session = self._open()
+                conn = self._session
+            else:
+                conn = self._open()
+            origin_selected = locked = False
+            healthy = True
+            try:
+                if self.postgres and write:
+                    conn.execute("SELECT pg_advisory_lock(734981206)")
+                    locked = True
+                    origin = conn.execute(
+                        "SELECT 'smplcache_control_v1_' || oid::text FROM pg_database WHERE datname=current_database()"
+                    ).fetchone()[0]
+                    exists = conn.execute(
+                        "SELECT 1 FROM pg_replication_origin WHERE roname=%s",
+                        (origin,),
+                    ).fetchone()
+                    if exists:
+                        conn.execute(
+                            "SELECT pg_replication_origin_session_setup(%s)", (origin,)
+                        )
+                        origin_selected = True
+                    conn.commit()
+                yield conn
+            except BaseException as exc:
+                healthy = isinstance(exc, ProductionError)
+                try:
+                    conn.rollback()
+                except Exception:
+                    healthy = False
+                raise
+            finally:
+                try:
+                    if origin_selected or locked:
+                        conn.rollback()
+                        if origin_selected:
+                            conn.execute("SELECT pg_replication_origin_session_reset()")
+                        if locked:
+                            conn.execute("SELECT pg_advisory_unlock(734981206)")
+                        conn.commit()
+                except Exception:
+                    healthy = False
+                    raise
+                finally:
+                    if not self.persistent or not healthy:
+                        try:
+                            conn.close()
+                        finally:
+                            if self.persistent:
+                                self._session = None
 
     @contextmanager
     def _locked(
-        self, identity: Identity | None = None
+        self, identity: Identity | None = None, *, write: bool = True
     ) -> Iterator[tuple[dict[str, Any], int]]:
-        with self._connection() as conn:
+        with self._connection(write) as conn:
             conn.execute("BEGIN" if self.postgres else "BEGIN IMMEDIATE")
             if self.postgres:
                 conn.execute("SET LOCAL synchronous_commit = 'on'")
@@ -380,7 +436,7 @@ class Authority:
                     f"INSERT INTO smplcache_control(namespace, document) VALUES ({self.marker}, {self.marker}) ON CONFLICT(namespace) DO NOTHING",
                     (self.namespace, encode(initial, self.limits)),
                 )
-            suffix = " FOR UPDATE" if self.postgres else ""
+            suffix = " FOR UPDATE" if self.postgres and write else ""
             row = conn.execute(
                 f"SELECT document FROM smplcache_control WHERE namespace = {self.marker}{suffix}",
                 (self.namespace,),
@@ -455,6 +511,7 @@ class Authority:
             before = encode(doc, self.limits)
             yield doc, now
             after = encode(doc, self.limits)
+            require(write or before == after, "read_only_authority_mutated")
             if before != after:
                 conn.execute(
                     f"UPDATE smplcache_control SET document = {self.marker} WHERE namespace = {self.marker}",
@@ -491,7 +548,14 @@ class Authority:
             doc["expires"] = 0
 
     def view(self) -> tuple[dict[str, Any], int]:
-        with self._locked() as (doc, now):
+        """Read the committed document without a row lock or replication origin.
+
+        Read-only views never write, so they need neither the origin session
+        (which only filters this cache's own writes from its change feed) nor
+        the advisory lock that serializes origin setup. A view linearizes at
+        its committed-snapshot read.
+        """
+        with self._locked(write=False) as (doc, now):
             return doc, now
 
     def block(self, lease: Lease, reason: str) -> None:
@@ -596,6 +660,7 @@ class Authority:
                         old["payload_hash"] == payload_hash and old["offset"] == offset,
                         "conflicting_replay",
                     )
+                    self.last_committed = doc
                     return {"duplicate": True, **old}
             require(doc["generation"] == expected_generation, "generation_conflict")
             current = doc["manifest"]
@@ -648,6 +713,9 @@ class Authority:
                 reason="",
             )
             doc["history"] = (doc["history"] + [receipt])[-self.limits.receipt_window :]
+            # Read only by the caller after this call returns normally, i.e.
+            # after the enclosing transaction has committed.
+            self.last_committed = doc
             return {"duplicate": False, **receipt}
 
     def incident(self) -> dict[str, Any]:
@@ -930,7 +998,11 @@ class Publisher:
         self.fault("before_commit")
         receipt = self.authority.publish(self.lease, self.identity, **generation)
         self.fault("after_commit")
-        doc, _ = self.authority.view()
+        # The document this publish just committed (or, for a retained replay,
+        # the current one it read under the row lock): no second read needed.
+        doc = self.authority.last_committed
+        if doc is None:
+            doc, _ = self.authority.view()
         # A replay of an old transaction must not overwrite the current output.
         self.mirror.put(doc["manifest"])
         self.fault("after_mirror")

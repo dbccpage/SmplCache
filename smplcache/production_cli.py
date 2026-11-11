@@ -105,7 +105,11 @@ def prepare(
         )
     catalog = RuntimeCatalog(bindings)
     dsn = os.environ[config["postgres_dsn_env"]]
-    source = PostgresSource(dsn, config["slot"], catalog.relations, limits=limits)
+    # This process is the single worker: reuse one source session and one
+    # control session instead of reconnecting for every call.
+    source = PostgresSource(
+        dsn, config["slot"], catalog.relations, limits=limits, persistent=True
+    )
     incarnation, schema = source.inspect()
     identity = Identity(
         config["source_id"],
@@ -116,7 +120,7 @@ def prepare(
         config["policy_version"],
         binary_fingerprint(),
     )
-    authority = source.authority(config["namespace"])
+    authority = source.authority(config["namespace"], persistent=True)
     url = os.environ[config["redis_url_env"]]
     client = (
         redis.RedisCluster.from_url(url, socket_timeout=5)
@@ -135,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     mirror = None
     lease = None
     authority = None
+    source: PostgresSource | None = None
     try:
         source, catalog, identity, authority, mirror = prepare(
             configuration(args.config)
@@ -174,6 +179,10 @@ def main(argv: list[str] | None = None) -> int:
                 pass  # An expired/replaced fence cannot release another owner.
         if mirror is not None:
             mirror.client.close()
+        if authority is not None:
+            authority.close()
+        if source is not None:
+            source.close()
 
 
 if __name__ == "__main__":

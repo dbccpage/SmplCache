@@ -98,10 +98,16 @@ def native(*, cluster=False, limits=Limits(), prepare=None):
         binary_fingerprint(),
     )
     authority = source.authority(namespace)
-    lease = authority.acquire(identity, "native-owner", 300_000)
+    # The worker runs as the production CLI does: one persistent source session
+    # and one persistent control session. Readers keep independent connections.
+    worker_source = PostgresSource(
+        dsn, slot, catalog.relations, limits=limits, persistent=True
+    )
+    worker_authority = worker_source.authority(namespace, persistent=True)
+    lease = worker_authority.acquire(identity, "native-owner", 300_000)
     mirror = RedisMirror(client, namespace, limits=limits)
-    publisher = Publisher(authority, identity, lease, mirror)
-    worker = PostgresWorker(source, catalog, publisher)
+    publisher = Publisher(worker_authority, identity, lease, mirror)
+    worker = PostgresWorker(worker_source, catalog, publisher)
     tokens = TokenAuthority(b"native-test-key-only" * 2, namespace)
     subject = conn.execute("SELECT current_user").fetchone()[0]
     grants = {subject: frozenset(c.digest for c in contexts)}
@@ -138,6 +144,8 @@ def native(*, cluster=False, limits=Limits(), prepare=None):
     finally:
         for release in stack.get("cleanup", []):
             release()
+        worker_authority.close()
+        worker_source.close()
         try:
             incident = authority.incident()
             incident["test_duration_ms"] = int((time.monotonic() - started) * 1000)
@@ -657,7 +665,8 @@ def test_production_worker_phase_profile_under_backlog():
 
             setattr(owner, name, wrapper)
 
-        source, authority = s["source"], s["authority"]
+        # Instrument the objects the worker actually uses.
+        source, authority = s["worker"].source, s["publisher"].authority
         publisher, catalog = s["publisher"], s["catalog"]
         for owner, name, label in (
             (source, "peek", "source.peek"),

@@ -320,19 +320,24 @@ def test_a_non_numeric_stored_decimal_is_refused_by_name():
 
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("column", ["amount", "unit-price"])
+@pytest.mark.parametrize("text", ["abc", "true", "1_000", " 1 ", "1e5", "NaN"])
 def test_text_in_a_seeded_decimal_column_is_refused_not_invalid_operation(
-    backend, column
+    backend, column, text
 ):
-    # Seeded as text, then a boolean and a Decimal written: the column is
-    # marked decimal and holds 'true' (DuckDB VARCHAR).
+    # Seeded as text, then a Decimal written: the column is marked decimal
+    # and holds the text on both backends (SQLite keeps text that is not a
+    # well-formed number, and '1e5' is not how the adapter writes 100000).
     sub = ColdRebuildSubstrate(backend=backend)
     try:
-        sub.create_and_seed_table("t", [{"id": 0, column: "7", "tag": "x"}])
-        for key, value in ((1, True), (2, Decimal(0))):
-            sub.apply_write_event(
-                WriteEvent("t", new={"id": key, column: value, "tag": "y"}),
-                pk_col="id",
-            )
+        sub.create_and_seed_table("t", [{"id": 0, column: text, "tag": "x"}])
+        sub.apply_write_event(
+            WriteEvent("t", new={"id": 1, column: Decimal("2.5"), "tag": "y"}),
+            pk_col="id",
+        )
+        assert column in sub._table_decimal_cols["t"]
+        stored_name = column.replace("-", "_")  # the stored spelling
+        stored = sub.conn.execute(f"SELECT {stored_name} FROM t WHERE id = 0")
+        assert stored.fetchone()[0] == text
         calls = {
             "fetch": lambda: sub.fetch_table_rows("t"),
             "oracle": lambda: sub.oracle_tables_provider(["t"])(),
@@ -343,18 +348,28 @@ def test_text_in_a_seeded_decimal_column_is_refused_not_invalid_operation(
                     )
                 ).values
             ),
-            "group-by": lambda: sub.query_group_state(
-                QueryShape(relation="t", agg_fn="count", group_cols=(column,))
+            # The group keys of the extremum SQL path.
+            "max group": lambda: dict(
+                sub.rebuild_extremum_cache(
+                    SortedMultisetExtremumCache(
+                        QueryShape(
+                            relation="t",
+                            agg_fn="max",
+                            agg_col="id",
+                            group_cols=(column,),
+                        )
+                    )
+                ).values
             ),
         }
         for name, call in calls.items():
-            outcome = _outcome(call)
-            if backend == "duckdb":
-                # 'true' is stored as text in the decimal-marked column.
-                assert outcome == ("refused", "invalid_evidence_type"), name
-            else:
-                # SQLite stores the boolean as 1: the values are numbers.
-                assert outcome[0] == "ok" or outcome[1] == "invalid_evidence_type"
+            assert _outcome(call) == ("refused", "invalid_evidence_type"), name
+        # The observed kinds refuse the group-by first.
+        assert _outcome(
+            lambda: sub.query_group_state(
+                QueryShape(relation="t", agg_fn="count", group_cols=(column,))
+            )
+        ) == ("refused", "incompatible_source_types")
     finally:
         sub.close()
 

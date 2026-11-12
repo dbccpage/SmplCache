@@ -127,7 +127,10 @@ class FloatKey:
 
 def _to_decimal(val: Any) -> Decimal:
     if isinstance(val, bool):
-        raise TypeError("Boolean is not a valid numeric aggregate value")
+        raise SourceTypeRefused(
+            "Boolean is not a valid numeric aggregate value (invalid_evidence_type)",
+            reason="invalid_evidence_type",
+        )
     if isinstance(val, Decimal):
         if val.is_nan() or val.is_infinite():
             raise ValueError("NaN or infinite Decimal is not supported")
@@ -138,7 +141,12 @@ def _to_decimal(val: Any) -> Decimal:
         return Decimal(val)
     if isinstance(val, float):
         raise FloatNotExact("Float has no exact Decimal (float_not_exact)")
-    raise TypeError(f"Expected numeric value, got {type(val).__name__}")
+    # Text (or anything else) is not a number the exact fold may parse: a
+    # named refusal, still a TypeError for the callers that catch one.
+    raise SourceTypeRefused(
+        f"Expected numeric value, got {type(val).__name__} (invalid_evidence_type)",
+        reason="invalid_evidence_type",
+    )
 
 
 def _decimal_add(left: Decimal, right: Decimal) -> Decimal:

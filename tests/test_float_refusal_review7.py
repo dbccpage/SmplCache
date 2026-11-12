@@ -28,6 +28,7 @@ from smplcache import (
     SourceTypeRefused,
     WriteEvent,
     parse_join_sql,
+    parse_sql,
 )
 from smplcache.smplcache import DecisionKind
 from smplcache.substrate import HAS_DUCKDB, ColdRebuildSubstrate, _stored_decimal
@@ -560,3 +561,60 @@ def test_extremum_over_numbers_text_and_a_float_is_refused_as_a_float():
     with pytest.raises(SourceTypeRefused) as raised:
         sub.rebuild_extremum_cache(SortedMultisetExtremumCache(shape))
     assert raised.value.reason == "float_not_exact"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_pool_reads_the_primary_key_too(backend):
+    # The pool keys its rows by the primary key: text in a decimal-marked
+    # id column is refused although no shape names the column.
+    sub = ColdRebuildSubstrate(backend=backend)
+    sub.create_and_seed_table("c", [{"id": "a", "tier": "g"}])
+    sub.create_and_seed_table("t", [{"id": "seven", "tag": "a"}])
+    sub.apply_write_event(
+        WriteEvent("t", new={"id": Decimal(2), "tag": "a"}), pk_col="id"
+    )
+    assert "id" in sub._table_decimal_cols["t"]
+    pool = _pool(("tc", JC))
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.rebuild_shared_join_pool(pool)
+    assert raised.value.reason == "invalid_evidence_type"
+    assert _state(pool) == {"tc": ({}, "invalid_evidence_type", True)}
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_partial_pool_rebuild_refuses_the_text_sum_and_rebuilds_the_sibling(backend):
+    sub = ColdRebuildSubstrate(backend=backend)
+    sub.create_and_seed_table("c", [{"id": "a", "tier": "g"}])
+    sub.create_and_seed_table("t", [{"id": 1, "tag": "a", "amount": Decimal(5)}])
+    pool = _pool(("sum", JA), ("cnt", JC))
+    sub.rebuild_shared_join_pool(pool)
+    sub.apply_write_event(
+        WriteEvent("t", new={"id": 2, "tag": "a", "amount": "x7"}), pk_col="id"
+    )
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.rebuild_shared_join_pool(pool, shape_names=["sum", "cnt"])
+    assert raised.value.reason == "invalid_evidence_type"
+    assert _state(pool) == {
+        "sum": ({}, "invalid_evidence_type", True),
+        "cnt": ({"g": Decimal(2)}, None, False),
+    }
+
+
+@pytest.mark.parametrize(
+    "values, reason",
+    [
+        ("(1, 5), (2, 'a')", "incompatible_source_types"),
+        ("(1, 5), (2, 'a'), (3, 1.5)", "float_not_exact"),
+    ],
+)
+def test_extremum_rows_path_over_numbers_and_text_is_a_named_refusal(values, reason):
+    # A predicate on a column with no observed kinds takes the rows path.
+    sub = ColdRebuildSubstrate()
+    sub.conn.execute("CREATE TABLE x (id, g)")
+    sub.conn.execute(f"INSERT INTO x VALUES {values}")
+    sub.conn.commit()
+    shape = parse_sql("SELECT MAX(g) FROM x WHERE id > 0").shape
+    assert not sub._sql_predicate_safe(shape)
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.rebuild_extremum_cache(SortedMultisetExtremumCache(shape))
+    assert raised.value.reason == reason

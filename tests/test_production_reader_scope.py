@@ -1100,6 +1100,18 @@ def test_production_cli_incident_exits_zero_on_undecodable_authority(
 # --- Owner review: the whole document schema, and a bounded incident read --
 
 
+BLOB_IO_CASES = [
+    pytest.param(
+        True,
+        marks=pytest.mark.skipif(
+            not hasattr(sqlite3.Connection, "blobopen"),
+            reason="Incremental BLOB reads require Python 3.11+",
+        ),
+    ),
+    False,  # The bounded SQL fallback runs on every supported Python.
+]
+
+
 class _CountingConnection:
     """A SQLite connection that records the size of every value it returns.
 
@@ -1303,7 +1315,7 @@ def test_incident_backstop_turns_an_interpretation_fault_into_unreadable(
     assert "SECRET" not in json.dumps(bundle)
 
 
-@pytest.mark.parametrize("blob_io", [True, False])
+@pytest.mark.parametrize("blob_io", BLOB_IO_CASES)
 def test_incident_never_materializes_an_oversized_document(tmp_path, blob_io):
     from smplcache.production import INCIDENT_DOCUMENT_CAP
 
@@ -1482,7 +1494,7 @@ def test_incident_reads_a_document_of_exactly_the_cap(tmp_path, delta):
     assert bundle["document_sha256"] == hashlib.sha256(stored.encode()).hexdigest()
 
 
-@pytest.mark.parametrize("blob_io", [True, False])
+@pytest.mark.parametrize("blob_io", BLOB_IO_CASES)
 @pytest.mark.parametrize("extra", [0, 1, 2])
 def test_incident_hashes_every_byte_of_a_chunked_document(
     tmp_path, monkeypatch, blob_io, extra

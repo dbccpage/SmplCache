@@ -61,6 +61,9 @@ def _fake_cli(monkeypatch, sql):
             events.append("authority")
             return Authority()
 
+        def backend_start_visible(self):
+            return True
+
         def close(self):
             pass
 
@@ -133,6 +136,7 @@ def test_check_still_reports_a_valid_catalog(monkeypatch, capsys):
     assert production_cli.main(["check", "--config", "unused.json"]) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["identity"]["schema"] == "schema-digest"
+    assert printed["dsn_role_sees_all_backend_start"] is True
 
 
 def test_prepare_validates_the_final_catalog(monkeypatch):

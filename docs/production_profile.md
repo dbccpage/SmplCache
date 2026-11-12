@@ -194,8 +194,65 @@ subject, context digest, revocation epoch, expiry and minimum source offset.
 Tokens are not arbitrary JWTs or caller-supplied `ReadContext` objects.
 
 `PostgresSource.authorizer()` additionally checks the current native SELECT
-privileges, source/slot health and catalog on **every read**. Its role-to-context
-grant map is trusted server configuration. Native privilege revocation, an
+privileges, source/slot health and catalog on **every read**. Privileges are
+checked on the relations of the catalog bindings that carry the grant's context;
+a context no binding carries is denied. The catalog passed to `authorizer()` or
+`attestation()` must be the one the identity was built from, or construction is
+refused with `authorization_catalog_mismatch`. The reader passes the authorizer
+the one authority view it is certifying against, as a required third argument.
+`Reader` reads the authorizer's signature once, at construction: a callable
+with three or more *required* positional parameters is called with
+`(subject, context, view)`; anything else (two parameters, an optional third
+parameter, a bare `*args`, no readable signature) is called with
+`(subject, context)`. A wrapper that drops the view of an authorizer that
+requires it makes every read refuse with `authorizer_protocol_mismatch`, not
+`backend_unavailable`. The protocol is synchronous and only the value `True`
+allows a read: `False` is `authorization_denied`, and any other result
+(`"False"`, `1`, `None`, a coroutine or any other object) is
+`authorizer_protocol_mismatch`. An `async def` authorizer, or one whose
+`functools.wraps`/`partial` chain or `__call__` is a coroutine function, is
+refused when the `Reader` is constructed.
+An active slot refuses the read unless its backend is the one the live lease
+recorded. Each time the worker opens its persistent source session it claims
+it: it draws a random nonce, takes the exclusive session advisory lock
+`pg_try_advisory_lock(OWNER_LOCK_CLASS, hash(slot, nonce))`, and writes the
+session's backend (`pg_backend_pid()`, `backend_start` in microseconds, role
+oid) and the nonce into the authority document under its lease. This is one
+control write per source session, never one per read; a reconnect is a new
+backend and is claimed and recorded again, and a new lease starts with no
+recorded backend. The reader requires, in the same statement that reads the
+slot, that the slot's `active_pid` is the recorded pid, that its role and
+`backend_start` are the recorded ones, and that it holds the lock of the
+recorded nonce. The two-`int4` form (`objsubid = 2`) cannot collide with the
+`bigint` control locks. Session names in `pg_stat_activity` are not trusted.
+
+The lock key by itself is not a secret and not a proof: it is visible in
+`pg_locks` while held, and once the owner's session is gone (a crash, an OOM
+kill, a dropped connection) any role can take it while the lease is still
+live. Such a backend is not the recorded one, so it is refused as
+`source_slot_competing_consumer`; the start time also rules out a later
+backend reusing the recorded pid. PostgreSQL hides `backend_start` of other
+roles' sessions from a role without `pg_read_all_stats`, so a reader role
+that cannot see it refuses the owner's backend with
+`source_owner_backend_unverifiable`; grant the reader's role
+`pg_read_all_stats` (or `pg_monitor`). Measured natively, strict reads by a
+reader role without it while the worker polls continuously: 1 of 126 reads
+(0.8%) refused as unverifiable when idle, 7 of 58 (12%) under 50 writes/s;
+with the grant, and for a superuser, none. PostgreSQL also shows
+`backend_start` to the worker's own role and to roles that inherit it, so a
+reader running as the worker's role needs no grant. `production_cli check`
+reports `dsn_role_sees_all_backend_start` (`true`, `false` or `unknown`) for
+the role of the DSN `check` runs with, which is the worker's, not a separate
+reader role: `true` means superuser or `pg_read_all_stats`; `false` means
+neither, and a reader of that role may still see the worker's sessions if it
+is the worker's role or inherits it. To check a reader role, run `check` with
+the reader's DSN. `PostgresSource.authorizer()` logs one WARNING at setup,
+never per read, when its role is neither a superuser nor has
+`pg_read_all_stats`, saying that the start time may be hidden from it. Because every claim uses a fresh nonce,
+squatting an earlier claim's key cannot stop a reconnect. A worker that loses
+three draws in a row stops with `source_owner_lock_unavailable`; treat a
+repeated `source_owner_lock_unavailable` as a security event. The authorizer's
+role-to-context grant map is trusted server configuration. Native privilege revocation, an
 explicit durable policy revocation, foreign context, or expired grant prevents a
 cache hit. A read-your-writes offset beyond the published source offset causes an
 origin read. Without a minimum offset, reads use the declared bounded-lag
@@ -309,8 +366,8 @@ never give clients the worker credential or the token signing key. Keep worker
 and reader packages at the same binary fingerprint.
 
 Applications construct `Reader(authority, identity, tokens, mirror,
-source.authorizer(identity, trusted_role_context_grants, authority))`. Only the
-trusted authenticated login boundary calls `tokens.issue(...)` with the validated
+source.authorizer(identity, trusted_role_context_grants, authority, catalog))`.
+Only the trusted authenticated login boundary calls `tokens.issue(...)` with the validated
 subject, registered context digest, current policy epoch and required minimum
 LSN. On `reader.read(key, grant).hit == False`, execute the original parameterized
 query under that user's origin authorization. The worker does not expose an
@@ -359,6 +416,29 @@ seconds, avoiding a publication loop on the worker's own control writes.
 
 `Authority.incident()` emits bounded identity hashes, counters, status, reason,
 lag, lease state and encoded size without source rows, user claims or credentials.
+Every control read validates the whole stored document: the complete identity
+(its fields, their types and lengths, and the pinned codec), the manifest
+(every field a reader, worker or signed head dereferences, including each
+output's `context`/`valid`/`value`), every receipt and the recorded source
+backend. A document that fails is a `ControlDocumentError`, and `incident()`
+then returns a redacted `unreadable` bundle: an error code, the SHA-256 and
+the byte length of the stored bytes, never its contents. As a backstop, a
+`KeyError`, `TypeError`, `IndexError` or `ValueError` raised while interpreting
+a document is reported the same way, by exception class name only. Operational
+refusals (a replica, a failover, a non-durable server) still raise. A control
+read never fetches a document over `Limits.max_bytes` (it is refused as
+`state_bytes_limit`), and `incident()` never fetches one over
+`INCIDENT_DOCUMENT_CAP` (2) times `Limits.max_bytes`; the bundle says
+`oversized: true`. On PostgreSQL the server computes its SHA-256 and length,
+and nothing over the cap crosses the wire. On SQLite (a test and fault-injection
+store, not the production control store) it is hashed by incremental BLOB I/O
+in bounded chunks; on a driver without `blobopen` (before Python 3.11) by
+`substr` chunks, which bound only what Python receives, since SQLite loads the
+value for each one. A BLOB stored in the SQLite TEXT column is
+`invalid_state_text`. The document format gained an optional `holder` (the
+recorded owner backend): a release before it reads such a document as
+`invalid_authority_schema` and fails closed. A version change needs a new
+namespace anyway, because the identity includes the binary fingerprint.
 Native CI retains JUnit results, these incident records, installed dependencies,
 container digests and the checked commit in `production-native-results`.
 

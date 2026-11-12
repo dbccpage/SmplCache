@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 from typing import Any, Callable, Iterator, Mapping
@@ -24,6 +25,7 @@ from smplcache.debezium import parse_postgres_lsn
 from smplcache.production import (
     Authority,
     Identity,
+    Lease,
     Limits,
     PostCommitError,
     ProductionError,
@@ -87,6 +89,49 @@ DEFAULT_MAX_SLOT_LAG_BYTES = 1 << 30
 _log = logging.getLogger(__name__)
 
 
+def _context_scopes(catalog: RuntimeCatalog) -> dict[str, frozenset[str]]:
+    """Context digest -> the relations of the bindings that carry it."""
+    scopes: dict[str, frozenset[str]] = {}
+    for binding in catalog.bindings:
+        digest_ = binding.context.digest
+        scopes[digest_] = scopes.get(digest_, frozenset()) | frozenset(
+            binding.relations
+        )
+    return scopes
+
+
+BACKEND_START_HIDDEN_WARNING = (
+    "this PostgreSQL role is neither a superuser nor has pg_read_all_stats,"
+    " so backend_start of the worker's session may be hidden from it (it is"
+    " shown only to the worker's own role and roles that inherit it): strict"
+    " reads may then refuse with source_owner_backend_unverifiable while the"
+    " worker peeks the slot; GRANT pg_read_all_stats (or pg_monitor) to it"
+)
+
+
+# Advisory-lock key space of the owner lock. It is the two-``int4`` form,
+# ``pg_advisory_lock(classid, objid)``, which PostgreSQL records in ``pg_locks``
+# with ``objsubid = 2``. The control-row locks use the single-``bigint`` form
+# (``objsubid = 1``), so no value of either can ever equal the other, whatever
+# the hashes are. ``OWNER_LOCK_CLASS`` separates it from other two-int users.
+OWNER_LOCK_CLASS = 0x534D4F4C
+OWNER_LOCK_ATTEMPTS = 3
+
+
+def owner_lock_key(slot: str, nonce: str) -> tuple[int, int]:
+    """``(classid, objid)`` of the session lock of one claim of ``slot``.
+
+    ``nonce`` is drawn fresh for every claim, so the key cannot be predicted
+    or squatted in advance. Holding the lock proves nothing by itself: the
+    key is visible in ``pg_locks`` while it is held, and any role can take it
+    once the session that held it is gone. It only narrows which backend of
+    the recorded role and pid can be exempted (see ``PostgresSource.health``).
+    ``objid`` is a non-negative ``int4``.
+    """
+    blob = hashlib.sha256(f"smplcache.owner-lock.v2\0{slot}\0{nonce}".encode()).digest()
+    return OWNER_LOCK_CLASS, int.from_bytes(blob[:4], "big") & 0x7FFFFFFF
+
+
 class PostgresSource:
     def __init__(
         self,
@@ -128,8 +173,11 @@ class PostgresSource:
         self.persistent = persistent
         self.max_slot_lag_bytes = max_slot_lag_bytes
         self._session: Any = None
+        self._lease: Lease | None = None
+        self._authority: Authority | None = None
         self._guard = threading.RLock()
         self._control_origins: list[str] | None = None
+        self._visibility_warned = False
 
     @contextmanager
     def connection(self, **kwargs: Any) -> Iterator[Any]:
@@ -156,6 +204,12 @@ class PostgresSource:
                 self._session = self.connect(
                     self.dsn, connect_timeout=5, autocommit=True
                 )
+                if self._lease is not None and self._authority is not None:
+                    try:
+                        self._claim_owner(self._session, self._lease, self._authority)
+                    except BaseException:
+                        self._discard()
+                        raise
             conn = self._session
             try:
                 yield conn
@@ -611,6 +665,50 @@ class PostgresSource:
                 yield tables, offset
                 conn.commit()
 
+    def bind_owner(self, lease: Lease, authority: Authority) -> None:
+        """Make this worker's persistent session identifiable as the owner's.
+
+        Every persistent session opened from now on is claimed before it is
+        used: its backend (pid, start time and role) and a fresh lock nonce
+        are recorded in the authority document under ``lease``, and the
+        session takes the exclusive advisory lock of that nonce. ``health``
+        then recognizes exactly that backend when it holds the slot while
+        peeking, and does not mistake it for a competing consumer. A
+        reconnect is a new backend: it is claimed and recorded again.
+
+        Only a ``persistent=True`` source can be bound. A connection per call
+        would be a different backend every time.
+        """
+        require(self.persistent, "owner_lock_requires_persistent_source")
+        with self._guard:
+            self._lease, self._authority = lease, authority
+            if self._session is not None:
+                # The next session is claimed for this lease.
+                self._discard()
+
+    def _claim_owner(self, conn: Any, lease: Lease, authority: Authority) -> None:
+        # A fresh nonce per claim: nobody can hold this key yet, so a role
+        # squatting an earlier claim's key cannot stop a reconnect. A lost
+        # draw (a 31-bit collision or a lucky guess) simply draws again.
+        for _ in range(OWNER_LOCK_ATTEMPTS):
+            nonce = secrets.token_hex(16)
+            if conn.execute(
+                "SELECT pg_try_advisory_lock(%s, %s)", owner_lock_key(self.slot, nonce)
+            ).fetchone()[0]:
+                break
+        else:
+            raise ProductionError("source_owner_lock_unavailable")
+        pid, started_us, role = conn.execute(
+            "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint, usesysid::bigint"
+            " FROM pg_stat_activity WHERE pid = pg_backend_pid()"
+        ).fetchone()
+        # One control write per source session, never per read. It fails if
+        # the lease is no longer this worker's, and the session is discarded.
+        authority.record_holder(
+            lease,
+            {"pid": pid, "started_us": started_us, "role": role, "nonce": nonce},
+        )
+
     _SLOT_SQL = (
         "SELECT plugin, slot_type, database, active, restart_lsn::text,"
         " confirmed_flush_lsn::text, wal_status,"
@@ -619,13 +717,59 @@ class PostgresSource:
         " FROM pg_replication_slots WHERE slot_name=%s"
     )
 
-    def health(
-        self, identity: Identity, durable_offset: int, *, enforce_lag: bool = True
-    ) -> None:
-        """Refuse unless the slot can serve ``durable_offset`` without a gap
-        and its consumer is at most ``max_slot_lag_bytes`` behind.
+    # The slot, whether its active backend is the recorded owner's, and its
+    # unconfirmed WAL, in one statement: the backend is judged against the
+    # same ``active_pid`` this row reports, so the slot cannot change hands
+    # between two reads, and a read pays one round trip for all of it.
+    _HEALTH_SQL = (
+        "SELECT s.plugin, s.slot_type, s.database, s.active, s.restart_lsn::text,"
+        " s.confirmed_flush_lsn::text, s.wal_status,"
+        # 'owner': the recorded backend; 'hidden': the recorded pid, role and
+        # lock, but this role may not see its start time. pg_locks is
+        # scanned only while the slot is active.
+        " CASE WHEN s.active THEN (SELECT CASE WHEN a.backend_start IS NULL"
+        " THEN 'hidden' ELSE 'owner' END"
+        " FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid"
+        " WHERE l.pid = s.active_pid AND l.pid = %s AND a.usesysid = %s::oid"
+        " AND (a.backend_start IS NULL OR"
+        " (extract(epoch FROM a.backend_start) * 1000000)::bigint = %s)"
+        " AND l.locktype = 'advisory' AND l.granted AND l.mode = 'ExclusiveLock'"
+        " AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+        " AND l.classid = %s::oid AND l.objid = %s::oid AND l.objsubid = 2"
+        " LIMIT 1) END,"
+        " pg_wal_lsn_diff(pg_current_wal_lsn(), s.confirmed_flush_lsn)::text"
+        " FROM pg_replication_slots s WHERE s.slot_name = %s"
+    )
 
-        The bound is on WAL past ``confirmed_flush_lsn``: how stale the
+    def health(
+        self,
+        identity: Identity,
+        durable_offset: int,
+        holder: Mapping[str, Any] | None = None,
+        *,
+        enforce_lag: bool = True,
+    ) -> None:
+        """Refuse unless the slot can serve ``durable_offset`` without a gap,
+        no foreign consumer holds it, and its consumer is at most
+        ``max_slot_lag_bytes`` behind.
+
+        ``holder`` is the live lease's recorded source backend, if any. An
+        active slot is refused unless its backend is that one: the same pid,
+        the same role, the same start time, and holding the lock of the
+        recorded nonce. The start time separates it from a later backend that
+        reuses the pid. PostgreSQL hides ``backend_start`` of other roles'
+        sessions from a role without ``pg_read_all_stats``: a reader that
+        cannot see it cannot tell the recorded backend from a later one with
+        the same pid and role, so it refuses with
+        ``source_owner_backend_unverifiable`` instead of exempting it. Give
+        the reader's role ``pg_read_all_stats`` (or ``pg_monitor``).
+
+        Holding the lock alone proves nothing: its key is public while held
+        and any role can take it once the owner's session is gone. The
+        recorded pid, role and start time are what another backend cannot
+        copy.
+
+        The lag bound is on WAL past ``confirmed_flush_lsn``: how stale the
         consumer is. WAL retained behind ``restart_lsn`` is not staleness (a
         long-running transaction anywhere holds it back while the worker is
         fully caught up); ``slot_lag`` reports it and nothing refuses on it.
@@ -634,7 +778,17 @@ class PostgresSource:
         """
         self.assert_identity(identity)
         with self.connection(autocommit=True) as conn:
-            row = conn.execute(self._SLOT_SQL, (self.slot,)).fetchone()
+            key = owner_lock_key(self.slot, holder["nonce"]) if holder else (None, None)
+            row = conn.execute(
+                self._HEALTH_SQL,
+                (
+                    holder["pid"] if holder else None,
+                    holder["role"] if holder else None,
+                    holder["started_us"] if holder else None,
+                    *key,
+                    self.slot,
+                ),
+            ).fetchone()
             require(
                 row is not None and row[0] == "wal2json" and row[1] == "logical",
                 "source_slot_lost_or_incompatible",
@@ -643,7 +797,15 @@ class PostgresSource:
                 row[2] == conn.execute("SELECT current_database()").fetchone()[0],
                 "foreign_slot_database",
             )
-            require(not row[3], "source_slot_competing_consumer")
+            # An active slot is the owner's only if its backend is the one
+            # the live lease recorded, and this role can see that it is.
+            require(
+                not row[3] or row[7] in ("owner", "hidden"),
+                "source_slot_competing_consumer",
+            )
+            require(
+                not row[3] or row[7] == "owner", "source_owner_backend_unverifiable"
+            )
             require(row[6] in ("reserved", "extended"), "source_retention_gap")
             restart, confirmed = parse_postgres_lsn(row[4]), parse_postgres_lsn(row[5])
             require(
@@ -657,7 +819,7 @@ class PostgresSource:
             # exact: no float).
             require(
                 not enforce_lag
-                or (row[7] is not None and Decimal(row[7]) <= self.max_slot_lag_bytes),
+                or (row[8] is not None and Decimal(row[8]) <= self.max_slot_lag_bytes),
                 "source_slot_lag_exceeded",
             )
 
@@ -895,49 +1057,116 @@ class PostgresSource:
                 (self.slot, lsn_text(offset)),
             ).fetchone()
 
+    def _scopes(
+        self, identity: Identity, catalog: RuntimeCatalog
+    ) -> dict[str, frozenset[str]]:
+        """Privilege scopes of ``catalog``, which must be this source's own.
+
+        A stale or different catalog could bind a context to fewer relations
+        than the worker publishes for it and so narrow the privilege check.
+        """
+        require(
+            catalog.fingerprint == identity.queries
+            and catalog.relations == self.relations,
+            "authorization_catalog_mismatch",
+        )
+        return _context_scopes(catalog)
+
+    def backend_start_visible(self) -> bool | None:
+        """Whether this role sees ``backend_start`` of every other role.
+
+        True for a superuser and a role with the privileges of
+        ``pg_read_all_stats`` (``pg_monitor`` includes it). PostgreSQL also
+        shows it for sessions of the role's own role and of roles it inherits,
+        so False means "not for every role", not "never": a reader running as
+        the worker's role still sees the worker's session. Conservative, so
+        never True wrongly. A catalog question about the current role, so no
+        secret is involved. ``None`` when it cannot be answered.
+        """
+        try:
+            with self.connection(autocommit=True) as conn:
+                value = conn.execute(
+                    "SELECT rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')"
+                    " FROM pg_roles WHERE rolname = current_user"
+                ).fetchone()[0]
+        except Exception:
+            return None
+        return value if type(value) is bool else None
+
+    def _warn_if_backend_start_hidden(self) -> None:
+        # Once per source, at setup: never a per-read cost.
+        if not self._visibility_warned and self.backend_start_visible() is False:
+            self._visibility_warned = True
+            _log.warning(BACKEND_START_HIDDEN_WARNING)
+
     def authorizer(
         self,
         identity: Identity,
         grants: Mapping[str, frozenset[str]],
         authority: Authority,
-    ) -> Callable[[str, str], bool]:
+        catalog: RuntimeCatalog,
+    ) -> Callable[..., bool]:
         """Each read checks current PostgreSQL SELECT privilege and source catalog.
 
         ``grants`` is trusted server configuration mapping a database role to the
         context digests it may use. It is never supplied by the requesting client.
+        A context is checked only against the relations of the ``catalog``
+        bindings that carry it, not every relation the source replicates. A
+        context no binding carries is denied. ``catalog`` must be the one
+        ``identity`` was built from.
+
+        The returned callable is ``authorize(subject, context, view)``:
+        ``Reader`` hands over the one authority snapshot it is certifying
+        against, because a second read could straddle a publication.
+        ``authority`` is accepted for call compatibility and is not read.
         """
         allowed = {subject: frozenset(contexts) for subject, contexts in grants.items()}
+        scopes = self._scopes(identity, catalog)
+        self._warn_if_backend_start_hidden()
 
-        def authorize(subject: str, context: str) -> bool:
-            if context not in allowed.get(subject, frozenset()):
+        def authorize(
+            subject: str, context: str, view: tuple[dict[str, Any], int]
+        ) -> bool:
+            relations = scopes.get(context)
+            if context not in allowed.get(subject, frozenset()) or not relations:
                 return False
-            state, _ = authority.view()
+            state, now = view
             require(state["manifest"] is not None, "aligned_snapshot_required")
-            self.health(identity, state["manifest"]["offset"])
+            # The recorded backend belongs to the lease in this same document
+            # (``acquire`` clears it), and counts only while that lease lives.
+            holder = state.get("holder") if state["expires"] > now else None
+            self.health(identity, state["manifest"]["offset"], holder)
             with self.connection(autocommit=True) as conn:
                 return all(
                     conn.execute(
                         "SELECT has_table_privilege(%s, %s, 'SELECT') AND has_schema_privilege(%s, %s, 'USAGE')",
                         (subject, relation, subject, relation.split(".")[0]),
                     ).fetchone()[0]
-                    for relation in self.relations
+                    for relation in sorted(relations)
                 )
 
         return authorize
 
     def attestation(
-        self, identity: Identity, grants: Mapping[str, frozenset[str]]
+        self,
+        identity: Identity,
+        grants: Mapping[str, frozenset[str]],
+        catalog: RuntimeCatalog,
     ) -> Callable[[dict[str, Any]], dict[str, frozenset[str]]]:
         """Worker-side permission reconciliation for signed heads.
 
-        For each trusted subject, return its configured contexts only if every
-        source relation is currently readable by that role. ``has_table_privilege``
+        For each trusted subject, return each configured context whose own
+        relations (those of the ``catalog`` bindings that carry it) are all
+        currently readable by that role. A context no binding carries is
+        never attested. ``catalog`` must be the one ``identity`` was built
+        from. ``has_table_privilege``
         resolves effective privileges, including those inherited through role
         membership, so a revoked membership is observed on the next attestation.
         Source identity, catalog and slot health are checked first. Any driver
         failure withdraws every grant rather than reusing an older result.
         """
         allowed = {subject: frozenset(contexts) for subject, contexts in grants.items()}
+        scopes = self._scopes(identity, catalog)
         relations = sorted(self.relations)
 
         def attest(manifest: dict[str, Any]) -> dict[str, frozenset[str]]:
@@ -951,12 +1180,22 @@ class PostgresSource:
                         ).fetchone()
                         if exists is None or not contexts:
                             continue
-                        readable = conn.execute(
-                            "SELECT bool_and(has_table_privilege(%s, r, 'SELECT') AND has_schema_privilege(%s, split_part(r, '.', 1), 'USAGE')) FROM unnest(%s::text[]) AS r",
-                            (subject, subject, relations),
-                        ).fetchone()[0]
-                        if readable is True:
-                            granted[subject] = contexts
+                        # One round trip per subject, whatever the number of
+                        # contexts: the relations this role can read now.
+                        readable = {
+                            row[0]
+                            for row in conn.execute(
+                                "SELECT r FROM unnest(%s::text[]) AS r WHERE has_table_privilege(%s, r, 'SELECT') AND has_schema_privilege(%s, split_part(r, '.', 1), 'USAGE')",
+                                (relations, subject, subject),
+                            ).fetchall()
+                        }
+                        kept = {
+                            context
+                            for context in contexts
+                            if scopes.get(context) and scopes[context] <= readable
+                        }
+                        if kept:
+                            granted[subject] = frozenset(kept)
                 return granted
             except ProductionError:
                 raise
@@ -975,6 +1214,8 @@ TRANSIENT_POLL_REASONS = frozenset(
     {
         "mirror_publication_unconfirmed",
         "source_slot_competing_consumer",
+        "source_owner_lock_unavailable",
+        "source_owner_backend_unverifiable",
         "invalid_freshness_observation",
         "heartbeat_generation_changed",
         "generation_conflict",
@@ -1006,6 +1247,10 @@ class PostgresWorker:
         require(source.limits == publisher.authority.limits, "source_limit_mismatch")
         source.validate_catalog(catalog)
         self.source, self.catalog, self.publisher = source, catalog, publisher
+        if source.persistent:
+            # Only a persistent session can hold the owner lock. Without it
+            # readers refuse while this worker's own peek holds the slot.
+            source.bind_owner(publisher.lease, publisher.authority)
 
     def bootstrap(self) -> dict[str, Any]:
         p = self.publisher

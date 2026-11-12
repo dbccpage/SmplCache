@@ -4632,20 +4632,29 @@ def test_production_native_control_origin_filter_is_legacy_aware_and_database_ex
     starts with this one's (``<oid>7_...``) is never filtered."""
     from smplcache.production import CONTROL_ORIGIN_PREFIX
 
-    with native() as s:
-        conn, items = s["conn"], f'"{s["schema"]}".items'
+    created = []
+    names = []
+
+    def prepare(conn, _schema):
+        # An upgrade's legacy origin predates the namespace binding. Adding
+        # it afterwards is deliberately refused by the separate added-origin
+        # regression; it does not model an existing pre-upgrade origin.
         oid = conn.execute(
             "SELECT oid::text FROM pg_database WHERE datname=current_database()"
         ).fetchone()[0]
         legacy = CONTROL_ORIGIN_PREFIX + oid
         foreign = CONTROL_ORIGIN_PREFIX + oid + "7_" + "0" * 16
-        created = []
+        names.extend((legacy, foreign))
         for name in (legacy, foreign):
             if not conn.execute(
                 "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (name,)
             ).fetchone():
                 conn.execute("SELECT pg_replication_origin_create(%s)", (name,))
                 created.append(name)
+
+    with native(prepare=prepare) as s:
+        conn, items = s["conn"], f'"{s["schema"]}".items'
+        legacy, foreign = names
         try:
             _write_under_origin(s, legacy, f"UPDATE {items} SET amount=999 WHERE id=1")
             _write_under_origin(s, foreign, f"UPDATE {items} SET amount=777 WHERE id=2")

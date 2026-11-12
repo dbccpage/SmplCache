@@ -178,6 +178,10 @@ def prepare(
     return source, catalog, identity, authority, mirror
 
 
+def _visibility(visible: bool | None) -> bool | str:
+    return "unknown" if visible is None else visible
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("bootstrap", "run", "incident", "check"))
@@ -210,6 +214,12 @@ def main(argv: list[str] | None = None) -> int:
                         # (control_origin_cutover_incomplete) until none is.
                         "control_origin_cutover_blockers": (
                             authority.cutover_blockers()
+                        ),
+                        # About the role of this DSN (the worker's), not a
+                        # separate reader role: whether it sees backend_start
+                        # of every role (superuser or pg_read_all_stats).
+                        "dsn_role_sees_all_backend_start": _visibility(
+                            source.backend_start_visible()
                         ),
                         **catalog.numeric_report(),
                     }

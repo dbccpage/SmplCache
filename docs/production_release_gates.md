@@ -42,7 +42,7 @@ matrix or certify other databases.
 | Readers and authorization | Signed grants, minimum LSN, bounded-lag clock, native SELECT/schema USAGE revocation, context isolation and epoch tests |
 | Native DML | `tests/production_native.py`; eleven committed/aborted DML scenarios plus explicit TRUNCATE/DDL/partition/inheritance/RLS/replica-identity refusal |
 | Recovery and limits | Fault and mutation campaigns, bounded codec/state, backpressure, disk-full/corruption, non-root 512 MiB container, redacted incident artifacts |
-| Redis Cluster | One generation key per namespace, six-node native cluster, failover recovery and stale-copy refusal |
+| Redis Cluster | One generation key per namespace, six-node native cluster, failover recovery and stale-copy refusal; bounded reads through a live slot migration (CI). Down-cluster classification and unreachable-owner failover of bounded reads are tested locally only, not in CI |
 
 These implementations remain **pending release evidence** until the required
 checks pass on their review head. Native receipts are retained as the

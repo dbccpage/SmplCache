@@ -111,6 +111,9 @@ def test_check_reports_the_namespaces_blocking_the_pool_cutover(
             assert schema == "s"
             catalog.armed = True
 
+        def backend_start_visible(self):
+            return True
+
     class Catalog:
         armed = False
 
@@ -129,3 +132,4 @@ def test_check_reports_the_namespaces_blocking_the_pool_cutover(
     assert out["control_origin_cutover_blockers"] == ["old-a", "old-b"]
     # Both reports are in one ``check`` output.
     assert out["numeric_columns"] == {} and out["warnings"] == []
+    assert out["dsn_role_sees_all_backend_start"] is True

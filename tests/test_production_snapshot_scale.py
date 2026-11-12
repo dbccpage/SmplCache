@@ -691,6 +691,41 @@ def test_refused_generation_receipts_pass_the_audit_exporter(tmp_path):
         assert verified["head"] == exported["head"]
 
 
+@pytest.mark.parametrize(
+    "tamper, parses",
+    [
+        (lambda o, m: None, True),
+        (lambda o, m: o["refusal"].update(offset=m["offset"] + 1), False),
+        (lambda o, m: o["refusal"].update(offset=True), False),
+        (lambda o, m: o["refusal"].pop("reason"), False),
+        (lambda o, m: o["refusal"].update(extra="x"), False),
+        (lambda o, m: o.update(valid=True), False),
+    ],
+)
+def test_stored_manifest_admits_only_a_well_formed_refusal(tmp_path, tamper, parses):
+    """#59 validates every stored manifest output by its exact fields. A
+    refused output's ``refusal`` is admitted (else no refused generation could
+    be read back) and checked like at publication."""
+    import copy
+    from types import SimpleNamespace
+
+    cat, p = _unproven_catalog(tmp_path)
+    cat.apply(
+        p, {"xid": 1, "change": [wal("items", [2, 1, None])]}, 20, 10, lambda _: None
+    )
+    doc = copy.deepcopy(p.authority.view()[0])
+    tamper(doc["manifest"]["outputs"]["a"], doc["manifest"])
+    stub = SimpleNamespace(postgres=False, limits=p.authority.limits)
+    raw = production.encode(doc, p.authority.limits)
+    if parses:
+        production.Authority._parse_document(stub, raw)
+    else:
+        with pytest.raises(
+            production.ProductionError, match="invalid_authority_schema"
+        ):
+            production.Authority._parse_document(stub, raw)
+
+
 def test_bootstrap_refusal_is_in_the_manifest_and_incident(tmp_path):
     cat, p, _ = two_relation_catalog(tmp_path)
     receipt = cat.bootstrap(
@@ -1134,6 +1169,7 @@ def test_one_snapshot_fetch_outlasting_the_lease_refuses_the_bootstrap(
     class Source:
         relations = cat.relations
         limits = p.authority.limits
+        persistent = False  # no owner session to bind (#59)
 
         def validate_catalog(self, catalog, schema):
             catalog.set_numeric_guard({})

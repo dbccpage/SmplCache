@@ -13,8 +13,10 @@ import base64
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from decimal import Decimal
+import functools
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import re
@@ -23,7 +25,7 @@ import threading
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping, cast
 
 from smplcache.smplcache import NULL_GROUP_KEY
 
@@ -531,10 +533,143 @@ class Identity:
         return digest(asdict(self))
 
 
+class ControlDocumentError(ProductionError):
+    """The stored control document itself is missing, undecodable or malformed.
+
+    Every other refusal of a control read is about the environment (a replica,
+    a failover, a non-durable server), not about the document.
+    """
+
+
 @dataclass(frozen=True)
 class Lease:
     owner: str
     fence: int
+
+
+_IDENTITY_FIELDS = frozenset(Identity.__dataclass_fields__)
+_HOLDER_FIELDS = frozenset({"pid", "started_us", "role", "nonce"})
+_MANIFEST_FIELDS = frozenset(
+    {
+        "version",
+        "identity",
+        "generation",
+        "fence",
+        "policy_epoch",
+        "offset",
+        "transaction_id",
+        "payload_hash",
+        "outputs",
+        "snapshot",
+        "receipts",
+        "digest",
+    }
+)
+_RECEIPT_FIELDS = frozenset(
+    {"generation", "offset", "transaction_id", "payload_hash", "digest"}
+)
+_OUTPUT_FIELDS = frozenset({"context", "valid", "value"})
+
+# ``incident()`` reads a stored document of at most this many times
+# ``Limits.max_bytes``; a larger one is hashed without being materialized.
+INCIDENT_DOCUMENT_CAP = 2
+INCIDENT_HASH_CHUNK = 1 << 20
+
+
+def _counter(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _hex64(value: Any) -> bool:
+    return type(value) is str and bool(re.fullmatch(r"[a-f0-9]{64}", value))
+
+
+def _transaction_id(value: Any) -> bool:
+    return type(value) is str and 0 < len(value) <= 256
+
+
+def _valid_receipt(receipt: Any) -> None:
+    """One ``history`` entry, as :meth:`Authority.publish` writes it."""
+    require(
+        type(receipt) is dict
+        and set(receipt) == _RECEIPT_FIELDS
+        and _counter(receipt["generation"])
+        and _counter(receipt["offset"])
+        and _transaction_id(receipt["transaction_id"])
+        and _hex64(receipt["payload_hash"])
+        and _hex64(receipt["digest"]),
+        "invalid_authority_schema",
+    )
+
+
+def _valid_manifest(manifest: Any) -> None:
+    """Every manifest field that a reader, worker or head dereferences."""
+    require(
+        type(manifest) is dict
+        and set(manifest) == _MANIFEST_FIELDS
+        and type(manifest["version"]) is int
+        and manifest["version"] == 1
+        and type(manifest["identity"]) is str
+        and all(
+            _counter(manifest[field])
+            for field in ("generation", "fence", "policy_epoch", "offset")
+        )
+        and _transaction_id(manifest["transaction_id"])
+        and _hex64(manifest["payload_hash"])
+        and _hex64(manifest["digest"])
+        and type(manifest["outputs"]) is dict
+        and type(manifest["snapshot"]) is dict
+        and type(manifest["receipts"]) is list,
+        "invalid_authority_schema",
+    )
+    for key, output in manifest["outputs"].items():
+        require(
+            type(key) is str
+            and bool(key)
+            and type(output) is dict
+            and set(output) - {"refusal"} == _OUTPUT_FIELDS
+            and type(output["context"]) is str
+            and bool(output["context"])
+            and type(output["valid"]) is bool
+            and _valid_refusal(output, manifest["offset"]),
+            "invalid_authority_schema",
+        )
+
+
+def _valid_refusal(output: Mapping[str, Any], offset: int) -> bool:
+    """An output's optional ``refusal``: only on an invalid output, with a
+    reason, an offset at or before the generation's ``offset`` and, when it
+    names them, the relation and column."""
+    if "refusal" not in output:
+        return True
+    refusal = output["refusal"]
+    return (
+        output["valid"] is False
+        and type(refusal) is dict
+        and REFUSAL_REQUIRED <= set(refusal) <= REFUSAL_FIELDS
+        and type(refusal["offset"]) is int
+        and 0 <= refusal["offset"] <= offset
+        and all(
+            type(item) is str and 0 < len(item) <= 256
+            for name, item in refusal.items()
+            if name != "offset"
+        )
+    )
+
+
+def _valid_holder(holder: Any) -> None:
+    """The lease owner's source backend, as recorded when it was claimed."""
+    require(
+        type(holder) is dict
+        and set(holder) == _HOLDER_FIELDS
+        and all(
+            type(holder[field]) is int and 0 <= holder[field] < 2**63
+            for field in ("pid", "started_us", "role")
+        )
+        and type(holder["nonce"]) is str
+        and bool(re.fullmatch(r"[0-9a-f]{32}", holder["nonce"])),
+        "invalid_authority_schema",
+    )
 
 
 class Authority:
@@ -886,66 +1021,24 @@ class Authority:
                     (self.namespace, encode(initial, self.limits)),
                 )
             suffix = " FOR UPDATE" if self.postgres and (write or row_lock) else ""
+            # A document over the limit is refused without fetching it.
+            size = self._size_sql
             row = conn.execute(
-                f"SELECT document FROM smplcache_control WHERE namespace = {self.marker}{suffix}",
+                f"SELECT CASE WHEN {size} <= {int(self.limits.max_bytes)} THEN document END,"
+                f" {size} FROM smplcache_control WHERE namespace = {self.marker}{suffix}",
                 (self.namespace,),
             ).fetchone()
-            require(row is not None, "authority_uninitialized")
+            if row is None:
+                raise ControlDocumentError("authority_uninitialized")
+            if row[0] is None:
+                raise ControlDocumentError("state_bytes_limit")
             if self.postgres:
                 # A competing transaction may have held the row lock. Lease
                 # validation must use server time AFTER that wait, not before it.
                 now = _integer_ms(
                     conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
                 )
-            doc = decode(row[0], self.limits)
-            require(
-                type(doc) is dict and doc.get("version") == 1, "incompatible_authority"
-            )
-            # A document an older release wrote has no pool fields; this
-            # release adds them at its first lease or bootstrap.
-            require(
-                set(doc) == DOCUMENT_FIELDS
-                or (
-                    self.postgres
-                    and set(doc) == DOCUMENT_FIELDS | POOL_DOCUMENT_FIELDS
-                    and doc["control_origins"] == CONTROL_ORIGINS_MARKER
-                    and (
-                        doc["origin_ids"] is None
-                        or (
-                            type(doc["origin_ids"]) is dict
-                            and all(
-                                type(k) is str and type(v) is int and v > 0
-                                for k, v in doc["origin_ids"].items()
-                            )
-                        )
-                    )
-                ),
-                "invalid_authority_schema",
-            )
-            for field in ("fence", "expires", "generation", "policy_epoch", "updated"):
-                require(
-                    type(doc[field]) is int and doc[field] >= 0,
-                    "invalid_authority_counter",
-                )
-            require(
-                doc["status"] in ("uninitialized", "ready", "blocked"),
-                "invalid_authority_status",
-            )
-            if doc["manifest"] is not None:
-                manifest = doc["manifest"]
-                require(
-                    type(manifest) is dict
-                    and manifest.get("generation") == doc["generation"]
-                    and manifest.get("identity") == digest(doc["identity"]),
-                    "foreign_generation",
-                )
-                expected_digest = hashlib.sha256(
-                    encode(
-                        {k: v for k, v in manifest.items() if k != "digest"},
-                        self.limits,
-                    ).encode()
-                ).hexdigest()
-                require(manifest.get("digest") == expected_digest, "corrupt_generation")
+            doc = self._parse_document(row[0])
             if identity is not None:
                 require(
                     doc["identity"] == asdict(identity),
@@ -970,6 +1063,87 @@ class Authority:
                     (after, self.namespace),
                 )
             conn.commit()
+
+    def _parse_document(self, raw: Any) -> dict[str, Any]:
+        """Decode and validate a stored control document."""
+        try:
+            # SQLite can hold a BLOB in the TEXT column; it is not a document.
+            require(type(raw) is str, "invalid_state_text")
+            doc = decode(raw, self.limits)
+            require(
+                type(doc) is dict
+                and type(doc.get("version")) is int
+                and doc["version"] == 1,
+                "incompatible_authority",
+            )
+            # ``holder`` is optional: a document written before a worker bound
+            # its source session, or by a release without one, has none. A
+            # document an older release wrote has no pool fields either; this
+            # release adds them at its first lease or bootstrap.
+            fields = set(doc) - {"holder"}
+            require(
+                fields == DOCUMENT_FIELDS
+                or (
+                    self.postgres
+                    and fields == DOCUMENT_FIELDS | POOL_DOCUMENT_FIELDS
+                    and doc["control_origins"] == CONTROL_ORIGINS_MARKER
+                    and (
+                        doc["origin_ids"] is None
+                        or (
+                            type(doc["origin_ids"]) is dict
+                            and all(
+                                type(k) is str and type(v) is int and v > 0
+                                for k, v in doc["origin_ids"].items()
+                            )
+                        )
+                    )
+                ),
+                "invalid_authority_schema",
+            )
+            identity = doc["identity"]
+            require(
+                type(identity) is dict
+                and set(identity) == _IDENTITY_FIELDS
+                and all(type(value) is str for value in identity.values())
+                and type(doc["owner"]) is str
+                and type(doc["reason"]) is str
+                and len(doc["reason"]) <= 256
+                and type(doc["history"]) is list,
+                "invalid_authority_schema",
+            )
+            # Lengths and the pinned codec, exactly as a constructed Identity.
+            Identity(**identity)
+            for receipt in doc["history"]:
+                _valid_receipt(receipt)
+            if "holder" in doc:
+                _valid_holder(doc["holder"])
+            for field in ("fence", "expires", "generation", "policy_epoch", "updated"):
+                require(
+                    type(doc[field]) is int and doc[field] >= 0,
+                    "invalid_authority_counter",
+                )
+            require(
+                doc["status"] in ("uninitialized", "ready", "blocked"),
+                "invalid_authority_status",
+            )
+            if doc["manifest"] is not None:
+                manifest = doc["manifest"]
+                _valid_manifest(manifest)
+                require(
+                    manifest["generation"] == doc["generation"]
+                    and manifest.get("identity") == digest(doc["identity"]),
+                    "foreign_generation",
+                )
+                expected_digest = hashlib.sha256(
+                    encode(
+                        {k: v for k, v in manifest.items() if k != "digest"},
+                        self.limits,
+                    ).encode()
+                ).hexdigest()
+                require(manifest.get("digest") == expected_digest, "corrupt_generation")
+        except ProductionError as exc:
+            raise ControlDocumentError(str(exc)) from exc
+        return cast(dict[str, Any], doc)
 
     @staticmethod
     def _owns(doc: dict[str, Any], lease: Lease, now: int) -> None:
@@ -1001,6 +1175,8 @@ class Authority:
                 doc["control_origins"] = CONTROL_ORIGINS_MARKER
                 doc.setdefault("origin_ids", None)
             doc.update(owner=owner, fence=doc["fence"] + 1, expires=now + ttl_ms)
+            # A recorded source backend belonged to the previous lease.
+            doc.pop("holder", None)
             return Lease(owner, doc["fence"])
 
     def renew(self, lease: Lease, ttl_ms: int = 30_000) -> None:
@@ -1013,6 +1189,18 @@ class Authority:
         with self._locked() as (doc, now):
             self._owns(doc, lease, now)
             doc["expires"] = 0
+            doc.pop("holder", None)
+
+    def record_holder(self, lease: Lease, holder: dict[str, Any]) -> None:
+        """Record the live lease owner's source backend (see ``PostgresSource``).
+
+        Written once per source session, when the worker claims it. Readers
+        exempt a slot's active backend only if it is the one recorded here.
+        """
+        _valid_holder(holder)
+        with self._locked() as (doc, now):
+            self._owns(doc, lease, now)
+            doc["holder"] = dict(holder)
 
     def settled(self) -> tuple[dict[str, Any], int]:
         """Read the committed document under its row lock.
@@ -1165,23 +1353,7 @@ class Authority:
             # the relation and column. It is part of the output, so it is
             # carried by every later generation until a new snapshot
             # replaces the output.
-            refusal = output.get("refusal")
-            require(
-                "refusal" not in output
-                or (
-                    output["valid"] is False
-                    and type(refusal) is dict
-                    and REFUSAL_REQUIRED <= set(refusal) <= REFUSAL_FIELDS
-                    and type(refusal["offset"]) is int
-                    and 0 <= refusal["offset"] <= offset
-                    and all(
-                        type(item) is str and 0 < len(item) <= 256
-                        for name, item in refusal.items()
-                        if name != "offset"
-                    )
-                ),
-                "invalid_output_refusal",
-            )
+            require(_valid_refusal(output, offset), "invalid_output_refusal")
             require(
                 type(output["context"]) is str
                 and bool(output["context"])
@@ -1266,33 +1438,382 @@ class Authority:
             self.last_committed = doc
             return {"duplicate": False, **receipt}
 
+    @property
+    def _size_sql(self) -> str:
+        """The stored document's size in bytes, computed by the server."""
+        return (
+            "octet_length(document)"
+            if self.postgres
+            else "length(CAST(document AS BLOB))"
+        )
+
+    def _raw_document(self) -> tuple[str, int, bytes | None] | None:
+        """``(sha256, length, bytes)`` of the stored document, undecoded.
+
+        ``None`` if there is no row. The bytes are ``None`` when the document
+        is over ``INCIDENT_DOCUMENT_CAP * Limits.max_bytes``: it is then hashed
+        by the server (PostgreSQL) or in bounded chunks (SQLite), and never
+        materialized here.
+        """
+        cap = INCIDENT_DOCUMENT_CAP * self.limits.max_bytes
+        where = f"FROM smplcache_control WHERE namespace = {self.marker}"
+        with self._connection(write=False) as conn:
+            conn.execute("BEGIN")
+            try:
+                if self.postgres:
+                    # The bytes a UTF-8 client receives, hashed in place.
+                    utf8 = "convert_to(document, 'UTF8')"
+                    row = conn.execute(
+                        f"SELECT encode(sha256({utf8}), 'hex'), octet_length({utf8}),"
+                        f" CASE WHEN octet_length({utf8}) <= %s THEN document END {where}",
+                        (cap, self.namespace),
+                    ).fetchone()
+                    if row is None:
+                        return None
+                    raw = row[2]
+                    return (
+                        str(row[0]),
+                        int(row[1]),
+                        None if raw is None else raw.encode("utf-8", "surrogateescape"),
+                    )
+                # SQLite stores any value in a TEXT column: a BLOB, or text
+                # that is not UTF-8, cannot be fetched as ``str``. Its driver's
+                # decode error also quotes the stored text, so the bytes are
+                # read as a BLOB: by incremental BLOB I/O where the driver has
+                # it (Python 3.11+), which reads the stored pages a chunk at a
+                # time, and otherwise by ``substr`` chunks, which bound only
+                # what Python receives (SQLite loads the value for each one).
+                blobopen = getattr(conn, "blobopen", None)
+                if callable(blobopen):
+                    try:
+                        return self._blob_document(conn, blobopen, where, cap)
+                    except sqlite3.Error:
+                        # No rowid (a WITHOUT ROWID table made beforehand) or
+                        # no incremental I/O for this value: read by chunks.
+                        pass
+                row = conn.execute(
+                    f"SELECT length(CAST(document AS BLOB)) {where}", (self.namespace,)
+                ).fetchone()
+                if row is None or row[0] is None:
+                    return None
+                length = int(row[0])
+                if length <= cap:
+                    blob = conn.execute(
+                        f"SELECT CAST(document AS BLOB) {where}", (self.namespace,)
+                    ).fetchone()[0]
+                    data = bytes(blob)
+                    return hashlib.sha256(data).hexdigest(), len(data), data
+                hasher, chunk = hashlib.sha256(), min(INCIDENT_HASH_CHUNK, cap)
+                for start in range(1, length + 1, chunk):
+                    hasher.update(
+                        bytes(
+                            conn.execute(
+                                f"SELECT substr(CAST(document AS BLOB), ?, ?) {where}",
+                                (start, chunk, self.namespace),
+                            ).fetchone()[0]
+                        )
+                    )
+                return hasher.hexdigest(), length, None
+            finally:
+                conn.rollback()
+
+    def _blob_document(
+        self, conn: Any, blobopen: Any, where: str, cap: int
+    ) -> tuple[str, int, bytes | None] | None:
+        """``_raw_document`` on SQLite by incremental BLOB I/O."""
+        row = conn.execute(f"SELECT rowid {where}", (self.namespace,)).fetchone()
+        if row is None:
+            return None
+        with blobopen("smplcache_control", "document", row[0], readonly=True) as blob:
+            length = len(blob)
+            if length <= cap:
+                data = bytes(blob.read())
+                return hashlib.sha256(data).hexdigest(), len(data), data
+            hasher = hashlib.sha256()
+            chunk = min(INCIDENT_HASH_CHUNK, cap)
+            while piece := blob.read(chunk):
+                hasher.update(piece)
+            return hasher.hexdigest(), length, None
+
     def incident(self) -> dict[str, Any]:
-        """Bounded diagnostics without SQL results, credentials or tenant claims."""
-        doc, now = self.view()
+        """Bounded diagnostics without SQL results, credentials or tenant claims.
+
+        An uninitialized or corrupt control row is exactly when an operator needs
+        this report, so it yields a redacted bundle (an error code and a SHA-256
+        of the stored bytes, never the document) instead of raising. The code is
+        a fixed refusal reason or an exception class name. An exception message
+        is never reported: a driver's decode error can quote the stored text.
+        """
+        fault: Exception | None = None
+        try:
+            doc, now = self.view()
+        except ControlDocumentError as exc:
+            error = str(exc)
+        except ProductionError:
+            # A replica, a failover, a non-durable server: the document may be
+            # fine, so this is a refusal to report, not an unreadable document.
+            raise
+        except (KeyError, TypeError, IndexError, ValueError) as exc:
+            # A backstop: interpreting a document that decoded but that the
+            # schema check let through. It is reported as unreadable.
+            error = type(exc).__name__
+        except Exception as exc:
+            error, fault = type(exc).__name__, exc
+        else:
+            return {
+                "version": 1,
+                "namespace_digest": digest(self.namespace),
+                "identity_digest": digest(doc["identity"]),
+                "generation": doc["generation"],
+                "fence": doc["fence"],
+                "status": doc["status"],
+                "reason": doc["reason"],
+                "lag_ms": max(0, now - doc["updated"]),
+                "lease_live": doc["expires"] > now,
+                "manifest_digest": (
+                    None if doc["manifest"] is None else doc["manifest"]["digest"]
+                ),
+                "retained_receipts": len(doc["history"]),
+                # Outputs refused in the current generation, by cause: no
+                # keys, contexts or values, only schema names.
+                "refused_outputs": (
+                    []
+                    if doc["manifest"] is None
+                    else _refusal_counts(doc["manifest"]["outputs"].values())
+                ),
+                "encoded_bytes": len(encode(doc, self.limits).encode()),
+                "limits": asdict(self.limits),
+            }
+        # Outside the handlers, so a failure here (an unreachable authority)
+        # does not carry the first exception and its message as context.
+        stored = self._raw_document()
+        raw = None if stored is None else stored[2]
+        if fault is not None and self._document_parses(raw):
+            # The stored document is sound: the driver failed for another
+            # reason (a timeout, a lost connection), which is not corruption.
+            raise fault
         return {
             "version": 1,
             "namespace_digest": digest(self.namespace),
-            "identity_digest": digest(doc["identity"]),
-            "generation": doc["generation"],
-            "fence": doc["fence"],
-            "status": doc["status"],
-            "reason": doc["reason"],
-            "lag_ms": max(0, now - doc["updated"]),
-            "lease_live": doc["expires"] > now,
-            "manifest_digest": (
-                None if doc["manifest"] is None else doc["manifest"]["digest"]
-            ),
-            "retained_receipts": len(doc["history"]),
-            # Outputs refused in the current generation, by cause: no keys,
-            # contexts or values, only schema names.
-            "refused_outputs": (
-                []
-                if doc["manifest"] is None
-                else _refusal_counts(doc["manifest"]["outputs"].values())
-            ),
-            "encoded_bytes": len(encode(doc, self.limits).encode()),
+            "status": "unreadable",
+            "error": error,
+            "document_sha256": None if stored is None else stored[0],
+            "document_bytes": None if stored is None else stored[1],
+            "oversized": stored is not None and raw is None,
             "limits": asdict(self.limits),
         }
+
+    def _document_parses(self, raw: bytes | None) -> bool:
+        if raw is None:
+            # Absent, or too large to be a valid document at all.
+            return False
+        try:
+            self._parse_document(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ProductionError):
+            return False
+        return True
+
+
+_CLUSTER_MOVE_RETRIES = 3
+_CLUSTER_MOVE_BACKOFF_S = 0.01
+
+# Resolved once: redis is an optional driver, and these helpers also serve
+# fakes and other clients when it is absent.
+_RedisCluster: Any = None
+_SLOT_MIGRATING: tuple[type[BaseException], ...] = ()
+_SLOT_MOVED: tuple[type[BaseException], ...] = ()
+_RETRIES_EXHAUSTED: type[BaseException] | None = None
+# The message redis-py gives that error, the same from 5.0.0 through 8.1.0.
+_RETRIES_EXHAUSTED_MESSAGES = frozenset({"TTL exhausted."})
+_NODE_UNREACHABLE: tuple[type[BaseException], ...] = ()
+_NODE_TIMED_OUT: tuple[type[BaseException], ...] = ()
+_NOT_A_NODE_FAILURE: tuple[type[BaseException], ...] = ()
+try:
+    from redis.cluster import RedisCluster as _RedisCluster
+    from redis.exceptions import (
+        AskError as _AskError,
+        AuthenticationError as _AuthenticationError,
+        ClusterError as _ClusterError,
+        ConnectionError as _RedisConnectionError,
+        MaxConnectionsError as _MaxConnectionsError,
+        MovedError as _MovedError,
+        TimeoutError as _RedisTimeoutError,
+        TryAgainError as _TryAgainError,
+    )
+
+    _SLOT_MIGRATING = (_AskError, _TryAgainError)
+    _SLOT_MOVED = (_MovedError,)
+    _RETRIES_EXHAUSTED = _ClusterError
+    _NODE_UNREACHABLE = (_RedisConnectionError, _RedisTimeoutError)
+    _NODE_TIMED_OUT = (_RedisTimeoutError,)
+    # ConnectionError subclasses raised on this side of the socket (an
+    # exhausted pool, refused credentials): redis-py re-raises them without a
+    # topology refresh, and so does this module.
+    _NOT_A_NODE_FAILURE = (_MaxConnectionsError, _AuthenticationError)
+except ImportError:  # pragma: no cover - redis is an optional driver
+    pass
+
+
+def _is_cluster_move(exc: BaseException) -> bool:
+    """Whether ``exc`` is an ASK or TRYAGAIN answer: a slot is mid-migration.
+
+    ``MovedError`` (an ``AskError`` subclass) is a stale topology, not a
+    migration. Nothing else counts either: a down cluster or master, an
+    unreachable node and an exhausted redirection budget are an unavailable
+    backend.
+    """
+    return isinstance(exc, _SLOT_MIGRATING) and not isinstance(exc, _SLOT_MOVED)
+
+
+def _retries_exhausted(exc: BaseException) -> bool:
+    """A cluster client's bare ``ClusterError("TTL exhausted.")``.
+
+    It ends that client's own redirection loop, which sixteen TRYAGAINs (a
+    straddling slot) and sixteen MOVEDs (a flapping topology) both reach. It
+    says which only for a multi-key command, and only after a per-key probe.
+    Only that exact type with that exact message counts: any other
+    ``ClusterError`` (or subclass) is an unavailable backend, as before.
+    """
+    return (
+        _RETRIES_EXHAUSTED is not None
+        and type(exc) is _RETRIES_EXHAUSTED
+        and len(exc.args) == 1
+        and isinstance(exc.args[0], str)
+        and exc.args[0] in _RETRIES_EXHAUSTED_MESSAGES
+    )
+
+
+def redis_get_bounded(client: Any, key: str) -> Any:
+    """GET one key, retrying a live slot migration a bounded number of times.
+
+    Only an ASK/TRYAGAIN answer this call sees itself is retried. A cluster
+    client follows those on its own and reports its exhausted budget as a
+    bare ``ClusterError``; that is raised unchanged, so the two retry budgets
+    never multiply and a single-key redirection loop (which is not a
+    migration) is an unavailable backend.
+    """
+    for attempt in range(_CLUSTER_MOVE_RETRIES):
+        try:
+            return client.get(key)
+        except Exception as exc:
+            if not _is_cluster_move(exc):
+                raise
+            last = exc
+        if attempt + 1 < _CLUSTER_MOVE_RETRIES:
+            time.sleep(_CLUSTER_MOVE_BACKOFF_S * (attempt + 1))
+    raise ProductionError("cluster_slot_migrating") from last
+
+
+def _slot_node(client: Any, key: str) -> tuple[Any, Any] | None:
+    """The primary for ``key``'s slot and its own connection, or ``None``.
+
+    Only for a redis-py ``RedisCluster`` that routes reads to primaries. A
+    client configured to read from replicas keeps its own routing. The two
+    accessors used are present from redis-py 5.0.0 (this package's minimum)
+    through 8.1.0, the versions they were checked against; a client without
+    them simply takes the ordinary path.
+    """
+    if _RedisCluster is None or not isinstance(client, _RedisCluster):
+        return None
+    if getattr(client, "read_from_replicas", False) or getattr(
+        client, "load_balancing_strategy", None
+    ):
+        return None
+    locate = getattr(client, "get_node_from_key", None)
+    connection = getattr(client, "get_redis_connection", None)
+    if locate is None or connection is None:
+        return None
+    try:
+        primary = locate(key)
+        return primary, connection(primary)
+    except Exception:
+        return None  # e.g. an uncovered slot: the cluster client reports it
+
+
+def _refresh_topology(client: Any, failed: Any) -> None:
+    """Re-read the topology after ``failed`` did not answer, asking it last.
+
+    On redis-py 8.0 and later this is what redis-py's own handler does: the
+    failed node goes to the end of the cached nodes and is named to
+    ``initialize``, which otherwise shuffles the startup nodes and often asks
+    a frozen node first (a second socket timeout). redis-py 5.0.0 through
+    7.1.0 have neither the reordering nor the parameter and get a plain
+    ``initialize()``, so there a frozen owner can still cost two socket
+    timeouts. A refresh that fails is left for the next read.
+    """
+    name = getattr(failed, "name", None)
+    try:
+        manager = client.nodes_manager
+        move = getattr(manager, "move_node_to_end_of_cached_nodes", None)
+        if name is not None and move is not None:
+            move(name)
+        initialize = manager.initialize
+        try:
+            parameters = inspect.signature(initialize).parameters
+        except (TypeError, ValueError):
+            parameters = None
+        if name is not None and parameters and "last_failed_node_name" in parameters:
+            initialize(last_failed_node_name=name)
+        else:
+            initialize()
+    except Exception:
+        pass  # still unreachable; the next read tries again
+
+
+def _mget_once(client: Any, keys: list[str]) -> list[Any]:
+    """One MGET attempt, without a cluster client's own retry loop.
+
+    A cluster client answers TRYAGAIN by re-sending the same MGET up to 16
+    times, sleeping between the later ones (about 0.4 s), before it gives up.
+    While a slot is straddling a migration every one of those fails. Asking
+    the slot's node directly returns the first TRYAGAIN/ASK at once, so the
+    caller can go per key.
+
+    A node that timed out is not asked a second time through the cluster
+    client (that would wait out the same timeout again): the topology is
+    re-read with that node asked last, so the next read finds a promoted
+    replica, and the error is raised. A connection that failed at once (a
+    refused or reset connection, e.g. a dead old owner after a completed
+    failover) cost no timeout: after the same re-read the cluster client is
+    asked. A client-side connection error (an exhausted pool, refused
+    credentials) is raised without a re-read. Any other failure (MOVED, a down
+    cluster) is left to the cluster client, which follows redirections and
+    re-reads the topology itself.
+    """
+    slot = _slot_node(client, keys[0])
+    if slot is not None:
+        primary, node = slot
+        try:
+            return list(node.mget(keys))
+        except Exception as exc:
+            if _is_cluster_move(exc) or isinstance(exc, _NOT_A_NODE_FAILURE):
+                raise
+            if isinstance(exc, _NODE_UNREACHABLE):
+                _refresh_topology(client, primary)
+                if isinstance(exc, _NODE_TIMED_OUT):
+                    raise
+    return list(client.mget(keys))
+
+
+def redis_mget_bounded(client: Any, keys: list[str]) -> list[Any]:
+    """MGET that degrades to per-key GETs when a slot is migrating.
+
+    ASK/TRYAGAIN means some keys of a multi-key command already moved. Each
+    key is then fetched on its own (the client follows ASK per key); callers
+    still verify digests and generations, so a mixed pair is a clean miss.
+    Retries are bounded and end in a named miss, never a loop. A cluster
+    client's exhausted redirection budget (exactly ``ClusterError("TTL
+    exhausted.")``) is probed the same way: a straddling slot then answers
+    per key, and a flapping topology fails again and is raised. Any other
+    ``ClusterError``, and a cluster or master that is down, is not a
+    migration: that error is raised unchanged.
+    """
+    try:
+        return _mget_once(client, keys)
+    except Exception as exc:
+        if not (_is_cluster_move(exc) or _retries_exhausted(exc)):
+            raise
+    return [redis_get_bounded(client, key) for key in keys]
 
 
 class RedisMirror:
@@ -1323,7 +1844,12 @@ class RedisMirror:
     def put(self, manifest: dict[str, Any]) -> None:
         blob = encode(manifest, self.limits)
         self.client.set(self.key(manifest), blob, ex=self.ttl)
-        raw = self.client.get(self.key(manifest))
+        try:
+            raw = redis_get_bounded(self.client, self.key(manifest))
+        except ProductionError as exc:
+            # A slot still migrating after the bounded retries: the copy is
+            # not confirmed, which the worker already treats as transient.
+            raise ProductionError("mirror_publication_unconfirmed") from exc
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8")
         require(raw == blob, "mirror_publication_unconfirmed")
@@ -1333,7 +1859,7 @@ class RedisMirror:
         self.client.delete(self.prefix + "current")
 
     def get(self, manifest: dict[str, Any]) -> dict[str, Any] | None:
-        raw = self.client.get(self.key(manifest))
+        raw = redis_get_bounded(self.client, self.key(manifest))
         if raw is None:
             return None
         if isinstance(raw, bytes):
@@ -1480,6 +2006,64 @@ class ReadResult:
     detail: Mapping[str, Any] | None = None
 
 
+def _is_async(authorize: Any) -> bool:
+    """Whether calling ``authorize`` would return an awaitable.
+
+    ``functools.wraps`` chains, ``partial`` and bound methods are seen
+    through, and so is a callable object's ``__call__``.
+    """
+    seen = 0
+    while seen < 100:
+        seen += 1
+        if inspect.iscoroutinefunction(authorize) or inspect.isasyncgenfunction(
+            authorize
+        ):
+            return True
+        if isinstance(authorize, functools.partial):
+            authorize = authorize.func
+        elif getattr(authorize, "__wrapped__", None) is not None:
+            authorize = authorize.__wrapped__
+        elif not inspect.isroutine(authorize) and callable(authorize):
+            call = getattr(type(authorize), "__call__", None)
+            if call is None or call is authorize:
+                return False
+            authorize = call
+        else:
+            return False
+    return False
+
+
+def _with_view(authorize: Callable[..., bool]) -> Callable[..., bool]:
+    """``authorize`` as ``(subject, context, view)``, decided once.
+
+    The authority view is part of the authorizer protocol. The rule, by the
+    callable's own signature (``functools.wraps`` and ``partial`` are seen
+    through, as ``inspect.signature`` does):
+
+    - three or more *required* positional parameters: it is called with
+      ``(subject, context, view)``;
+    - anything else, including an optional third parameter, a bare ``*args``
+      and a callable with no readable signature: it is a two-argument
+      authorizer and is called with ``(subject, context)``. An optional third
+      parameter of an existing authorizer never silently receives the view.
+
+    An authorizer that needs the view therefore declares it as a required
+    third parameter. A two-argument wrapper around one cannot supply it; that
+    read is refused as ``authorizer_protocol_mismatch``.
+    """
+    try:
+        parameters = list(inspect.signature(authorize).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    required = sum(
+        p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty
+        for p in parameters
+    )
+    if required >= 3:
+        return authorize
+    return lambda subject, context, view: authorize(subject, context)
+
+
 class Reader:
     def __init__(
         self,
@@ -1487,7 +2071,7 @@ class Reader:
         identity: Identity,
         tokens: TokenAuthority,
         mirror: RedisMirror,
-        authorize: Callable[[str, str], bool],
+        authorize: Callable[..., bool],
         *,
         retry_races: bool = True,
     ) -> None:
@@ -1499,6 +2083,10 @@ class Reader:
             authorize,
         )
         self.retry_races = retry_races
+        # A coroutine function would hand back an un-awaited coroutine, which
+        # is truthy whatever it would decide. The protocol is synchronous.
+        require(not _is_async(authorize), "authorizer_protocol_mismatch")
+        self._authorize = _with_view(authorize)
 
     def read(
         self, key: str, token: str, *, isolation: str = "read_committed"
@@ -1565,10 +2153,26 @@ class Reader:
             seen = self._position(doc)
             require(doc["identity"] == asdict(self.identity), "identity_mismatch")
             grant = self.tokens.verify(token, self.identity, doc["policy_epoch"])
-            require(
-                self.authorize(grant["subject"], grant["context"]),
-                "authorization_denied",
-            )
+            # The authorizer is handed this attempt's single authority view: its
+            # slot and lease checks must judge the same document this read is
+            # certified against, never a second read of the row.
+            try:
+                authorized = self._authorize(
+                    grant["subject"], grant["context"], (doc, now)
+                )
+            except TypeError as exc:
+                # Not an outage: the authorizer (or a wrapper around it) was
+                # called with arguments it does not take.
+                raise ProductionError("authorizer_protocol_mismatch") from exc
+            # Only ``True`` allows. A coroutine, ``"False"``, ``1`` or any
+            # other truthy object is not an answer, and never an ALLOW.
+            if inspect.isawaitable(authorized):
+                close = getattr(authorized, "close", None)
+                if callable(close):
+                    close()  # no "never awaited" warning, nothing left pending
+                raise ProductionError("authorizer_protocol_mismatch")
+            require(type(authorized) is bool, "authorizer_protocol_mismatch")
+            require(authorized is True, "authorization_denied")
             require(doc["status"] == "ready", "source_not_ready")
             require(doc["expires"] > now, "owner_offline")
             # ``updated`` is never written above the authority's own ``now``,

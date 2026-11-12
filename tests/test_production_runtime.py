@@ -493,3 +493,95 @@ def test_schema_preflight_still_admits_filtered_shapes_it_can_hold(
         {"id": 2, "flag": False, "name": "b ", "amount": Decimal(2)},
     ]
     binding.build({"public.items": rows})
+
+
+NAMED = {
+    "public.items": {
+        "columns": [["id", "int4"], ["amount", "numeric"], ["name", "text"]],
+        "primary_key": ["id"],
+    },
+    "public.labels": {"columns": [["id", "int4"]], "primary_key": ["id"]},
+    "public.keyed": {
+        "columns": [["id", "int4"], ["code", "int4"]],
+        "primary_key": ["code"],
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "sql, reason",
+    [
+        ("SELECT SUM(missing) FROM public.items", "query_column_not_in_source"),
+        (
+            "SELECT COUNT(*) FROM public.items WHERE missing = 1",
+            "query_column_not_in_source",
+        ),
+        (
+            "SELECT missing, COUNT(*) FROM public.items GROUP BY missing",
+            "query_column_not_in_source",
+        ),
+        (
+            "SELECT COUNT(DISTINCT missing) FROM public.items",
+            "query_column_not_in_source",
+        ),
+        ("SELECT SUM(name) FROM public.items", "aggregate_source_type_unverified"),
+        (
+            "SELECT SUM(name) FROM public.items WHERE id > 0",
+            "aggregate_source_type_unverified",
+        ),
+        (
+            "TOPK SELECT id, amount FROM public.items ORDER BY amount DESC, id ASC LIMIT 2",
+            None,
+        ),
+        (
+            "TOPK SELECT id, code FROM public.keyed ORDER BY id ASC LIMIT 2",
+            "topk_key_not_source_unique",
+        ),
+        (
+            # Keyed by a text column that is not the primary key: the sample
+            # build fails on it too, so it must run after the named check.
+            "TOPK:name SELECT id, amount FROM public.items "
+            "ORDER BY amount DESC, name ASC LIMIT 2",
+            "topk_key_not_source_unique",
+        ),
+        (
+            "JOIN SELECT COUNT(*) FROM public.items o JOIN public.labels l "
+            "ON o.id = l.id WHERE o.missing = 1",
+            "join_column_not_in_source",
+        ),
+        (
+            "JOIN SELECT COUNT(*) FROM public.items o JOIN public.keyed l ON o.id = l.id",
+            "join_key_not_source_primary",
+        ),
+        (
+            "JOIN SELECT SUM(o.name) FROM public.items o JOIN public.labels l "
+            "ON o.id = l.id",
+            "aggregate_source_type_unverified",
+        ),
+        (
+            "SET SELECT amount FROM public.items EXCEPT SELECT code FROM public.keyed",
+            "set_key_not_source_primary",
+        ),
+    ],
+)
+def test_schema_preflight_keeps_the_name_of_each_refusal(sql, reason):
+    kind, _, rest = sql.partition(" ")
+    if kind.startswith("TOPK"):
+        unique_key = (kind.partition(":")[2] or "id",)
+        parsed = parse_sql(rest, dialect="postgres", unique_key=unique_key)
+    elif kind == "JOIN":
+        parsed = parse_join_sql(rest)
+    elif kind == "SET":
+        parsed = parse_set_sql(rest)
+    else:
+        parsed = parse_sql(sql, dialect="postgres")
+    assert parsed.is_supported, parsed.reason
+    catalog = RuntimeCatalog(
+        [Binding("out", parsed.shape, ReadContext({}, source_id="pg"))]
+    )
+    if reason is None:
+        catalog.validate_schema(NAMED)
+        return
+    with pytest.raises(ProductionError) as refusal:
+        catalog.validate_schema(NAMED)
+    assert str(refusal.value) == reason

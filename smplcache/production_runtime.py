@@ -194,20 +194,6 @@ class RuntimeCatalog:
             require(
                 shape.required_evidence() <= row.keys(), "query_column_not_in_source"
             )
-            # Key columns are checked from the declared column types alone. The
-            # sample build below only keys rows its predicate admits, so a
-            # filtered shape would otherwise pass here and fail at bootstrap.
-            for column in shape.group_cols:
-                _checked_group_atom(row[column])
-            if shape.count_distinct:
-                exact_value_key(row[shape.agg_col or ""], shape.distinct_text_profile)
-            if shape.topk is not None:
-                for column in {
-                    *shape.topk.columns,
-                    *shape.topk.unique_key,
-                    *(term.column for term in shape.topk.order),
-                }:
-                    exact_value_key(row[column], shape.topk.text_profile)
             shape.predicate.matches(row)
             if shape.aggregate_filter is not None:
                 shape.aggregate_filter.predicate.matches(row)
@@ -230,12 +216,23 @@ class RuntimeCatalog:
                     >= set(metadata[relation]["primary_key"]),
                     "topk_key_not_source_unique",
                 )
+            # Key columns are checked from the declared column types alone. The
+            # sample build at the end only keys rows its predicate admits, so a
+            # filtered shape would otherwise pass here and fail at bootstrap.
+            for column in shape.group_cols:
+                _checked_group_atom(row[column])
+            if shape.count_distinct:
+                exact_value_key(row[shape.agg_col or ""], shape.distinct_text_profile)
+            if shape.topk is not None:
+                for column in {
+                    *shape.topk.columns,
+                    *shape.topk.unique_key,
+                    *(term.column for term in shape.topk.order),
+                }:
+                    exact_value_key(row[column], shape.topk.text_profile)
 
         try:
             for binding in self.bindings:
-                # Build against one sample row so shapes the runtime cannot hold
-                # (for example GROUP BY on a boolean) fail before any slot exists.
-                binding.build({rel: [dict(samples[rel])] for rel in binding.relations})
                 shape = binding.bound_shape
                 if isinstance(shape, QueryShape):
                     single(shape)
@@ -266,10 +263,6 @@ class RuntimeCatalog:
                             "set_source_text_profile_mismatch",
                         )
                 else:
-                    for qualifier, column in shape.group_cols:
-                        _checked_group_atom(
-                            samples[shape.qualifier_to_relation(qualifier)][column]
-                        )
                     for relation in shape.relations():
                         dependencies = shape.table_dependency_set(relation)
                         require(
@@ -314,6 +307,14 @@ class RuntimeCatalog:
                             type(value) is int or isinstance(value, Decimal),
                             "aggregate_source_type_unverified",
                         )
+                    for qualifier, column in shape.group_cols:
+                        _checked_group_atom(
+                            samples[shape.qualifier_to_relation(qualifier)][column]
+                        )
+                # Last, so the named refusals above keep their names: build
+                # against one sample row, so shapes the runtime cannot hold
+                # fail before any slot exists.
+                binding.build({rel: [dict(samples[rel])] for rel in binding.relations})
         except (TypeError, KeyError, ValueError) as exc:
             raise ProductionError("query_source_type_or_column_mismatch") from exc
 

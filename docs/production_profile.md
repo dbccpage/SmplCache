@@ -441,9 +441,13 @@ one signed head and one slot acknowledgement per committed transaction, so a
 reader can observe every committed state. With a larger value the worker folds
 up to that many already-committed transactions into one generation per poll.
 The final state is the same as publishing them one by one, but intermediate
-states are never published, so readers skip them. A coalesced peek decodes at
-most `max_bytes` of WAL past the durable offset, and each empty transaction
-still counts as one event. If a coalesced generation would exceed the limits,
+states are never published, so readers skip them. A coalesced peek decodes
+only commits whose commit record starts within `max_bytes` of WAL past the
+durable offset (PostgreSQL's `upto_lsn` stops after the first record that
+reaches that point, so a commit record crossing it is included, and the
+published offset, which is the end of that record, can pass the window by
+less than one commit record), and each empty transaction still counts as one
+event. If a coalesced generation would exceed the limits,
 the worker publishes the longest prefix that fits and acknowledges only that
 prefix.
 Redis retains one generation per namespace, with an expiry; configure a bounded

@@ -973,39 +973,110 @@ def test_production_continuous_writes_keep_bounded_reads_fresh_past_max_lag():
         assert_oracle(s)
 
 
-def test_production_coalesced_peek_decodes_a_bounded_wal_window():
-    """Review P1-3: one poll decodes at most max_bytes of WAL past the offset."""
+@pytest.mark.parametrize("background", [False, True])
+def test_production_coalesced_peek_decodes_a_bounded_wal_window(
+    monkeypatch, background
+):
+    """Review P1-3: one poll decodes only commits whose commit record starts
+    within ``max_bytes`` of WAL past the offset.
+
+    PostgreSQL stops decoding after the first WAL record that reaches the
+    window's end (``upto_lsn``), so a commit record that crosses it is
+    decoded too, and its row's LSN, which becomes the published offset, is
+    that record's end. The offset can therefore pass ``offset + max_bytes``
+    by less than one commit record, never by decoded data beyond it: only
+    the last decoded commit may end past the window, and that record starts
+    inside it (``pg_walinspect`` shows it). ``background`` runs ANALYZE
+    while the backlog drains; its commit records carry catalog invalidations
+    and are larger, which makes a crossing likely (a plain UPDATE's commit
+    record is a few dozen bytes)."""
+    import psycopg
+    from smplcache.debezium import parse_postgres_lsn
+
     limits = Limits(max_bytes=128 * 1024)
-    with native(limits=limits) as s:
-        table = f'"{s["schema"]}".items'
-        for _ in range(3000):  # several max_bytes windows of WAL
-            s["conn"].execute(f"UPDATE {table} SET amount = amount + 1 WHERE id = 1")
-        source = s["worker"].source
-        # A large coalesce cap, so the WAL window (not the count) binds; the
-        # oversized generations it yields also exercise prefix publication.
-        s["worker"].max_coalesce = 1024
-        uptos: list[tuple[int, int]] = []
-        original = source._peek_rows
+    stop = threading.Event()
+    with (
+        scratch_database() as (dsn, _),
+        _env(monkeypatch, dsn),
+        native(limits=limits) as s,
+    ):
+        s["conn"].execute("CREATE EXTENSION pg_walinspect")
 
-        def recorded(conn, upto, count, origin):
-            uptos.append((upto, count))
-            return original(conn, upto, count, origin)
+        def analyze():
+            with psycopg.connect(dsn, autocommit=True) as other:
+                while not stop.is_set():
+                    other.execute("ANALYZE pg_catalog.pg_class")
+                    time.sleep(0.01)
 
-        source._peek_rows = recorded
-        steps, windowed = [], 0
-        for _ in range(400):
-            before = s["authority"].view()[0]["manifest"]["offset"]
-            uptos.clear()
-            if not s["worker"].poll():
-                break
-            after = s["authority"].view()[0]["manifest"]["offset"]
-            steps.append(after - before)
-            coalesced = [upto for upto, count in uptos if count > 1]
-            assert coalesced and coalesced[0] <= before + limits.max_bytes
-            windowed += coalesced[0] == before + limits.max_bytes
-            assert after <= before + limits.max_bytes or uptos[-1][1] == 1
-        assert len(steps) > 1, steps  # the backlog took several bounded polls
-        assert windowed, "the WAL window never bounded a peek"
+        churn = threading.Thread(target=analyze)
+        if background:
+            churn.start()
+        try:
+            table = f'"{s["schema"]}".items'
+            for _ in range(3000):  # several max_bytes windows of WAL
+                s["conn"].execute(
+                    f"UPDATE {table} SET amount = amount + 1 WHERE id = 1"
+                )
+            # The backlog's end: with ANALYZE running the slot is never idle.
+            backlog = parse_postgres_lsn(
+                s["conn"].execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
+            )
+            source = s["worker"].source
+            # A large coalesce cap, so the WAL window (not the count) binds;
+            # the oversized generations it yields also exercise prefix
+            # publication.
+            s["worker"].max_coalesce = 1024
+            peeks: list[tuple[int, int, list[int]]] = []
+            original = source._peek_rows
+
+            def recorded(conn, upto, count, origin):
+                rows = original(conn, upto, count, origin)
+                peeks.append((upto, count, [parse_postgres_lsn(r[0]) for r in rows]))
+                return rows
+
+            source._peek_rows = recorded
+            steps, windowed, crossed = [], 0, 0
+            for _ in range(400):
+                before = s["authority"].view()[0]["manifest"]["offset"]
+                peeks.clear()
+                if before >= backlog or not s["worker"].poll():
+                    break
+                after = s["authority"].view()[0]["manifest"]["offset"]
+                steps.append(after - before)
+                coalesced = [(upto, lsns) for upto, count, lsns in peeks if count > 1]
+                assert coalesced and coalesced[0][0] <= before + limits.max_bytes
+                upto, lsns = coalesced[0]
+                windowed += upto == before + limits.max_bytes
+                # Only the last decoded commit may end past the window.
+                assert all(lsn <= upto for lsn in lsns[:-1]), (upto, lsns[-3:])
+                if after > before + limits.max_bytes and peeks[-1][1] != 1:
+                    assert after == lsns[-1] > upto, (after, upto, lsns[-3:])
+                    record = (
+                        s["conn"]
+                        .execute(
+                            "SELECT start_lsn::text, resource_manager, record_type"
+                            " FROM pg_get_wal_records_info(%s::pg_lsn, %s::pg_lsn)"
+                            " WHERE end_lsn = %s::pg_lsn",
+                            (lsn_text(before), lsn_text(after), lsn_text(after)),
+                        )
+                        .fetchone()
+                    )
+                    assert record is not None, (before, after)
+                    assert record[1] == "Transaction" and record[2].startswith(
+                        "COMMIT"
+                    ), record
+                    assert parse_postgres_lsn(record[0]) < upto, (record, upto)
+                    crossed += 1
+            assert len(steps) > 1, steps  # the backlog took several bounded polls
+            assert windowed, "the WAL window never bounded a peek"
+        finally:
+            stop.set()
+            if churn.is_alive():
+                churn.join(30)
+        _record_bound(
+            f"coalesced-peek-window-{background}",
+            {"background": background, "polls": len(steps), "crossed": crossed},
+        )
         catch_up(s)
         assert_oracle(s)
 

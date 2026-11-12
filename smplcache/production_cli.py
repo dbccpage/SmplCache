@@ -26,10 +26,14 @@ from smplcache.production import (
     binary_fingerprint,
     require,
 )
-from smplcache.production_postgres import PostgresSource, PostgresWorker
+from smplcache.production_postgres import (
+    DEFAULT_MAX_SLOT_LAG_BYTES,
+    PostgresSource,
+    PostgresWorker,
+)
 from smplcache.production_runtime import Binding, RuntimeCatalog
 
-OPTIONAL_FIELDS = frozenset({"max_coalesce"})
+OPTIONAL_FIELDS = frozenset({"max_coalesce", "max_slot_lag_bytes"})
 DEFAULT_MAX_COALESCE = 64
 
 
@@ -58,6 +62,13 @@ def configuration(path: Path) -> dict[str, Any]:
     require(
         type(coalesce) is int and 1 <= coalesce <= 1024,
         "invalid_configuration_max_coalesce",
+    )
+    # WAL the worker may leave unconfirmed before reads are refused
+    # (``source_slot_lag_exceeded``).
+    slot_lag = config.get("max_slot_lag_bytes", DEFAULT_MAX_SLOT_LAG_BYTES)
+    require(
+        type(slot_lag) is int and slot_lag > 0,
+        "invalid_configuration_max_slot_lag_bytes",
     )
     for name in (
         "namespace",
@@ -118,7 +129,12 @@ def prepare(
     # This process is the single worker: reuse one source session and one
     # control session instead of reconnecting for every call.
     source = PostgresSource(
-        dsn, config["slot"], catalog.relations, limits=limits, persistent=True
+        dsn,
+        config["slot"],
+        catalog.relations,
+        limits=limits,
+        persistent=True,
+        max_slot_lag_bytes=config.get("max_slot_lag_bytes", DEFAULT_MAX_SLOT_LAG_BYTES),
     )
     incarnation, schema = source.inspect()
     identity = Identity(
@@ -164,6 +180,15 @@ def main(argv: list[str] | None = None) -> int:
                         "limits": asdict(authority.limits),
                         "max_coalesce": config.get(
                             "max_coalesce", DEFAULT_MAX_COALESCE
+                        ),
+                        "max_slot_lag_bytes": config.get(
+                            "max_slot_lag_bytes", DEFAULT_MAX_SLOT_LAG_BYTES
+                        ),
+                        # Namespaces an older-release worker holds now; a
+                        # worker of this release refuses to take a lease
+                        # (control_origin_cutover_incomplete) until none is.
+                        "control_origin_cutover_blockers": (
+                            authority.cutover_blockers()
                         ),
                         **catalog.numeric_report(),
                     }

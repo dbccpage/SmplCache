@@ -93,6 +93,215 @@ class Limits:
         )
 
 
+CONTROL_ORIGIN_PREFIX = "smplcache_control_v1_"
+# Control writes run under one of a FIXED pool of replication origins per
+# database. PostgreSQL keeps one replication-state slot (out of
+# ``max_replication_slots``, cluster-wide) for every origin that has ever been
+# set up in a session, until that origin is dropped. An origin per namespace
+# would therefore exhaust the cluster after a handful of namespaces, and one
+# origin per database would serialize every namespace's control writes. A pool
+# bounds the cost at ``CONTROL_ORIGIN_POOL`` states per database (plus one for
+# the pre-pool per-database origin ``smplcache_control_v1_<dboid>`` if an older
+# release created it), independent of the number of namespaces, so creating or
+# deleting a namespace never allocates or needs to release an origin.
+CONTROL_ORIGIN_POOL = 4
+
+
+def _namespace_hash(namespace: str) -> bytes:
+    return hashlib.sha256(b"smplcache.control.v1:" + namespace.encode()).digest()
+
+
+def control_origin_index(namespace: str) -> int:
+    """The namespace's fixed position in the control-origin pool."""
+    return int.from_bytes(_namespace_hash(namespace)[:8], "big") % CONTROL_ORIGIN_POOL
+
+
+def control_origin_names(database_oid: int | str) -> list[str]:
+    """Every origin a control write in this database may run under: the pool,
+    then the pre-pool per-database origin an older release may have left."""
+    return [
+        f"{CONTROL_ORIGIN_PREFIX}{database_oid}_p{index}"
+        for index in range(CONTROL_ORIGIN_POOL)
+    ] + [f"{CONTROL_ORIGIN_PREFIX}{database_oid}"]
+
+
+def advisory_lock_key(namespace: str) -> int:
+    """Stable ``pg_advisory_lock(bigint)`` key for a namespace's control writes.
+
+    PostgreSQL allows one active session per replication origin, so the lock
+    must cover exactly the origin a write selects: the key is a function of
+    the namespace's pool position, and two namespaces contend only when they
+    share a pool origin (never across databases: advisory locks are
+    per-database, like the origin names).
+
+    Key space: the single-``bigint`` advisory lock form, with the key being
+    the first 8 bytes (big-endian, signed) of
+    ``SHA-256("smplcache.control.v1.origin-lock:" + <pool index>)``. Any other
+    advisory lock in the same database must use a different SHA-256 domain
+    tag (or the two-``int4`` form, which PostgreSQL keeps separate), so it
+    cannot coincide with these ``CONTROL_ORIGIN_POOL`` keys except by a
+    64-bit hash collision.
+    """
+    return _origin_lock_key(control_origin_index(namespace))
+
+
+def _origin_lock_key(index: int) -> int:
+    digest = hashlib.sha256(b"smplcache.control.v1.origin-lock:%d" % index).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+# Serializes first-start initialization (the control table and the pool
+# origins) across every namespace of a database. Same single-``bigint``
+# advisory form as the pool keys, under its own SHA-256 domain, so it meets
+# neither them nor a two-``int4`` advisory key.
+CONTROL_INIT_LOCK_KEY = int.from_bytes(
+    hashlib.sha256(b"smplcache.control.v1.init-lock").digest()[:8], "big", signed=True
+)
+
+
+# How long a start waits for the one lock it needs to create something that
+# is missing (the control table, or a pool origin). A start that finds
+# everything in place takes no lock at all.
+CONTROL_LOCK_WAIT_MS = 5000
+
+
+# Every control document has these fields. A PostgreSQL document written by
+# this release also has POOL_DOCUMENT_FIELDS: ``control_origins`` is the
+# marker that its worker filters the whole origin pool, and ``origin_ids``
+# binds each control origin's name to the numeric identifier the slot's
+# filter uses (``None`` until the namespace is bound).
+DOCUMENT_FIELDS = frozenset(
+    {
+        "version",
+        "identity",
+        "fence",
+        "owner",
+        "expires",
+        "generation",
+        "policy_epoch",
+        "status",
+        "reason",
+        "updated",
+        "manifest",
+        "history",
+    }
+)
+POOL_DOCUMENT_FIELDS = frozenset({"control_origins", "origin_ids"})
+CONTROL_ORIGINS_MARKER = "pool-v1"
+
+# Namespaces of this database, other than the given one, whose lease is live
+# (``expires`` past the given server time) and whose document lacks the pool
+# marker: an older worker, which filters only the pre-pool origin. Only the
+# document's top-level pairs are inspected (the wire form is
+# ``["dict", [[key, value], ...]]`` with tagged scalars), in strict mode with
+# errors suppressed, so data nested in a manifest cannot pose as either field.
+_CUTOVER_BLOCKERS_SQL = (
+    "SELECT namespace FROM public.smplcache_control WHERE namespace <> %s"
+    " AND jsonb_path_exists(document::jsonb,"
+    ' \'strict $ ? (@[0] == "dict")[1][*] ? (@[0][0] == "str"'
+    ' && @[0][1] == "expires" && @[1][0] == "int" && @[1][1] > $now)\','
+    " jsonb_build_object('now', %s::bigint), true)"
+    " AND NOT jsonb_path_exists(document::jsonb,"
+    ' \'strict $[1][*] ? (@[0][0] == "str" && @[0][1] == "control_origins"'
+    ' && @[1][0] == "str" && @[1][1] == "' + CONTROL_ORIGINS_MARKER + "\")',"
+    " '{}', true)"
+    " ORDER BY namespace LIMIT 100"
+)
+
+
+def _lock_unless(
+    conn: Any, key: int, wait_ms: int, reason: str, done: Callable[[], bool]
+) -> bool:
+    """Take session advisory lock ``key``, unless ``done()`` comes true first.
+
+    Returns whether the lock is now held. A lock that stays taken while the
+    work stays undone for ``wait_ms`` is refused with ``reason``. The lock is
+    polled, not waited for, so the refusal is a named one and the connection
+    stays usable; nothing is held or left open between polls.
+    """
+    deadline = time.monotonic_ns() + wait_ms * 1_000_000
+    while True:
+        finished = done()
+        got = (
+            not finished
+            and conn.execute("SELECT pg_try_advisory_lock(%s)", (key,)).fetchone()[0]
+        )
+        conn.commit()
+        if finished or got:
+            return bool(got)
+        require(time.monotonic_ns() < deadline, reason)
+        time.sleep(0.02)
+
+
+def _under_lock(conn: Any, key: int, work: Callable[[], None]) -> None:
+    """Run ``work`` and commit it, then release held advisory lock ``key``."""
+    try:
+        work()
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+            conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+            conn.commit()
+        except Exception:
+            # The caller discards a connection whose statement failed, and
+            # closing the session releases the lock.
+            pass
+        raise
+    conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+    conn.commit()
+
+
+def ensure_control_origins(conn: Any, pool: list[str], wait_ms: int) -> None:
+    """Create whichever origins of ``pool`` (in pool order) are missing.
+
+    Existence is read without any lock, so with the whole pool in place this
+    waits for nobody. A missing origin is created under its own pool lock,
+    the lock every control write on that origin holds, after checking again
+    under it; one lock at a time. If that lock cannot be had within
+    ``wait_ms`` while the origin is still missing, this refuses with
+    ``control_origin_lock_timeout``.
+    """
+    present = (
+        conn.execute(
+            "SELECT array_agg(roname) FROM pg_replication_origin"
+            " WHERE roname = ANY(%s)",
+            (pool,),
+        ).fetchone()[0]
+        or []
+    )
+    conn.commit()
+    for index, origin in enumerate(pool):
+        if origin in present:
+            continue
+
+        def exists(origin: str = origin) -> bool:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
+                ).fetchone()
+                is not None
+            )
+
+        def create(origin: str = origin) -> None:
+            if not exists(origin):
+                conn.execute("SELECT pg_replication_origin_create(%s)", (origin,))
+
+        key = _origin_lock_key(index)
+        if _lock_unless(conn, key, wait_ms, "control_origin_lock_timeout", exists):
+            _under_lock(conn, key, create)
+
+
+def control_origin_name(database_oid: int | str, namespace: str) -> str:
+    """The pool origin (within one database) for a namespace's control writes.
+
+    ``<prefix><dboid>_p<index>``. The source filters exactly
+    ``control_origin_names(dboid)``, so an origin of another database is
+    never filtered, whatever its OID starts with.
+    """
+    return control_origin_names(database_oid)[control_origin_index(namespace)]
+
+
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
@@ -343,18 +552,73 @@ class Authority:
         self._guard = threading.RLock()
         self.last_committed: dict[str, Any] | None = None
         self.marker = "%s" if postgres else "?"
-        with self._connection() as conn:
-            if postgres:
-                origin = conn.execute(
-                    "SELECT 'smplcache_control_v1_' || oid::text FROM pg_database WHERE datname=current_database()"
+        # Fixed for the life of this authority (one database, one namespace):
+        # computed once, not on every control write.
+        self._lock_key = advisory_lock_key(namespace)
+        self._origin: str | None = None
+        self._names: list[str] = []
+        self._pool: list[str] = []
+        try:
+            with self._connection(write=not postgres) as conn:
+                if postgres:
+                    self._initialize(conn)
+                else:
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
+                    )
+                    conn.commit()
+        except BaseException:
+            # A refused start (a named lock timeout) leaves a persistent
+            # session open, and nobody holds the authority to close it.
+            self.close()
+            raise
+
+    def _initialize(self, conn: Any) -> None:
+        """Create the control table and the origin pool, whichever is missing.
+
+        What exists is read without a lock, so a start on a database that has
+        both takes no shared lock and waits for nobody, whatever any writer
+        or other start is doing. Authorities of any namespaces may start
+        together on a database that has neither. ``CREATE TABLE IF NOT
+        EXISTS`` is not safe against a concurrent creator, so a missing table
+        is created under the database-wide init lock; a missing pool origin
+        is created under its own pool lock (``ensure_control_origins``). The
+        source filters on the whole pool and never peeks unless all of it
+        exists, so all of it is created here, not only this namespace's
+        member (an unused origin holds no replication-origin state). A lock
+        that cannot be had in ``CONTROL_LOCK_WAIT_MS`` is a named refusal.
+        """
+
+        def table_exists() -> bool:
+            return bool(
+                conn.execute(
+                    "SELECT to_regclass('public.smplcache_control') IS NOT NULL"
                 ).fetchone()[0]
-                if not conn.execute(
-                    "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
-                ).fetchone():
-                    conn.execute("SELECT pg_replication_origin_create(%s)", (origin,))
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {'public.' if postgres else ''}smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
             )
+
+        def create_table() -> None:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS public.smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
+            )
+
+        if _lock_unless(
+            conn,
+            CONTROL_INIT_LOCK_KEY,
+            CONTROL_LOCK_WAIT_MS,
+            "control_init_lock_timeout",
+            table_exists,
+        ):
+            _under_lock(conn, CONTROL_INIT_LOCK_KEY, create_table)
+        self._origin_name(conn)
+        ensure_control_origins(conn, self._pool, CONTROL_LOCK_WAIT_MS)
+
+    @staticmethod
+    def _ensure_origin(conn: Any, origin: str) -> None:
+        """Create ``origin`` if it is missing. The caller holds its pool lock."""
+        if not conn.execute(
+            "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
+        ).fetchone():
+            conn.execute("SELECT pg_replication_origin_create(%s)", (origin,))
             conn.commit()
 
     @classmethod
@@ -382,6 +646,62 @@ class Authority:
                 conn.close()
                 raise
         return conn
+
+    def _origin_name(self, conn: Any) -> str:
+        if self._origin is None:
+            oid = conn.execute(
+                "SELECT oid::text FROM pg_database WHERE datname=current_database()"
+            ).fetchone()[0]
+            self._names = control_origin_names(oid)
+            self._pool = self._names[:CONTROL_ORIGIN_POOL]
+            self._origin = control_origin_name(oid, self.namespace)
+        return self._origin
+
+    def _origin_ids(self, conn: Any) -> dict[str, int]:
+        """The numeric identifier of each control origin of this database
+        that exists now: the whole pool (refused otherwise) and the pre-pool
+        origin if an older release left it."""
+        self._origin_name(conn)
+        ids = {
+            str(name): int(ident)
+            for name, ident in conn.execute(
+                "SELECT roname, roident FROM pg_replication_origin"
+                " WHERE roname = ANY(%s)",
+                (self._names,),
+            ).fetchall()
+        }
+        require(all(name in ids for name in self._pool), "control_origin_required")
+        return ids
+
+    def _cutover_blockers(self, conn: Any, now: int) -> list[str]:
+        if not self.postgres:
+            return []
+        return [
+            str(row[0])
+            for row in conn.execute(
+                _CUTOVER_BLOCKERS_SQL, (self.namespace, now)
+            ).fetchall()
+        ]
+
+    def cutover_blockers(self) -> list[str]:
+        """Other namespaces of this database (at most 100) that a worker of
+        an older release holds now: their lease is live and their document
+        lacks the pool marker. While any exists, :meth:`acquire` refuses
+        with ``control_origin_cutover_incomplete``."""
+        if not self.postgres:
+            return []
+        with self._connection(write=False) as conn:
+            if not conn.execute(
+                "SELECT to_regclass('public.smplcache_control') IS NOT NULL"
+            ).fetchone()[0]:
+                conn.rollback()
+                return []
+            now = _integer_ms(
+                conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
+            )
+            blockers = self._cutover_blockers(conn, now)
+            conn.rollback()
+            return blockers
 
     @staticmethod
     def _alive(conn: Any) -> bool:
@@ -415,7 +735,10 @@ class Authority:
 
         PostgreSQL 16 permits one active session per replication origin, so
         origin setup is serialized by a session advisory lock that is held only
-        for the duration of one write and released afterwards. With
+        for the duration of one write and released afterwards. The origin is
+        the namespace's member of a fixed per-database pool and the lock key
+        covers exactly that origin (``advisory_lock_key``), so namespaces on
+        different pool origins never wait for each other. With
         ``persistent=True`` (one worker process), the same connection is reused
         across calls; any non-refusal failure discards it.
         """
@@ -441,20 +764,18 @@ class Authority:
             healthy = True
             try:
                 if self.postgres and write:
-                    conn.execute("SELECT pg_advisory_lock(734981206)")
+                    conn.execute("SELECT pg_advisory_lock(%s)", (self._lock_key,))
                     locked = True
-                    origin = conn.execute(
-                        "SELECT 'smplcache_control_v1_' || oid::text FROM pg_database WHERE datname=current_database()"
-                    ).fetchone()[0]
-                    exists = conn.execute(
-                        "SELECT 1 FROM pg_replication_origin WHERE roname=%s",
-                        (origin,),
-                    ).fetchone()
-                    if exists:
-                        conn.execute(
-                            "SELECT pg_replication_origin_session_setup(%s)", (origin,)
-                        )
-                        origin_selected = True
+                    origin = self._origin_name(conn)
+                    # A control write never runs without its origin: the
+                    # source would decode it as a change of its own and
+                    # publish again, endlessly. If the origin was dropped it
+                    # is recreated here, under the lock that covers it.
+                    self._ensure_origin(conn, origin)
+                    conn.execute(
+                        "SELECT pg_replication_origin_session_setup(%s)", (origin,)
+                    )
+                    origin_selected = True
                     conn.commit()
                 yield conn
             except BaseException as exc:
@@ -471,7 +792,9 @@ class Authority:
                         if origin_selected:
                             conn.execute("SELECT pg_replication_origin_session_reset()")
                         if locked:
-                            conn.execute("SELECT pg_advisory_unlock(734981206)")
+                            conn.execute(
+                                "SELECT pg_advisory_unlock(%s)", (self._lock_key,)
+                            )
                         conn.commit()
                 except Exception:
                     healthy = False
@@ -486,8 +809,28 @@ class Authority:
 
     @contextmanager
     def _locked(
-        self, identity: Identity | None = None, *, write: bool = True
+        self,
+        identity: Identity | None = None,
+        *,
+        write: bool = True,
+        row_lock: bool = False,
     ) -> Iterator[tuple[dict[str, Any], int]]:
+        with self._locked_conn(identity, write=write, row_lock=row_lock) as (
+            _,
+            doc,
+            now,
+        ):
+            yield doc, now
+
+    @contextmanager
+    def _locked_conn(
+        self,
+        identity: Identity | None = None,
+        *,
+        write: bool = True,
+        row_lock: bool = False,
+    ) -> Iterator[tuple[Any, dict[str, Any], int]]:
+        """``_locked``, also yielding the connection of its transaction."""
         with self._connection(write) as conn:
             conn.execute("BEGIN" if self.postgres else "BEGIN IMMEDIATE")
             if self.postgres:
@@ -518,11 +861,15 @@ class Authority:
                     "manifest": None,
                     "history": [],
                 }
+                if self.postgres:
+                    initial.update(
+                        control_origins=CONTROL_ORIGINS_MARKER, origin_ids=None
+                    )
                 conn.execute(
                     f"INSERT INTO smplcache_control(namespace, document) VALUES ({self.marker}, {self.marker}) ON CONFLICT(namespace) DO NOTHING",
                     (self.namespace, encode(initial, self.limits)),
                 )
-            suffix = " FOR UPDATE" if self.postgres and write else ""
+            suffix = " FOR UPDATE" if self.postgres and (write or row_lock) else ""
             row = conn.execute(
                 f"SELECT document FROM smplcache_control WHERE namespace = {self.marker}{suffix}",
                 (self.namespace,),
@@ -538,22 +885,25 @@ class Authority:
             require(
                 type(doc) is dict and doc.get("version") == 1, "incompatible_authority"
             )
+            # A document an older release wrote has no pool fields; this
+            # release adds them at its first lease or bootstrap.
             require(
-                set(doc)
-                == {
-                    "version",
-                    "identity",
-                    "fence",
-                    "owner",
-                    "expires",
-                    "generation",
-                    "policy_epoch",
-                    "status",
-                    "reason",
-                    "updated",
-                    "manifest",
-                    "history",
-                },
+                set(doc) == DOCUMENT_FIELDS
+                or (
+                    self.postgres
+                    and set(doc) == DOCUMENT_FIELDS | POOL_DOCUMENT_FIELDS
+                    and doc["control_origins"] == CONTROL_ORIGINS_MARKER
+                    and (
+                        doc["origin_ids"] is None
+                        or (
+                            type(doc["origin_ids"]) is dict
+                            and all(
+                                type(k) is str and type(v) is int and v > 0
+                                for k, v in doc["origin_ids"].items()
+                            )
+                        )
+                    )
+                ),
                 "invalid_authority_schema",
             )
             for field in ("fence", "expires", "generation", "policy_epoch", "updated"):
@@ -595,7 +945,7 @@ class Authority:
                     "durable_authority_required",
                 )
             before = encode(doc, self.limits)
-            yield doc, now
+            yield conn, doc, now
             after = encode(doc, self.limits)
             require(write or before == after, "read_only_authority_mutated")
             if before != after:
@@ -617,8 +967,23 @@ class Authority:
     def acquire(self, identity: Identity, owner: str, ttl_ms: int = 30_000) -> Lease:
         require(type(owner) is str and 0 < len(owner) <= 256, "invalid_owner")
         require(type(ttl_ms) is int and 100 <= ttl_ms <= 300_000, "invalid_lease_ttl")
-        with self._locked(identity) as (doc, now):
+        with self._locked_conn(identity) as (conn, doc, now):
             require(doc["expires"] <= now, "owner_already_active")
+            if self.postgres:
+                # Mixed-version fence. A worker of an older release filters
+                # only the pre-pool origin, so it would decode every control
+                # write of this release (all under pool origins) as a source
+                # transaction. While one holds a live lease on this database,
+                # this release takes no lease and so writes nothing under a
+                # pool origin; the refusal rolls back. Checked at every lease
+                # acquisition, so an older worker that starts later is seen
+                # by the next one, not by owners already running.
+                require(
+                    not self._cutover_blockers(conn, now),
+                    "control_origin_cutover_incomplete",
+                )
+                doc["control_origins"] = CONTROL_ORIGINS_MARKER
+                doc.setdefault("origin_ids", None)
             doc.update(owner=owner, fence=doc["fence"] + 1, expires=now + ttl_ms)
             return Lease(owner, doc["fence"])
 
@@ -632,6 +997,42 @@ class Authority:
         with self._locked() as (doc, now):
             self._owns(doc, lease, now)
             doc["expires"] = 0
+
+    def settled(self) -> tuple[dict[str, Any], int]:
+        """Read the committed document under its row lock.
+
+        Unlike :meth:`view`, this waits for any transaction still writing the
+        row to end, for example a publication whose COMMIT reply was lost
+        while the server is still completing it (its locks are held until it
+        has). What it returns is therefore the definite outcome of every
+        earlier write. If such a transaction outlasts the control lock
+        timeout this raises, and the outcome is still unknown.
+
+        Only the row is locked. The origin session and its advisory lock are
+        not taken: a backend that is going away releases that lock before its
+        origin session, which would make this fail although the outcome is
+        already decided. This is read-only for source data and for the
+        document, but it is not free of WAL: locking the row assigns a
+        transaction id and writes a row-lock record, outside any control
+        origin. PostgreSQL 16 logical decoding emits nothing for a
+        transaction whose only record is a row lock (a native test pins
+        this), so on that version the worker does not see it.
+        """
+        with self._locked(write=False, row_lock=True) as (doc, now):
+            return doc, now
+
+    def bind_control_origins(self, lease: Lease) -> dict[str, int]:
+        """Bind a namespace that has no origin binding yet (a document of an
+        older release, which used only the pre-pool origin) to the control
+        origins' current identifiers. Any existing binding is kept: only a
+        bootstrap, which starts a new slot, rebinds."""
+        require(self.postgres, "control_origins_postgres_only")
+        with self._locked_conn() as (conn, doc, now):
+            self._owns(doc, lease, now)
+            doc["control_origins"] = CONTROL_ORIGINS_MARKER
+            if doc.get("origin_ids") is None:
+                doc["origin_ids"] = self._origin_ids(conn)
+            return dict(doc["origin_ids"])
 
     def view(self) -> tuple[dict[str, Any], int]:
         """Read the committed document without a row lock or replication origin.
@@ -774,7 +1175,7 @@ class Authority:
                 and type(output["valid"]) is bool,
                 "invalid_output_identity",
             )
-        with self._locked(identity) as (doc, now):
+        with self._locked_conn(identity) as (conn, doc, now):
             self._owns(doc, lease, now)
             for old in doc["history"]:
                 if old["transaction_id"] == transaction_id:
@@ -806,6 +1207,11 @@ class Authority:
                     actual_offset is None or offset >= actual_offset,
                     "snapshot_offset_regressed",
                 )
+                if self.postgres:
+                    # A new slot starts here: bind the numeric identifier of
+                    # every control origin its filter will use.
+                    doc["control_origins"] = CONTROL_ORIGINS_MARKER
+                    doc["origin_ids"] = self._origin_ids(conn)
             if observed_at is not None:
                 require(observed_at <= now, "invalid_freshness_observation")
                 doc["updated"] = max(doc["updated"], observed_at)

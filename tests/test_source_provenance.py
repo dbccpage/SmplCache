@@ -106,12 +106,16 @@ def test_observed_writes_keep_the_exact_decimal_sum():
     assert sub.query_group_state(SUM) == {(): (Decimal("0.3"), 2, 2)}
 
 
-def test_unobserved_integer_write_keeps_an_integer_sum():
+def test_unobserved_integer_write_refuses_the_integer_sum():
+    # INTEGER affinity rewrites ``'2'`` and ``2.0`` to ``2``, so a stored
+    # integer after an unobserved write is no longer evidence of an integer
+    # source. The integer column is refused, not certified (RD-9.2).
     sub = ColdRebuildSubstrate()
     sub.create_and_seed_table("amounts", [{"id": 1, "amount": 1}])
     sub.conn.execute("INSERT INTO amounts VALUES (2, 2)")
     sub.conn.commit()
-    assert sub.query_group_state(SUM) == {(): (Decimal(3), 2, 2)}
+    with pytest.raises(SourceTypeRefused):
+        sub.query_group_state(SUM)
 
 
 def _join_substrate(customer_id, customer_pk):
@@ -175,17 +179,33 @@ def test_mixed_join_keys_are_refused_on_every_path(customer_id, customer_pk, rea
 
 
 def test_unregistered_tables_are_checked_by_storage_kind():
+    # No declared types: SQLite stores each value as written, so the stored
+    # kinds are the written ones.
     sub = ColdRebuildSubstrate()
-    sub.conn.execute(
-        "CREATE TABLE orders(id INTEGER, customer_id REAL, amount INTEGER)"
-    )
-    sub.conn.execute("CREATE TABLE customers(id INTEGER, tier TEXT)")
+    sub.conn.execute("CREATE TABLE orders(id, customer_id, amount)")
+    sub.conn.execute("CREATE TABLE customers(id, tier TEXT)")
     sub.conn.execute("INSERT INTO orders VALUES (1, 10.0, 5)")
     sub.conn.execute("INSERT INTO customers VALUES (10, 'gold')")
     sub.conn.commit()
     assert _origin(sub) == {"gold": 5}
     with pytest.raises(FloatNotExact):
         sub.query_group_state(parse_join_sql(JOIN_SQL).shape)
+
+
+def test_unregistered_typed_tables_have_unknown_source_provenance():
+    # INTEGER/REAL affinity converts what is written: the stored kinds are
+    # not the written ones, so typed reads are refused by name.
+    sub = ColdRebuildSubstrate()
+    sub.conn.execute(
+        "CREATE TABLE orders(id INTEGER, customer_id REAL, amount INTEGER)"
+    )
+    sub.conn.execute("CREATE TABLE customers(id INTEGER, tier TEXT)")
+    sub.conn.execute("INSERT INTO orders VALUES (1, 10, '5')")
+    sub.conn.execute("INSERT INTO customers VALUES (10, 'gold')")
+    sub.conn.commit()
+    with pytest.raises(SourceTypeRefused) as caught:
+        sub.query_group_state(parse_join_sql(JOIN_SQL).shape)
+    assert caught.value.reason == "unknown_source_provenance"
 
 
 def test_same_kind_join_keys_equal_the_origin_on_every_path():
@@ -303,7 +323,7 @@ def test_cold_extremum_refuses_floats_like_the_row_path(fn):
     assert cache.values == {} and cache.is_invalidated
 
     bare = ColdRebuildSubstrate()
-    bare.conn.execute("CREATE TABLE amounts(id INTEGER, amount REAL)")
+    bare.conn.execute("CREATE TABLE amounts(id, amount)")
     bare.conn.executemany("INSERT INTO amounts VALUES (?, ?)", [(1, 0.1), (2, 0.5)])
     with pytest.raises(FloatNotExact):  # cold path, storage only
         bare.rebuild_extremum_cache(SortedMultisetExtremumCache(shape))
@@ -334,7 +354,7 @@ def test_cold_extremum_float_is_an_uncacheable_outcome():
 
 def test_unregistered_float_group_by_is_an_uncacheable_outcome():
     sub = ColdRebuildSubstrate()
-    sub.conn.execute("CREATE TABLE amounts(id INTEGER, region REAL, amount INTEGER)")
+    sub.conn.execute("CREATE TABLE amounts(id, region, amount)")
     sub.conn.execute("INSERT INTO amounts VALUES (1, 0.5, 1)")
     shape = QueryShape(
         relation="amounts", agg_fn="sum", agg_col="amount", group_cols=("region",)

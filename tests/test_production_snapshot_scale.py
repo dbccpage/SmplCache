@@ -1104,8 +1104,11 @@ def test_one_snapshot_fetch_outlasting_the_lease_refuses_the_bootstrap(
         def validate_catalog(self, catalog, schema):
             catalog.set_numeric_guard({})
 
+        def control_origin_ids(self):
+            return {}
+
         @contextmanager
-        def snapshot(self, identity, keepalive):
+        def snapshot(self, identity, keepalive, *, authority=None):
             for row in range(3):
                 keepalive()
                 if row == 1:

@@ -564,3 +564,78 @@ def test_mget_cluster_ttl_exhausted_falls_back(heads):
         clock=h["clock"],
     )
     assert r.read("a", token(h)).hit
+
+
+# --- Review: tests killing surviving mutants -------------------------------
+
+
+def _strict_reader(tmp_path, client_wrapper):
+    from smplcache.production import Reader, RedisMirror
+
+    from tests.test_production_sessions import IDENTITY as STRICT_IDENTITY
+    from tests.test_production_sessions import bootstrap as strict_bootstrap
+
+    path = str(tmp_path / "strict.db")
+    worker = Authority.sqlite(path, "ns")
+    lease = worker.acquire(STRICT_IDENTITY, "w", 300_000)
+    server = fakeredis.FakeServer()
+    Publisher(
+        worker,
+        STRICT_IDENTITY,
+        lease,
+        RedisMirror(fakeredis.FakeRedis(server=server), "ns"),
+    ).publish(acknowledge=lambda _: None, **strict_bootstrap())
+    tokens = TokenAuthority(b"t" * 32, "ns")
+    client = client_wrapper(fakeredis.FakeRedis(server=server))
+    reader = Reader(
+        Authority.sqlite(path, "ns"),
+        STRICT_IDENTITY,
+        tokens,
+        RedisMirror(client, "ns"),
+        lambda subject, context: True,
+    )
+    grant = tokens.issue(STRICT_IDENTITY, subject="alice", context="c", policy_epoch=1)
+    return reader, grant, client
+
+
+@pytest.mark.parametrize("failures", [2, 10**6])
+def test_strict_mirror_get_retries_a_migrating_slot_boundedly(tmp_path, failures):
+    import redis.exceptions as rexc
+
+    reader, grant, client = _strict_reader(
+        tmp_path,
+        lambda inner: MigratingClient(inner, rexc.TryAgainError, get_failures=failures),
+    )
+    result = reader.read("a", grant)
+    if failures < 3:
+        assert result.hit, result.reason
+    else:
+        assert not result.hit and result.reason == "cluster_slot_migrating"
+    assert client.get_calls == 3
+
+
+def test_cluster_move_retries_back_off_within_a_small_bound(heads, monkeypatch):
+    import redis.exceptions as rexc
+
+    from smplcache import production
+
+    slept: list = []
+    monkeypatch.setattr(production.time, "sleep", slept.append)
+    client = MigratingClient(heads["client"], rexc.AskError, get_failures=10**6)
+    with pytest.raises(ProductionError, match="cluster_slot_migrating"):
+        production.redis_get_bounded(client, "k")
+    assert len(slept) == 3 and all(0 < s <= 0.05 for s in slept)
+    assert slept == sorted(slept)
+
+
+def test_bounded_redis_helpers_work_without_the_redis_package(monkeypatch):
+    import sys
+
+    from smplcache import production
+
+    monkeypatch.setitem(sys.modules, "redis.exceptions", None)
+    assert production._cluster_move_errors() == ()
+    client = fakeredis.FakeRedis()
+    client.set("k", "v")
+    assert production.redis_mget_bounded(client, ["k", "missing"]) == [b"v", None]
+    assert production.redis_get_bounded(client, "k") == b"v"

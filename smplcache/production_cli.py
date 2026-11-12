@@ -84,46 +84,60 @@ def configuration(path: Path) -> dict[str, Any]:
     return config
 
 
+def _preflights(binding: Binding, metadata: dict[str, Any]) -> bool:
+    try:
+        RuntimeCatalog([binding]).validate_schema(metadata)
+    except ProductionError:
+        return False
+    return True
+
+
 def prepare(
     config: dict[str, Any],
 ) -> tuple[PostgresSource, RuntimeCatalog, Identity, Any, RedisMirror]:
     import redis
 
     limits = Limits(**config["limits"])
-    bindings = []
+    candidates: list[tuple[Binding, ...]] = []
     for spec in config["bindings"]:
         require(
             type(spec) is dict and set(spec) == {"key", "sql", "context"},
             "invalid_binding_configuration",
         )
-        # PostgresSource.inspect admits text columns only under the "C" or
-        # "POSIX" collation in a UTF-8 database, which is this text profile.
-        parsed = parse_sql(
-            spec["sql"], dialect="postgres", text_profile=POSTGRES_C_PROFILE
+        context = ReadContext(
+            spec["context"],
+            source_id=config["source_id"],
+            policy_version=config["policy_version"],
         )
-        require(
-            parsed.is_supported and parsed.shape is not None,
-            "configured_sql_not_admitted",
-        )
-        if parsed.shape is None:
-            raise ProductionError("configured_sql_not_admitted")
-        bindings.append(
-            Binding(
-                spec["key"],
-                parsed.shape,
-                ReadContext(
-                    spec["context"],
-                    source_id=config["source_id"],
-                    policy_version=config["policy_version"],
-                ),
-            )
-        )
-    catalog = RuntimeCatalog(bindings)
+        # PostgresSource admits text columns only under the "C" or "POSIX"
+        # collation in a UTF-8 database, which is the POSTGRES_C text profile.
+        # The profile is part of the shape, and so of the catalog fingerprint
+        # in the namespace identity. A binding therefore keeps its plain shape
+        # unless only the profiled one passes the schema preflight (below).
+        shapes = []
+        for profile in (None, POSTGRES_C_PROFILE):
+            parsed = parse_sql(spec["sql"], dialect="postgres", text_profile=profile)
+            if parsed.is_supported and parsed.shape is not None:
+                shapes.append(parsed.shape)
+        require(bool(shapes), "configured_sql_not_admitted")
+        candidates.append(tuple(Binding(spec["key"], s, context) for s in shapes))
+    require(bool(candidates), "duplicate_or_empty_bindings")
     dsn = os.environ[config["postgres_dsn_env"]]
     # This process is the single worker: reuse one source session and one
     # control session instead of reconnecting for every call.
     source = PostgresSource(
-        dsn, config["slot"], catalog.relations, limits=limits, persistent=True
+        dsn,
+        config["slot"],
+        {rel for options in candidates for rel in options[-1].relations},
+        limits=limits,
+        persistent=True,
+    )
+    metadata = source.metadata()
+    catalog = RuntimeCatalog(
+        [
+            next((b for b in options if _preflights(b, metadata)), options[-1])
+            for options in candidates
+        ]
     )
     incarnation, schema = source.inspect()
     identity = Identity(

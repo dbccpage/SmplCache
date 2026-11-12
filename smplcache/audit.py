@@ -17,6 +17,7 @@ from typing import Any, Generator, IO, Iterable, Iterator, Mapping, TextIO
 from urllib.parse import unquote, urlparse
 
 from smplcache.debezium import parse_postgres_lsn
+from smplcache.production import COMMIT_RECEIPT_FIELDS, valid_transaction_id
 from smplcache.smplcache import DecisionKind
 
 SCHEMA = "smplcache-certs-v1"
@@ -56,13 +57,7 @@ _PRODUCTION_SNAPSHOT_REASONS = {
     "aligned_snapshot": "bootstrap",
     "verified_empty_native_peek": "advance_idle",
 }
-_PRODUCTION_COMMIT_FIELDS = {
-    "generation",
-    "offset",
-    "transaction_id",
-    "payload_hash",
-    "digest",
-}
+_PRODUCTION_COMMIT_FIELDS = set(COMMIT_RECEIPT_FIELDS)
 # A binding the runtime refused by name (no decision was certified for it).
 _PRODUCTION_UNSUPPORTED_REASONS = frozenset({"source_numeric_nonfinite"})
 _PRODUCTION_UNSUPPORTED_FIELDS = {"reason", "relation", "column"}
@@ -132,10 +127,14 @@ def _production_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Strictly validate a production runtime receipt that carries no decision."""
     fields = set(raw)
     if fields == {"reason", "offset"}:
-        kind = _PRODUCTION_SNAPSHOT_REASONS.get(raw["reason"])
-        if kind is None:
+        reason = raw["reason"]
+        if type(reason) is not str or reason not in _PRODUCTION_SNAPSHOT_REASONS:
             raise AuditError("audit_production_reason_unknown")
-        return {"kind": kind, "reason": raw["reason"], "offset": _offset(raw["offset"])}
+        return {
+            "kind": _PRODUCTION_SNAPSHOT_REASONS[reason],
+            "reason": reason,
+            "offset": _offset(raw["offset"]),
+        }
     if fields == _PRODUCTION_UNSUPPORTED_FIELDS:
         reason, relation, column = raw["reason"], raw["relation"], raw["column"]
         if type(reason) is not str or reason not in _PRODUCTION_UNSUPPORTED_REASONS:
@@ -163,8 +162,7 @@ def _production_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
         if (
             type(raw["generation"]) is not int
             or raw["generation"] < 1
-            or type(transaction_id) is not str
-            or not 0 < len(transaction_id) <= 256
+            or not valid_transaction_id(transaction_id)
             or any(
                 type(raw[f]) is not str or not _HEX.fullmatch(raw[f])
                 for f in ("payload_hash", "digest")
@@ -200,82 +198,93 @@ def _normalized_production(production: Any) -> dict[str, Any]:
     return result
 
 
-def normalize_receipt(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, Mapping):
-        raise AuditError("audit_receipt_object_required")
-    raw = dict(raw)
-    cache_key, recorded_at = raw.pop("cache_key", None), raw.pop("recorded_at", None)
-    if "production" in raw:
-        if set(raw) != {"production"}:
-            raise AuditError("audit_receipt_envelope_invalid")
-        if cache_key is not None and (type(cache_key) is not str or not cache_key):
+def _identity(
+    cache_key: Any, recorded_at: Any, key: Any = None, *, keyed: bool = False
+) -> tuple[str | None, str | None]:
+    """The (cache_key, recorded_at) of a receipt, validated one way for all forms.
+
+    ``keyed`` receipts name their binding in ``key``; it is the cache key, and a
+    separate ``cache_key`` may only restate it.
+    """
+    if keyed:
+        if cache_key is not None and cache_key != key:
             raise AuditError("audit_cache_key_invalid")
-        if recorded_at is not None:
-            _time(recorded_at)
-        return {
-            "cache_key": cache_key,
-            "recorded_at": recorded_at,
-            "production": _normalized_production(raw["production"]),
-        }
-    if set(raw) == {"key", "kind", *_PRODUCTION_UNSUPPORTED_FIELDS}:
-        # A refused binding: named by its key, with no certificate to restate.
-        key = raw.pop("key")
-        if (
-            type(key) is not str
-            or not key
-            or (cache_key is not None and cache_key != key)
-        ):
-            raise AuditError("audit_cache_key_invalid")
-        if raw.pop("kind") != "unsupported":
-            raise AuditError("audit_receipt_envelope_invalid")
-        if recorded_at is not None:
-            _time(recorded_at)
-        return {
-            "cache_key": key,
-            "recorded_at": recorded_at,
-            "production": _production_receipt(raw),
-        }
-    if "certificate" not in raw and "offset" in raw:
-        # Certificate fields never include an offset; this is a production receipt.
-        return {
-            "cache_key": cache_key,
-            "recorded_at": recorded_at,
-            "production": _production_receipt(raw),
-        }
-    if "certificate" in raw:
-        if not isinstance(raw["certificate"], Mapping):
-            raise AuditError("audit_receipt_envelope_invalid")
-        if set(raw) != {"certificate"}:
-            # Production decision envelope: the binding key, kind and reason must
-            # restate the certificate exactly; nothing else may ride along.
-            if set(raw) != {"certificate", "key", "kind", "reason"}:
-                raise AuditError("audit_receipt_envelope_invalid")
-            key = raw.pop("key")
-            if (
-                type(key) is not str
-                or not key
-                or (cache_key is not None and cache_key != key)
-            ):
-                raise AuditError("audit_cache_key_invalid")
-            cache_key = key
-            cert = dict(raw["certificate"])
-            if cert.get("decision_kind") != raw["kind"] or (
-                cert.get("reason_code", cert.get("reason")) != raw["reason"]
-            ):
-                raise AuditError("audit_receipt_envelope_invalid")
-        else:
-            cert = dict(raw["certificate"])
-    else:
-        cert = raw
+        cache_key = key
+    if (cache_key is not None or keyed) and (
+        type(cache_key) is not str or not cache_key
+    ):
+        raise AuditError("audit_cache_key_invalid")
+    if recorded_at is not None:
+        _time(recorded_at)
+    return cache_key, recorded_at
+
+
+def _canonical_certificate(certificate: Mapping[Any, Any]) -> dict[Any, Any]:
+    cert = dict(certificate)
     for alias, canonical in (("decision", "decision_kind"), ("reason", "reason_code")):
         if alias in cert:
             if canonical in cert and cert[canonical] != cert[alias]:
                 raise AuditError("audit_certificate_alias_conflict")
             cert[canonical] = cert.pop(alias)
-    if set(cert) - set(CERT_FIELDS):
-        raise AuditError("audit_unknown_certificate_field")
     if isinstance(cert.get("decision_kind"), DecisionKind):
         cert["decision_kind"] = cert["decision_kind"].value
+    return cert
+
+
+def normalize_receipt(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise AuditError("audit_receipt_object_required")
+    raw = dict(raw)
+    cache_key, recorded_at = raw.pop("cache_key", None), raw.pop("recorded_at", None)
+    production: dict[str, Any] | None = None
+    keyed = False
+    if "production" in raw:
+        if set(raw) != {"production"}:
+            raise AuditError("audit_receipt_envelope_invalid")
+        production = _normalized_production(raw["production"])
+    elif set(raw) == {"key", "kind", *_PRODUCTION_UNSUPPORTED_FIELDS}:
+        # A refused binding: named by its key, with no certificate to restate.
+        keyed = True
+        if raw.pop("kind") != "unsupported":
+            raise AuditError("audit_receipt_envelope_invalid")
+    elif "certificate" not in raw and "offset" in raw:
+        # Certificate fields never include an offset; this is a production receipt.
+        production = _production_receipt(raw)
+    if production is not None or keyed:
+        key = raw.pop("key", None)
+        cache_key, recorded_at = _identity(cache_key, recorded_at, key, keyed=keyed)
+        return {
+            "cache_key": cache_key,
+            "recorded_at": recorded_at,
+            "production": (
+                production if production is not None else _production_receipt(raw)
+            ),
+        }
+    if "certificate" in raw:
+        if not isinstance(raw["certificate"], Mapping):
+            raise AuditError("audit_receipt_envelope_invalid")
+        # Aliases are resolved first, so an envelope may restate either spelling.
+        cert = _canonical_certificate(raw["certificate"])
+        if set(raw) != {"certificate"}:
+            # Production decision envelope: the binding key, kind and reason must
+            # restate the certificate exactly; nothing else may ride along.
+            if set(raw) != {"certificate", "key", "kind", "reason"}:
+                raise AuditError("audit_receipt_envelope_invalid")
+            keyed = True
+            if (
+                cert.get("decision_kind") != raw["kind"]
+                or cert.get("reason_code") != raw["reason"]
+            ):
+                raise AuditError("audit_receipt_envelope_invalid")
+    else:
+        cert = _canonical_certificate(raw)
+    if keyed:
+        # The envelope's key is checked before the certificate it carries.
+        cache_key, recorded_at = _identity(
+            cache_key, recorded_at, raw["key"], keyed=True
+        )
+    if set(cert) - set(CERT_FIELDS):
+        raise AuditError("audit_unknown_certificate_field")
     for field in CERT_FIELDS[:5]:
         if type(cert.get(field)) is not str or not cert[field]:
             raise AuditError("audit_certificate_identity_required")
@@ -293,10 +302,7 @@ def normalize_receipt(raw: Any) -> dict[str, Any]:
             type(value) is not list or any(type(v) is not str for v in value)
         ):
             raise AuditError("audit_evidence_list_required")
-    if cache_key is not None and (type(cache_key) is not str or not cache_key):
-        raise AuditError("audit_cache_key_invalid")
-    if recorded_at is not None:
-        _time(recorded_at)
+    cache_key, recorded_at = _identity(cache_key, recorded_at)
     # Missing legacy metadata stays unknown; it is not fabricated as complete.
     return {
         "cache_key": cache_key,
@@ -307,6 +313,21 @@ def normalize_receipt(raw: Any) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class Selection:
+    """``since`` filter on one axis: a PostgreSQL LSN or a timestamp.
+
+    A receipt is placed by its own clock: a production offset or a
+    certificate's ``boundary_clock`` on the LSN axis, ``recorded_at`` on the
+    time axis. A certificate without one cannot be placed and is refused
+    (``audit_lsn_unavailable`` / ``audit_time_unavailable``).
+
+    A production receipt may have no clock on the axis: a refused binding
+    carries no offset, and the runtime does not stamp ``recorded_at``. It is
+    then placed by its neighbour in the stream, which is the order the runtime
+    wrote it in: at the nearest earlier receipt that has a clock or, before the
+    first such receipt, at that first one. It is selected exactly when that
+    neighbour's clock is. A stream that never offers a clock is refused.
+    """
+
     since: str | None = None
 
     def __post_init__(self) -> None:
@@ -318,27 +339,73 @@ class Selection:
         if not _LSN.fullmatch(value):
             _time(self.since)
 
-    def includes(self, receipt: Mapping[str, Any]) -> bool:
+    @property
+    def _lsn(self) -> int | None:
+        value = (self.since or "").removeprefix("lsn:")
+        return parse_postgres_lsn(value) if _LSN.fullmatch(value) else None
+
+    def position(self, receipt: Mapping[str, Any]) -> Any:
+        """The receipt's own clock on this axis, or None when it has none."""
+        if self.since is None:
+            return None
+        if self._lsn is None:
+            recorded = receipt["recorded_at"]
+            return None if recorded is None else _time(recorded)
+        if "production" in receipt:
+            offset: int | None = receipt["production"].get("offset")
+            return offset
+        clock = receipt["certificate"]["boundary_clock"]
+        if type(clock) is not str or not _LSN.fullmatch(clock):
+            return None
+        return parse_postgres_lsn(clock)
+
+    def includes(self, receipt: Mapping[str, Any], neighbour: Any = None) -> bool:
+        """Whether the receipt is selected; ``neighbour`` is the clock it is
+        placed by when it is a production receipt with none of its own."""
         if self.since is None:
             return True
-        value = self.since.removeprefix("lsn:")
-        if _LSN.fullmatch(value):
-            if "production" in receipt:
-                offset = receipt["production"].get("offset")
-                if offset is None:  # a refused binding carries no position
-                    raise AuditError("audit_lsn_unavailable")
-                clock = f"{offset >> 32:X}/{offset & 0xFFFFFFFF:X}"
-            else:
-                clock = receipt["certificate"]["boundary_clock"]
-            if type(clock) is not str or not _LSN.fullmatch(clock):
-                raise AuditError("audit_lsn_unavailable")
-            threshold, current = parse_postgres_lsn(value), parse_postgres_lsn(clock)
-            assert threshold is not None and current is not None
-            return current >= threshold
-        recorded = receipt["recorded_at"]
-        if recorded is None:
-            raise AuditError("audit_time_unavailable")
-        return _time(recorded) >= _time(self.since)
+        current = self.position(receipt)
+        if current is None and "production" in receipt:
+            current = neighbour
+        threshold: Any = self._lsn
+        if threshold is None:
+            if current is None:
+                raise AuditError("audit_time_unavailable")
+            threshold = _time(self.since)
+        elif current is None:
+            raise AuditError("audit_lsn_unavailable")
+        return current >= threshold
+
+
+class _Selector:
+    """Applies a :class:`Selection` to one receipt stream, in order."""
+
+    def __init__(self, selection: Selection) -> None:
+        self.selection = selection
+        self._clock: Any = None
+        self._leading: list[dict[str, Any]] = []
+
+    def feed(self, receipt: dict[str, Any]) -> list[tuple[dict[str, Any], bool]]:
+        """The receipts this one decides, in stream order, each with its verdict.
+
+        Production receipts ahead of the stream's first clock wait for it.
+        """
+        selection = self.selection
+        own = selection.position(receipt)
+        if own is None and "production" in receipt and selection.since is not None:
+            if self._clock is None:
+                self._leading.append(receipt)
+                return []
+            return [(receipt, selection.includes(receipt, self._clock))]
+        decided = [(r, selection.includes(r, own)) for r in self._leading]
+        self._leading = []
+        if own is not None:
+            self._clock = own
+        return [*decided, (receipt, selection.includes(receipt))]
+
+    def close(self) -> None:
+        for receipt in self._leading:
+            self.selection.includes(receipt)  # raises: the stream had no clock
 
 
 def _hash(block: Mapping[str, Any]) -> str:
@@ -444,21 +511,23 @@ def export_certificates(
     )
     emit(header)
     previous, count = header["hash"], 0
+    selector = _Selector(selection)
     for raw in receipts:
-        receipt = normalize_receipt(raw)
-        if not selection.includes(receipt):
-            continue
-        count += 1
-        block = _signed(
-            {
-                "type": "certificate",
-                "index": count,
-                "previous": previous,
-                "receipt": receipt,
-            }
-        )
-        emit(block)
-        previous = block["hash"]
+        for receipt, selected in selector.feed(normalize_receipt(raw)):
+            if not selected:
+                continue
+            count += 1
+            block = _signed(
+                {
+                    "type": "certificate",
+                    "index": count,
+                    "previous": previous,
+                    "receipt": receipt,
+                }
+            )
+            emit(block)
+            previous = block["hash"]
+    selector.close()
     footer = _signed({"type": "footer", "count": count, "previous": previous})
     emit(footer)
     return {"records": count, "head": footer["hash"]}
@@ -481,7 +550,7 @@ def verify_certificates(
         raise AuditError("audit_expected_count_invalid")
     previous: str | None = None
     count, ended = 0, False
-    selection = Selection()
+    selector = _Selector(Selection())
     for block in _blocks(source, format):
         if ended:
             raise AuditError("audit_trailing_records")
@@ -507,7 +576,7 @@ def verify_certificates(
                 "since"
             }:
                 raise AuditError("audit_selection_invalid")
-            selection = Selection(block["selection"]["since"])
+            selector = _Selector(Selection(block["selection"]["since"]))
         elif kind == "certificate":
             if (
                 set(block) != {"type", "index", "previous", "receipt", "hash"}
@@ -517,7 +586,9 @@ def verify_certificates(
             ):
                 raise AuditError("audit_sequence_mismatch")
             normalized = normalize_receipt(block["receipt"])
-            if normalized != block["receipt"] or not selection.includes(normalized):
+            if normalized != block["receipt"] or not all(
+                selected for _, selected in selector.feed(normalized)
+            ):
                 raise AuditError("audit_receipt_not_canonical_or_selected")
             count += 1
         elif kind == "footer":
@@ -528,6 +599,7 @@ def verify_certificates(
                 or block["previous"] != previous
             ):
                 raise AuditError("audit_footer_mismatch")
+            selector.close()
             ended = True
         else:
             raise AuditError("audit_block_kind_invalid")

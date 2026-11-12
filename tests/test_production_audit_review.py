@@ -196,15 +196,24 @@ def _cli_catalog(monkeypatch, sql, stopped="stopped_before_source"):
     """The catalog ``production_cli.prepare`` builds, stopped before any I/O."""
     seen = {}
 
-    def stop(dsn, slot, relations, **kwargs):
-        raise ProductionError("stopped_before_source")
+    class Source:
+        """Serves the declared catalog, then stops before any real I/O."""
+
+        def __init__(self, dsn, slot, relations, **kwargs):
+            assert set(relations) == set(WORDS)
+
+        def metadata(self):
+            return WORDS
+
+        def inspect(self):
+            raise ProductionError("stopped_before_source")
 
     class Catalog(RuntimeCatalog):
         def __init__(self, bindings):
             super().__init__(bindings)
-            seen["catalog"] = self
+            seen["catalog"] = self  # the last one built is the bound catalog
 
-    monkeypatch.setattr(production_cli, "PostgresSource", stop)
+    monkeypatch.setattr(production_cli, "PostgresSource", Source)
     monkeypatch.setattr(production_cli, "RuntimeCatalog", Catalog)
     monkeypatch.setenv("SMPL_REVIEW_DSN", "unused")
     config = {
@@ -242,6 +251,42 @@ def test_cli_binds_text_under_the_postgres_c_profile(monkeypatch):
 
 
 TEXTS = ["café", "cafe", "abc", "abc ", "abc  ", "", "abc"]
+CLI_CONTEXT = ReadContext({}, source_id="pg", policy_version="v1")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COUNT(*) FROM public.words WHERE id > 3",
+        "SELECT COUNT(DISTINCT id) FROM public.words",
+        "SELECT txt, COUNT(*) FROM public.words GROUP BY txt",
+        "SELECT COUNT(*) FROM public.words WHERE txt = 'abc'",
+    ],
+)
+def test_cli_keeps_the_plain_shape_and_identity_of_bindings_that_need_no_profile(
+    monkeypatch, sql
+):
+    # The catalog fingerprint is part of the namespace identity: a binding the
+    # worker already served must not change shape, or every existing namespace
+    # (and any process that binds the same SQL itself) is refused with
+    # identity_mismatch_requires_new_namespace.
+    catalog = _cli_catalog(monkeypatch, sql)
+    bare = parse_sql(sql, dialect="postgres")
+    plain = RuntimeCatalog([Binding("words", bare.shape, CLI_CONTEXT)])
+    assert catalog.fingerprint == plain.fingerprint
+    assert catalog.bindings[0].shape.distinct_text_profile is None
+    catalog.validate_schema(WORDS)
+
+
+def test_cli_profiles_exactly_the_bindings_that_key_text(monkeypatch):
+    profiled = _cli_catalog(monkeypatch, DISTINCT_SQL)
+    bare = parse_sql(DISTINCT_SQL, dialect="postgres")
+    plain = RuntimeCatalog([Binding("words", bare.shape, CLI_CONTEXT)])
+    assert profiled.fingerprint != plain.fingerprint
+    # A filtered text key never reaches the sample build; it is still profiled.
+    filtered = _cli_catalog(monkeypatch, DISTINCT_SQL + " WHERE id > 3")
+    assert filtered.bindings[0].shape.distinct_text_profile == "postgres_c"
+    filtered.validate_schema(WORDS)
 
 
 def test_cli_profile_leaves_like_refused(monkeypatch):

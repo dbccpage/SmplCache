@@ -255,6 +255,11 @@ class PostgresSource:
         with self.connection(autocommit=True) as conn:
             return postgres_incarnation(conn), digest(self._catalog(conn))
 
+    def metadata(self) -> dict[str, Any]:
+        """The verified catalog of the bound relations (columns, types, keys)."""
+        with self.connection(autocommit=True) as conn:
+            return self._catalog(conn)
+
     def validate_catalog(self, catalog: RuntimeCatalog) -> None:
         with self.connection(autocommit=True) as conn:
             catalog.validate_schema(self._catalog(conn))

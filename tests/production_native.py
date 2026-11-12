@@ -1365,6 +1365,23 @@ def test_production_native_external_slot_advance_gates_reads():
         assert s["authority"].view()[0]["status"] == "blocked"
 
 
+def poll_without_row_change(s):
+    """One poll over a slot that holds no change to a bound relation.
+
+    wal2json reports every committed transaction of the database, also one that
+    touched no bound relation (``"change": []``). The catalog writes of
+    autovacuum's analyze, which runs every ``autovacuum_naptime``, arrive that
+    way at any moment. Such a poll is not idle: it returns True and publishes a
+    generation, in which every decision must be ``empty_transaction``.
+    """
+    applied = s["worker"].poll()
+    if applied:
+        receipts = s["authority"].view()[0]["manifest"]["receipts"]
+        assert len(receipts) == len(s["catalog"].bindings)
+        assert all(r["reason"] == "empty_transaction" for r in receipts), receipts
+    return applied
+
+
 def test_production_native_idle_wal_advances_without_losing_open_transaction():
     import psycopg
     from smplcache.debezium import parse_postgres_lsn
@@ -1375,11 +1392,18 @@ def test_production_native_idle_wal_advances_without_losing_open_transaction():
             pending.execute(f'UPDATE "{s["schema"]}".items SET amount=amount+29')
             # The row transaction is still uncommitted. Only control WAL and
             # earlier eligible commits may be acknowledged by these idle peeks.
-            for _ in range(2):
+            for unrelated_commit in (False, False, True):
                 before = s["authority"].view()[0]["manifest"]["offset"]
                 time.sleep(1.05)
                 s["authority"].renew(s["publisher"].lease)
-                assert not s["worker"].poll()
+                if unrelated_commit:
+                    # What autovacuum's analyze does every naptime: an xid-
+                    # bearing commit that touches no bound relation.
+                    with psycopg.connect(s["dsn"], autocommit=True) as other:
+                        other.execute("ANALYZE pg_catalog.pg_class")
+                # Without a commit of ours the poll is idle, unless a background
+                # commit landed in this second; with one it never is.
+                assert poll_without_row_change(s) or not unrelated_commit
                 current = s["authority"].view()[0]["manifest"]
                 assert current["offset"] > before
                 assert current["outputs"] == initial["outputs"]
@@ -1757,13 +1781,25 @@ def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms)
     assert type(now) is int
 
 
-def test_production_native_unsupported_shape_refused_before_slot_creation():
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT flag, COUNT(*) FROM {items} GROUP BY flag",
+        # The preflight sample row (id=0, flag=false) fails these predicates,
+        # so only the declared column types can refuse the boolean key.
+        "SELECT flag, COUNT(*) FROM {items} WHERE flag = true GROUP BY flag",
+        "SELECT flag, COUNT(*) FROM {items} WHERE id > 0 GROUP BY flag",
+        "SELECT COUNT(DISTINCT flag) FROM {items} WHERE id > 0",
+    ],
+)
+def test_production_native_unsupported_shape_refused_before_slot_creation(query):
     def prepare(conn, schema):
         conn.execute(f'ALTER TABLE "{schema}".items ADD COLUMN flag BOOLEAN')
+        conn.execute(f'UPDATE "{schema}".items SET flag = (id = 1)')
 
     with native(prepare=prepare, bootstrap=False) as s:
         parsed = parse_sql(
-            f'SELECT flag, COUNT(*) FROM {s["schema"]}.items GROUP BY flag',
+            query.format(items=s["schema"] + ".items"),
             dialect="postgres",
         )
         assert parsed.is_supported and parsed.shape is not None
@@ -1789,8 +1825,11 @@ def test_production_native_unsupported_shape_refused_before_slot_creation():
             publisher = Publisher(
                 authority, identity, lease, RedisMirror(s["client"], namespace)
             )
-            with pytest.raises(ProductionError):
+            with pytest.raises(
+                ProductionError, match="query_source_type_or_column_mismatch"
+            ):
                 PostgresWorker(source, catalog, publisher).bootstrap()
+            assert authority.view()[0]["manifest"] is None
             assert (
                 s["conn"]
                 .execute(
@@ -1936,9 +1975,12 @@ def test_production_native_cli_binds_c_collation_text_end_to_end():
         }
         source, catalog, identity, authority, mirror = production_cli.prepare(config)
         try:
-            assert all(
-                b.shape.distinct_text_profile == "postgres_c" for b in catalog.bindings
-            )
+            # Only the binding that keys text values needs the "C" profile;
+            # the grouped one keeps the shape (and fingerprint) it always had.
+            assert [b.shape.distinct_text_profile for b in catalog.bindings] == [
+                "postgres_c",
+                None,
+            ]
             lease = authority.acquire(identity, "cli-owner", 300_000)
             worker = PostgresWorker(
                 source, catalog, Publisher(authority, identity, lease, mirror)
@@ -2004,3 +2046,55 @@ def test_production_native_cli_binds_c_collation_text_end_to_end():
                 cleanup.execute(
                     "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
                 )
+
+
+def test_production_native_cli_identity_matches_bindings_bound_without_a_profile():
+    """The CLI worker must be able to take over a namespace bound elsewhere.
+
+    The worker container is started on a namespace this process bootstrapped
+    from the same SQL through ``parse_sql``; a different catalog fingerprint is
+    ``identity_mismatch_requires_new_namespace``.
+    """
+    from smplcache import production_cli
+
+    with native() as s:
+        config = {
+            "namespace": s["namespace"],
+            "source_id": "pg",
+            "slot": s["slot"],
+            "policy_version": "native-grants-v1",
+            "postgres_dsn_env": "SMPL_TEST_PG_DSN",
+            "redis_url_env": "SMPL_TEST_REDIS_URL",
+            "redis_cluster": False,
+            "bindings": [
+                {
+                    "key": f"tenant-{tenant}",
+                    "sql": f"SELECT SUM(amount) FROM {s['schema']}.items WHERE tenant_id = current_setting('app.tenant_id')::int",
+                    "context": {"app.tenant_id": tenant},
+                }
+                for tenant in (1, 2)
+            ],
+            "limits": {},
+        }
+        source, catalog, identity, authority, mirror = production_cli.prepare(config)
+        try:
+            assert catalog.fingerprint == s["catalog"].fingerprint
+            assert identity == s["identity"]
+            # The takeover the container performs: same namespace, new owner.
+            s["authority"].release(s["publisher"].lease)
+            lease = authority.acquire(identity, "cli-owner", 300_000)
+            worker = PostgresWorker(
+                source, catalog, Publisher(authority, identity, lease, mirror)
+            )
+            worker.recover()
+            s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+51')
+            deadline = time.monotonic() + 30
+            while authority.view()[0]["manifest"]["outputs"]["tenant-1"]["value"] != {
+                (): Decimal(61)
+            }:
+                worker.poll()
+                assert time.monotonic() < deadline
+        finally:
+            authority.close()
+            source.close()
+            mirror.client.close()

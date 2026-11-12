@@ -58,6 +58,19 @@ domains, including SQL Server-specific LSN encodings and local seq:N clocks, are
 not implicitly compared to PostgreSQL LSNs. Missing/incompatible clocks or missing
 legacy recording times refuse a filtered export; they are not silently excluded.
 
+Production runtime receipts follow the same rule with one addition. A bootstrap,
+idle-advance or commit receipt is placed on the LSN axis by its own offset, and
+on the time axis by `recorded_at` when the exporter stamped one. A production
+receipt that has no clock on the selected axis (a refused binding has no offset;
+the runtime does not stamp `recorded_at`) is placed by its neighbour in the
+stream, which is the order the runtime wrote it in: by the nearest earlier
+receipt that has a clock, or, ahead of the first such receipt, by that first one.
+It is selected exactly when that neighbour's clock is. A stream that offers no
+clock at all on the selected axis is refused (`audit_lsn_unavailable` /
+`audit_time_unavailable`). Certificates never borrow a clock. Verification
+replays the same placement. A refused export has no footer and, with `--output`,
+never replaces or creates the destination file.
+
 The version `smplcache-certs-v1` serializes a header, indexed certificate records
 and a required footer. Hash input is UTF-8 of the schema name, a NUL byte and the
 canonical JSON block without its hash: sorted keys, ASCII escapes, compact

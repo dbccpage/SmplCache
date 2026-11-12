@@ -2452,6 +2452,56 @@ def test_production_native_finite_check_dropped_while_a_peek_is_in_flight(write)
         _never_sixty(s, generation)
 
 
+def test_production_native_finite_check_dropped_during_the_visibility_wait():
+    """PR #61 review 4 (finding 1, mutant M03): the schema witness runs after
+    the visibility wait, so a schema change made while the worker waits for
+    its batch to become visible is seen. Here the wait itself is the window:
+    during it a concurrent backend drops the finite CHECK and commits a NaN,
+    then the batch becomes visible. The witness refuses the batch with
+    ``source_schema_changed``; nothing is applied, published or
+    acknowledged. Checking the schema before the wait passes it instead."""
+    import psycopg
+
+    with native(prepare=_finite_checked) as s:
+        conn, items = s["conn"], f'"{s["schema"]}".items'
+        worker = s["worker"]
+        generation = s["authority"].view()[0]["generation"]
+        before = s["authority"].view()[0]["manifest"]
+        # The batch: a NULL that the finite CHECK makes an exact SQL NULL.
+        conn.execute(f"INSERT INTO {items} VALUES (5, 1, NULL)")
+        confirmed = _confirmed_flush(s)
+        real = worker.source._await_visible
+        waited = []
+
+        def drop_during_wait(peek_conn, xids):
+            if not waited:
+                waited.append(list(xids))
+                with psycopg.connect(s["dsn"]) as writer:
+                    writer.execute("SET lock_timeout = '10s'")
+                    writer.execute(f"ALTER TABLE {items} DROP CONSTRAINT amount_ok")
+                    writer.execute(f"UPDATE {items} SET amount = 'NaN' WHERE id = 1")
+                    writer.commit()
+            real(peek_conn, xids)
+
+        worker.source._await_visible = drop_during_wait
+        try:
+            with pytest.raises(
+                ProductionError, match="^source_schema_changed$"
+            ) as raised:
+                worker.poll()
+        finally:
+            worker.source._await_visible = real
+        assert waited and waited[0], "the wait was not reached with the batch"
+        assert not isinstance(raised.value, PostCommitError)
+        doc = s["authority"].view()[0]
+        assert doc["generation"] == generation
+        assert doc["manifest"] == before
+        assert (doc["status"], doc["reason"]) == ("blocked", "source_schema_changed")
+        assert _confirmed_flush(s) == confirmed
+        result = _nan_read(s, "tenant-1")
+        assert not result.hit and result.value is None, result
+
+
 def test_production_native_null_in_an_unread_numeric_column_keeps_the_binding():
     """PR #61 review: SUM(amount) over a NOT NULL amount is not refused by a
     NULL in ``note_qty``, a nullable numeric column it never reads; in the
@@ -2723,7 +2773,11 @@ def _count_fetches(monkeypatch):
 
 
 def _with_note(conn, schema):
-    conn.execute(f'ALTER TABLE "{schema}".items ADD COLUMN note TEXT COLLATE "C"')
+    _with_note_on(conn, schema, "items")
+
+
+def _with_note_on(conn, schema, table):
+    conn.execute(f'ALTER TABLE "{schema}".{table} ADD COLUMN note TEXT COLLATE "C"')
 
 
 def test_production_native_snapshot_fetch_never_exceeds_the_byte_budget(monkeypatch):
@@ -2755,6 +2809,59 @@ def test_production_native_snapshot_fetch_never_exceeds_the_byte_budget(monkeypa
         s["worker"].bootstrap()
         assert _slot_exists(s)
         assert_oracle(s)
+
+
+def test_production_native_later_relation_fetches_only_the_remaining_budget(
+    monkeypatch,
+):
+    """PR #61 review 4 (finding 3, mutant M13): with two bound relations in
+    one snapshot, the server-side bound of the later relation is what the
+    snapshot may still accept, not ``max_bytes`` again. ``items`` (read first)
+    takes most of the budget; what ``other`` brings to the client stays
+    within the rest, so all fetches together stay within the budget."""
+    import psycopg
+
+    budget = 64 * 1024
+
+    def prepare(conn, schema):
+        for table in ("items", "other"):
+            _with_note_on(conn, schema, table)
+
+    with native(
+        prepare=prepare,
+        bootstrap=False,
+        limits=Limits(max_bytes=budget),
+        with_other=True,
+    ) as s:
+        schema = s["schema"]
+        s["conn"].execute(
+            f'INSERT INTO "{schema}".items'
+            " SELECT g, 1, g, repeat('x', 4000) FROM generate_series(3, 14) g"
+        )
+        s["conn"].execute(
+            f'INSERT INTO "{schema}".other'
+            " SELECT g, 1, g, repeat('y', 4000) FROM generate_series(2, 41) g"
+        )
+        real = psycopg.ServerCursor._fetch_gen
+        per_cursor: dict = {}
+
+        def counting(self, num):
+            recs = yield from real(self, num)
+            per_cursor.setdefault(id(self), []).append(
+                sum(len(r[0].encode()) for r in recs if r and r[0] is not None)
+            )
+            return recs
+
+        monkeypatch.setattr(psycopg.ServerCursor, "_fetch_gen", counting)
+        with pytest.raises(ProductionError, match="^snapshot_bytes_limit$"):
+            s["worker"].bootstrap()
+        first, later = (sum(sizes) for sizes in per_cursor.values())
+        # ``items`` alone (12 rows of ~4 KB) is within the budget and uses
+        # most of it; ``other`` (40 rows of ~4 KB) alone would fill it again.
+        assert budget // 2 < first <= budget
+        assert 0 < later <= budget - first, (first, later)
+        assert s["authority"].view()[0]["manifest"] is None
+        assert not _slot_exists(s)
 
 
 def test_production_native_lease_lost_during_snapshot_drops_the_slot():

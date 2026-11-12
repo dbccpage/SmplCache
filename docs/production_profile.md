@@ -283,5 +283,13 @@ are why it is a disposable mirror here.
 
 Unit/fault tests, the 1,000-example independent SQLite campaign, native DML,
 process-restart tests, and a six-node Redis Cluster failover test are separate
-evidence layers. They are not an exhaustive schedule proof, general SQL support,
+evidence layers. In `tests/production_cluster_native.py`, the bounded reads
+through a live slot migration run in CI. The down-cluster classification and
+the unreachable-owner failover are tested locally only, against native
+redis-server processes frozen with SIGSTOP; they are not CI-verified, because
+CI's cluster nodes are containers and those tests skip there. These tests
+change the cluster's data and topology. They run only when
+`SMPL_TEST_REDIS_CLUSTER_DISPOSABLE=1` is set as well as the URL, every node is
+on a loopback address and the cluster holds no keys but their own. Otherwise
+they fail with the reason before any topology command, write or signal. They are not an exhaustive schedule proof, general SQL support,
 a comparative performance result, or a deployment-specific capacity/SLO claim.

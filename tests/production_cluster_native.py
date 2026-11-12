@@ -2,22 +2,33 @@
 # Copyright: Copyright 2026 Jeremy Carroll
 """Live Redis Cluster slot migration and node loss against the bounded read path.
 
+These tests are destructive. They migrate a hash slot between primaries
+(CLUSTER SETSLOT, MIGRATE), freeze nodes with SIGSTOP and cause failovers: the
+cluster's data and topology may be discarded. Run them only against a
+dedicated, disposable cluster.
+
 Opt in with ``SMPL_TEST_REDIS_CLUSTER_URL`` naming any node of a cluster with
 at least two primaries, with or without replicas (CI:
-``redis://127.0.0.1:7000``); skipped cleanly when unset. Every node is found
-through the cluster itself, never by a fixed port.
+``redis://127.0.0.1:7000``); skipped cleanly when unset. The URL alone is not
+enough: ``SMPL_TEST_REDIS_CLUSTER_DISPOSABLE=1`` must also be set, every node
+must be on a loopback address (CI's cluster announces 127.0.0.1) and the
+cluster must hold no keys but this module's own. Otherwise every test fails
+with the reason, before any topology command, write or signal (see
+``_admit``). Every node is found through the cluster itself, never by a fixed
+port.
 
-The tests that freeze a node stop it with SIGSTOP where the nodes are local
-processes. Where they run in containers, set
-``SMPL_TEST_REDIS_CLUSTER_CONTAINERS`` to the container name prefix that the
-node's port completes (CI: ``smpl-prod-redis-``) and they are frozen with
-``docker pause`` (the cgroup freezer) instead; otherwise those tests skip.
+The tests that freeze a node run only where the nodes are local processes:
+the signalled pid must be the redis-server listening on that node's port.
+They skip where the nodes run in containers, as in CI, so the down-cluster
+classification and the unreachable-owner failover are tested locally only,
+not in CI. The slot-migration test runs in CI.
 """
 
 from decimal import Decimal
+import ipaddress
+from itertools import islice
 import os
 import signal
-import subprocess
 import time
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -41,8 +52,15 @@ from smplcache.production_heads import (
 )
 
 URL = os.environ.get("SMPL_TEST_REDIS_CLUSTER_URL")
-CONTAINERS = os.environ.get("SMPL_TEST_REDIS_CLUSTER_CONTAINERS")
+ADMISSION = "SMPL_TEST_REDIS_CLUSTER_DISPOSABLE"
 pytestmark = pytest.mark.skipif(not URL, reason="SMPL_TEST_REDIS_CLUSTER_URL unset")
+
+# A disposable test cluster holds at most this many keys per primary; more is
+# refused unread (the key check stays bounded).
+_MAX_KEYS = 1000
+# Key prefixes of the namespaces this module created in this process: the
+# only keys the cluster may hold besides none.
+_OWN_PREFIXES: set[str] = set()
 
 
 def _node(host, port):
@@ -51,24 +69,97 @@ def _node(host, port):
     return redis.Redis(host=host, port=port, decode_responses=True, socket_timeout=3)
 
 
-def _settle(cluster, slot, src, dst, target):
-    """Finish the migration of ``slot`` to ``dst`` whatever state it is in.
+def _is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _refuse(reason):
+    """A failure, never a skip: a set URL is intent, and a refusal must not
+    read as coverage (the CI junit guard counts only a passed test)."""
+    pytest.fail(f"refusing to modify the Redis Cluster at {URL}: {reason}", False)
+
+
+def _admit(cluster=None):
+    """The one admission guard, run before any topology command, write or signal.
+
+    Without ``cluster`` it checks what needs no network: the explicit
+    admission variable and a loopback URL. With it, also that every node is
+    on a loopback address and that no primary holds a key this module did not
+    write (DBSIZE, then a bounded SCAN).
+    """
+    if os.environ.get(ADMISSION) != "1":
+        _refuse(
+            f"set {ADMISSION}=1 only for a dedicated, disposable test cluster "
+            "(its data and topology may be discarded)"
+        )
+    host = urlparse(URL).hostname if URL else None
+    if host is None or not _is_loopback(host):
+        _refuse(f"the URL host {host!r} is not a loopback address")
+    if cluster is None:
+        return
+    nodes = cluster.get_nodes()
+    if not nodes:
+        _refuse("the cluster lists no nodes")
+    for n in nodes:
+        if not _is_loopback(n.host):
+            _refuse(f"node {n.host}:{n.port} is not on a loopback address")
+    own = tuple(_OWN_PREFIXES)
+    for n in cluster.get_primaries():
+        node = _node(n.host, n.port)
+        size = node.dbsize()
+        if size > _MAX_KEYS:
+            _refuse(f"node {n.host}:{n.port} holds {size} keys")
+        keys = list(islice(node.scan_iter(count=_MAX_KEYS), _MAX_KEYS + 1))
+        foreign = [key for key in keys if not key.startswith(own)] if own else keys
+        if foreign:
+            _refuse(f"node {n.host}:{n.port} holds keys of others, e.g. {foreign[0]!r}")
+
+
+def _open_cluster():
+    """The cluster client, admitted before it is used for anything else."""
+    import redis
+
+    _admit()
+    u = urlparse(URL)
+    cluster = redis.RedisCluster(host=u.hostname, port=u.port, socket_timeout=3)
+    try:
+        _admit(cluster)
+    except BaseException:
+        cluster.close()
+        raise
+    return cluster
+
+
+def _move_slot(cluster, slot, src, dst, prefixes):
+    """Move ``slot`` from primary ``src`` to primary ``dst``, whatever state it
+    is in, and only ever this test's keys.
 
     Every key still in the slot on the source is moved first (the source
     refuses ``SETSLOT NODE`` while it holds one), then every primary is told
-    the owner, so a failed assertion cannot leave the slot open.
+    the owner, which also clears IMPORTING/MIGRATING. A key outside the test
+    namespace is never moved: the admission check found none, and that is
+    asserted here, not assumed.
     """
     import redis
 
-    dst_id = dst.cluster("myid")
+    _admit(cluster)
+    a, b = _node(src.host, src.port), _node(dst.host, dst.port)
+    src_id, dst_id = a.cluster("myid"), b.cluster("myid")
+    b.execute_command("CLUSTER", "SETSLOT", slot, "IMPORTING", src_id)
+    a.execute_command("CLUSTER", "SETSLOT", slot, "MIGRATING", dst_id)
     while True:
-        keys = src.execute_command("CLUSTER", "GETKEYSINSLOT", slot, 100)
+        keys = a.execute_command("CLUSTER", "GETKEYSINSLOT", slot, 100)
         if not keys:
             break
-        src.execute_command(
-            "MIGRATE", target.host, target.port, "", 0, 5000, "KEYS", *keys
-        )
-    for node in (dst, src):
+        foreign = [key for key in keys if not key.startswith(prefixes)]
+        assert not foreign, f"not moving keys outside the test namespace: {foreign}"
+        a.execute_command("MIGRATE", dst.host, dst.port, "", 0, 5000, "KEYS", *keys)
+    for node in (b, a):
         node.execute_command("CLUSTER", "SETSLOT", slot, "NODE", dst_id)
     for n in cluster.get_primaries():
         try:
@@ -80,12 +171,19 @@ def _settle(cluster, slot, src, dst, target):
     cluster.nodes_manager.initialize()
 
 
+def _slot_is_stable(cluster, slot):
+    """No primary still has ``slot`` IMPORTING or MIGRATING."""
+    marks = (f"[{slot}->-", f"[{slot}-<-")
+    return not any(
+        mark in _node(n.host, n.port).execute_command("CLUSTER", "NODES")
+        for n in cluster.get_primaries()
+        for mark in marks
+    )
+
+
 @pytest.fixture
 def stack(tmp_path):
-    import redis
-
-    u = urlparse(URL)
-    cluster = redis.RedisCluster(host=u.hostname, port=u.port, socket_timeout=3)
+    cluster = _open_cluster()
     # An earlier test may have restarted or failed over a node.
     _await_state([_node(n.host, n.port) for n in cluster.get_nodes()], "ok")
     _await_replicas(cluster)
@@ -113,6 +211,10 @@ def stack(tmp_path):
         policy=HeadPolicy(head_ttl_ms=30_000, attest_ttl_ms=30_000),
     )
     outs = {"a": {"context": "tenant-a", "valid": True, "value": {(): Decimal(7)}}}
+    # The generation copy and the signed head records: one hash tag, one slot.
+    prefixes = (mirror.prefix, mirror.keys.prefix)
+    assert prefixes == _prefixes(mirror.keys.head)
+    _OWN_PREFIXES.update(prefixes)
     Publisher(authority, identity, lease, mirror).publish(
         acknowledge=lambda _: None,
         expected_generation=0,
@@ -145,13 +247,18 @@ def stack(tmp_path):
     finally:
         # Nothing of this test's namespace stays behind in the slot.
         slot = cluster.cluster_keyslot(head_key)
-        tag = head_key[head_key.index("{") : head_key.index("}") + 1]
         for n in cluster.get_primaries():
             node = _node(n.host, n.port)
             for key in node.execute_command("CLUSTER", "GETKEYSINSLOT", slot, 1000):
-                if tag in key:
+                if key.startswith(prefixes):
                     cluster.delete(key)
         cluster.close()
+
+
+def _prefixes(head_key):
+    """Every key prefix of the namespace that ``head_key`` belongs to."""
+    tag = head_key[head_key.index("{") : head_key.index("}") + 1]
+    return ("smplgen:" + tag + ":", "smplhead:" + tag + ":")
 
 
 def test_bounded_reads_survive_live_slot_migration(stack):
@@ -170,6 +277,7 @@ def test_bounded_reads_survive_live_slot_migration(stack):
     target = others[0]
     src, dst = _node(owner.host, owner.port), _node(target.host, target.port)
     src_id, dst_id = src.cluster("myid"), dst.cluster("myid")
+    prefixes = _prefixes(head_key)
     try:
         dst.execute_command("CLUSTER", "SETSLOT", slot, "IMPORTING", src_id)
         src.execute_command("CLUSTER", "SETSLOT", slot, "MIGRATING", dst_id)
@@ -194,7 +302,14 @@ def test_bounded_reads_survive_live_slot_migration(stack):
             result = read()
             assert result.hit or result.reason in {"head_miss", "record_miss"}
     finally:
-        _settle(cluster, slot, src, dst, target)
+        # Finish the move, then give the slot back to its original owner.
+        try:
+            _move_slot(cluster, slot, owner, target, prefixes)
+        finally:
+            _move_slot(cluster, slot, target, owner, prefixes)
+    restored = cluster.get_node_from_key(head_key)
+    assert (restored.host, restored.port) == (owner.host, owner.port)
+    assert _slot_is_stable(cluster, slot)
     assert read().hit
 
 
@@ -214,46 +329,72 @@ def _await_state(nodes, state):
     pytest.fail(f"the cluster never became {state}")
 
 
-def _local_pid(node):
-    """The pid of a node that is visibly a local redis-server, else skip.
+def _listening_pids(port):
+    """Pids of the local processes that hold a TCP socket listening on ``port``."""
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table) as handle:
+                rows = handle.read().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            fields = row.split()
+            if fields[3] == "0A" and int(fields[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f"socket:[{fields[9]}]")
+    pids = set()
+    for entry in os.listdir("/proc") if inodes else ():
+        if not entry.isdigit():
+            continue
+        try:
+            fds = os.listdir(f"/proc/{entry}/fd")
+        except OSError:
+            continue  # gone, or not this user's
+        for fd in fds:
+            try:
+                if os.readlink(f"/proc/{entry}/fd/{fd}") in inodes:
+                    pids.add(int(entry))
+                    break
+            except OSError:
+                continue  # closed meanwhile
+    return pids
 
-    A containerized node reports a pid of its own namespace: only ever signal
-    a process whose command line is this node's redis-server.
+
+def _local_pid(node):
+    """The pid of the redis-server listening on ``node``'s port, else skip.
+
+    The pid the node reports must be a local process that holds the listening
+    socket of that very port, with a redis-server command line. A
+    containerized node reports a pid of its own namespace and is skipped.
     """
     pid = int(_node(node.host, node.port).info("server")["process_id"])
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as handle:
-            command = handle.read().decode("utf-8", "replace")
-    except OSError:
-        command = ""
-    if "redis-server" not in command or f":{node.port}" not in command:
+    if "redis-server" not in _command_line(pid) or pid not in _listening_pids(
+        node.port
+    ):
         pytest.skip("the cluster nodes are not local processes")
     return pid
 
 
-def _docker(*args):
-    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=30)
-
-
-def _container(node):
-    """The container named for ``node``'s port, checked to be running it."""
-    name = f"{CONTAINERS}{node.port}"
-    checked = _docker("inspect", "--format", "{{.State.Running}}", name)
-    if checked.returncode != 0 or checked.stdout.strip() != "true":
-        pytest.fail(f"no running container {name}: {checked.stderr.strip()}")
-    return name
+def _command_line(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            return handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
 
 
 class _Frozen:
-    """Freeze nodes (SIGSTOP, or ``docker pause`` for containers); always thaw
-    them and wait for the cluster."""
+    """Freeze nodes with SIGSTOP; always thaw them and wait for the cluster.
+
+    Admitted like every destructive step. SIGCONT is sent on every exit from
+    the block, a failed assertion included, and also when freezing fails
+    part-way.
+    """
 
     def __init__(self, cluster, nodes):
+        _admit(cluster)
         self.cluster = cluster
-        if CONTAINERS:
-            self.names = [_container(node) for node in nodes]
-        else:
-            self.pids = [_local_pid(node) for node in nodes]
+        self.pids = [_local_pid(node) for node in nodes]
         frozen = {(n.host, n.port) for n in nodes}
         self.alive = [
             _node(n.host, n.port)
@@ -263,25 +404,17 @@ class _Frozen:
         self.everyone = [_node(n.host, n.port) for n in cluster.get_nodes()]
 
     def __enter__(self):
-        if CONTAINERS:
-            paused = _docker("pause", *self.names)
-            if paused.returncode != 0:
-                self._thaw()
-                pytest.fail(f"docker pause failed: {paused.stderr.strip()}")
-            return self
         try:
             for pid in self.pids:
                 os.kill(pid, signal.SIGSTOP)
-        except (ProcessLookupError, PermissionError):
+        except BaseException as exc:
             self._thaw()
-            pytest.skip("the cluster nodes are not local processes of this user")
+            if isinstance(exc, (ProcessLookupError, PermissionError)):
+                pytest.skip("the cluster nodes are not local processes of this user")
+            raise
         return self
 
     def _thaw(self):
-        if CONTAINERS:
-            for name in self.names:
-                _docker("unpause", name)  # one at a time: some may not be paused
-            return
         for pid in self.pids:
             try:
                 os.kill(pid, signal.SIGCONT)
@@ -289,9 +422,11 @@ class _Frozen:
                 pass
 
     def __exit__(self, *exc):
-        self._thaw()
-        _await_state(self.everyone, "ok")
-        self.cluster.nodes_manager.initialize()
+        try:
+            self._thaw()
+        finally:
+            _await_state(self.everyone, "ok")
+            self.cluster.nodes_manager.initialize()
 
 
 _GONE = {"fail", "noaddr", "handshake"}

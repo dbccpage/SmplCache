@@ -63,12 +63,16 @@ own clock and never by a neighbouring receipt, so the order in which an
 iterable, a file or `RedisStoreAdapter.iter_receipts()` yields the receipts
 never changes what a filtered export selects or refuses. On the LSN axis a
 bootstrap, idle-advance or commit receipt is placed by its offset. A
-refused-binding (`unsupported`) receipt carries an optional `offset`: the commit
-offset of the generation that refused the binding, validated like a commit
+refused-binding (`unsupported`) receipt carries an optional `offset`: the
+offset of the transaction that refused the binding, validated like a commit
 offset (an unsigned 64-bit LSN position) and hashed with the receipt.
 `smplcache.audit.manifest_receipts(manifest)` yields a generation manifest's
-receipts with that offset filled in, followed by the generation's commit
-receipt. A refused-binding receipt without it has no clock on the LSN axis, and
+receipts followed by the generation's commit receipt. A refused-binding receipt
+written without an `offset` is given the generation's commit offset. One that
+has an `offset` keeps it only when it is an integer with
+`0 <= offset <= ` the generation's commit offset (under coalescing the refusing
+transaction is at or before the commit); any other value is refused
+(`audit_manifest_offset_conflict`), never replaced. A refused-binding receipt without it has no clock on the LSN axis, and
 an LSN-filtered export that contains it is refused (`audit_lsn_unavailable`).
 On the time axis the runtime stamps nothing, so a time-filtered export of
 runtime receipts is refused (`audit_time_unavailable`) unless the exporter added
@@ -77,8 +81,8 @@ no receipt is held back waiting for a clock.
 
 A refused-binding receipt always names its binding: the flat form by `key`, the
 wrapped (`{"production": ...}`) and canonical forms, and so also a CSV row, by a
-non-empty `cache_key`. Without one, export and verification refuse it
-(`audit_cache_key_invalid`).
+`cache_key` of 1 to 256 characters, the length of a binding key. Without one,
+export and verification refuse it (`audit_cache_key_invalid`).
 
 An export is written only after every source receipt was read and admitted: a
 refused export writes nothing to its output stream, and with `--output` never
@@ -111,7 +115,11 @@ head held separately detects that replacement; a trusted count alone only pins
 length. A supplied head does not authenticate the original producer or prove SQL
 correctness, source completeness, durable retention or snapshot/log alignment.
 
-The exporter streams records. File order is retained. Redis receipt keys are
+The exporter reads the source receipts one at a time and spools the selected
+ones (in memory up to 8 MiB, then in a temporary file of about the size of the
+export), because the schema version in the first line depends on them. It
+writes the export only after the whole source was read and admitted; a refused
+export writes nothing. File order is retained. Redis receipt keys are
 deduplicated and sorted, requiring O(number of keys) memory; values are then read
 one at a time. Redis SCAN is not an atomic snapshot and can repeat keys or miss
 concurrently added/removed elements; see the [Redis scan guarantees](https://redis.io/docs/latest/commands/scan/).

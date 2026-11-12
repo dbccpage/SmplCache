@@ -75,6 +75,7 @@ _COLUMN = re.compile(r"[a-z_][a-z0-9_]*\Z")
 _RELATION = re.compile(r"[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?\Z")
 _MAX_IDENTIFIER = 127  # schema.relation: two 63-byte PostgreSQL identifiers
 _MAX_OFFSET = 2**64 - 1  # a PostgreSQL LSN is an unsigned 64-bit position
+_MAX_BINDING_KEY = 256  # production_runtime.Binding admits keys of 1..256 characters
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _LSN = re.compile(r"[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}\Z")
 _TIME = re.compile(
@@ -277,9 +278,12 @@ def normalize_receipt(raw: Any) -> dict[str, Any]:
         cache_key, recorded_at = _identity(cache_key, recorded_at, key, keyed=keyed)
         if production is None:
             production = _production_receipt(raw)
-        if production["kind"] == "unsupported" and cache_key is None:
+        if production["kind"] == "unsupported" and (
+            cache_key is None or len(cache_key) > _MAX_BINDING_KEY
+        ):
             # A refused binding names its binding in every form: flat (``key``),
             # wrapped and canonical (``cache_key``), and so also as a CSV row.
+            # The name is a possible binding key: 1 to 256 characters.
             raise AuditError("audit_cache_key_invalid")
         return {
             "cache_key": cache_key,
@@ -340,9 +344,13 @@ def normalize_receipt(raw: Any) -> dict[str, Any]:
 def manifest_receipts(manifest: Any) -> Iterator[dict[str, Any]]:
     """The receipts of one generation manifest, then its commit receipt.
 
-    A refused binding is written into the manifest without a position. Here it
-    is given the offset of the generation that refused it, which is the only
-    position it has: ``since`` never infers one from neighbouring receipts.
+    A refused-binding receipt is placed by its own ``offset``: the offset of
+    the transaction that refused the binding. Under coalescing that is at or
+    before the generation's commit offset, so a present ``offset`` must be an
+    integer with ``0 <= offset <= manifest["offset"]``; it is kept as it is, and
+    anything else is refused (``audit_manifest_offset_conflict``). A receipt
+    written without one is given the generation's commit offset. ``since``
+    never infers a position from neighbouring receipts.
     """
     if (
         not isinstance(manifest, Mapping)
@@ -354,7 +362,13 @@ def manifest_receipts(manifest: Any) -> Iterator[dict[str, Any]]:
         raise AuditError("audit_manifest_invalid")
     for receipt in manifest["receipts"]:
         if isinstance(receipt, Mapping) and receipt.get("kind") == "unsupported":
-            receipt = {_GENERATION_OFFSET: manifest["offset"], **receipt}
+            if _GENERATION_OFFSET not in receipt:
+                receipt = {**receipt, _GENERATION_OFFSET: manifest["offset"]}
+            elif (
+                type(receipt[_GENERATION_OFFSET]) is not int
+                or not 0 <= receipt[_GENERATION_OFFSET] <= manifest["offset"]
+            ):
+                raise AuditError("audit_manifest_offset_conflict")
         yield dict(receipt) if isinstance(receipt, Mapping) else receipt
     yield {field: manifest[field] for field in COMMIT_RECEIPT_FIELDS}
 

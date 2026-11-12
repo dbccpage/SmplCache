@@ -96,25 +96,36 @@ def _fake_cli(monkeypatch, sql):
     return config, events
 
 
+# Each SQL fails the preflight under every text profile; the refusal is the
+# plain shape's own reason, not the generic build failure.
+REFUSED_SQL = [
+    ("SELECT SUM(missing) FROM public.items", "query_column_not_in_source"),
+    ("SELECT SUM(flag) FROM public.items", "aggregate_source_type_unverified"),
+    (BOOL_GROUP, "query_source_type_or_column_mismatch"),
+]
+
+
+@pytest.mark.parametrize("sql, reason", REFUSED_SQL)
 def test_prepare_refuses_when_no_profile_candidate_passes_the_preflight(
-    monkeypatch,
+    monkeypatch, sql, reason
 ):
-    config, events = _fake_cli(monkeypatch, BOOL_GROUP)
+    config, events = _fake_cli(monkeypatch, sql)
     with pytest.raises(ProductionError) as refusal:
         production_cli.prepare(config)
     # The plain shape's own preflight reason, before any identity is built.
-    assert str(refusal.value) == "query_source_type_or_column_mismatch"
+    assert str(refusal.value) == reason
     assert events == []
 
 
-def test_check_refuses_an_invalid_catalog_and_prints_no_identity(monkeypatch, capsys):
-    _fake_cli(monkeypatch, BOOL_GROUP)
+@pytest.mark.parametrize("sql, reason", REFUSED_SQL)
+def test_check_refuses_an_invalid_catalog_and_prints_no_identity(
+    monkeypatch, capsys, sql, reason
+):
+    _, events = _fake_cli(monkeypatch, sql)
     assert production_cli.main(["check", "--config", "unused.json"]) == 1
     printed = json.loads(capsys.readouterr().out)
-    assert printed == {
-        "status": "origin_required",
-        "reason": "query_source_type_or_column_mismatch",
-    }
+    assert printed == {"status": "origin_required", "reason": reason}
+    assert events == []
 
 
 def test_check_still_reports_a_valid_catalog(monkeypatch, capsys):
@@ -270,3 +281,94 @@ def test_shuffled_receipts_give_the_same_selection_with_their_own_offset(since):
     threshold = int(since.split("/")[1], 16)
     expected = sum(r["offset"] >= threshold for r in stream)
     assert len(selected) == expected
+
+
+# 4 -- a generation manifest never moves a refused binding's own offset -------
+
+
+def _manifest(offset, *receipts):
+    return {
+        "generation": 2,
+        "offset": offset,
+        "transaction_id": "wal:200:9",
+        "payload_hash": "a" * 64,
+        "digest": "b" * 64,
+        "receipts": list(receipts),
+    }
+
+
+def test_manifest_fills_in_the_generation_offset_when_absent():
+    from smplcache.audit import manifest_receipts
+
+    refused, commit = manifest_receipts(_manifest(200, UNCLOCKED))
+    assert refused["offset"] == 200 and commit["offset"] == 200
+    assert normalize_receipt(refused)["production"]["offset"] == 200
+
+
+@pytest.mark.parametrize("offset", [0, 5, 199, 200])
+def test_manifest_keeps_a_transaction_offset_at_or_below_the_generations(offset):
+    from smplcache.audit import manifest_receipts
+
+    # Under coalescing the refusing transaction is at or before the commit.
+    stream = list(manifest_receipts(_manifest(200, {**UNCLOCKED, "offset": offset})))
+    assert stream[0]["offset"] == offset
+    selected = _outcome(stream, "lsn:0/%X" % offset)
+    assert len(selected) == 2
+    above = _outcome(stream, "lsn:0/%X" % (offset + 1))
+    # Selected by its own offset: it drops out before its generation's commit.
+    assert [json.loads(r)["production"]["kind"] for r in above] == (
+        [] if offset == 200 else ["commit"]
+    )
+
+
+@pytest.mark.parametrize(
+    "offset", [201, 900, 2**64 - 1, 2**64, -1, True, False, None, "5", 5.0, "0/5"]
+)
+def test_manifest_refuses_a_receipt_offset_it_cannot_hold(offset):
+    from smplcache.audit import manifest_receipts
+
+    with pytest.raises(AuditError, match="audit_manifest_offset_conflict"):
+        list(manifest_receipts(_manifest(200, {**UNCLOCKED, "offset": offset})))
+
+
+def test_manifest_offset_is_an_unsigned_64_bit_position():
+    from smplcache.audit import manifest_receipts
+
+    top = 2**64 - 1
+    stream = list(manifest_receipts(_manifest(top, {**UNCLOCKED, "offset": top})))
+    assert [normalize_receipt(r)["production"]["offset"] for r in stream] == [top] * 2
+    for offset in (2**64, -1, True, False, "200", 200.0, None):
+        with pytest.raises(AuditError, match="audit_manifest_invalid"):
+            list(manifest_receipts(_manifest(offset, UNCLOCKED)))
+
+
+# 5 -- a refused binding's key is a possible binding key ----------------------
+
+
+@pytest.mark.parametrize("length, admitted", [(1, True), (256, True), (257, False)])
+def test_refused_binding_cache_key_is_bounded_like_a_binding_key(length, admitted):
+    key = "k" * length
+    forms = [
+        {"key": key, **REFUSED},
+        {"production": REFUSED, "cache_key": key},
+        {"cache_key": key, "recorded_at": None, "production": REFUSED},
+    ]
+    for form in forms:
+        if admitted:
+            assert normalize_receipt(form)["cache_key"] == key
+        else:
+            with pytest.raises(AuditError, match="audit_cache_key_invalid"):
+                normalize_receipt(form)
+    for format in ("jsonl", "csv"):
+        out = io.StringIO()
+        if admitted:
+            export_certificates(forms, out, format=format)
+        else:
+            with pytest.raises(AuditError, match="audit_cache_key_invalid"):
+                export_certificates(forms[:1], out, format=format)
+        forged = _forged([forms[2]], format)
+        if admitted:
+            assert verify_certificates(io.StringIO(forged), format=format)["valid"]
+        else:
+            with pytest.raises(AuditError, match="audit_cache_key_invalid"):
+                verify_certificates(io.StringIO(forged), format=format)

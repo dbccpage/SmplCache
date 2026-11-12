@@ -4563,16 +4563,18 @@ def test_production_native_identifier_reused_by_a_foreign_origin_is_refused(
     r, and r also tags the unrelated origin's row: the cache would certify
     {(): 10} against a source SUM of 1010. The origin's catalog row is new,
     so the source refuses instead, whether or not the worker polled inside
-    that window."""
+    that window. The origin is another namespace's member of the pool: a
+    polling worker that refuses records its block under its own origin and
+    would recreate that one itself, at whichever identifier is free then."""
     import threading
 
     import psycopg
 
-    from smplcache.production import control_origin_name
+    from smplcache.production import control_origin_index, control_origin_names
 
     with scratch_database() as (dsn, oid), _env(monkeypatch, dsn), native() as s:
         conn = s["conn"]
-        name = control_origin_name(oid, s["namespace"])
+        name = control_origin_names(oid)[(control_origin_index(s["namespace"]) + 1) % 4]
         catch_up(s)
         bound = s["authority"].view()[0]
         r, xmin = _origin_row(conn, name)

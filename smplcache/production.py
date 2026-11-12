@@ -826,6 +826,8 @@ _RedisCluster: Any = None
 _SLOT_MIGRATING: tuple[type[BaseException], ...] = ()
 _SLOT_MOVED: tuple[type[BaseException], ...] = ()
 _RETRIES_EXHAUSTED: type[BaseException] | None = None
+# The message redis-py gives that error, the same from 5.0.0 through 8.1.0.
+_RETRIES_EXHAUSTED_MESSAGES = frozenset({"TTL exhausted."})
 _NODE_UNREACHABLE: tuple[type[BaseException], ...] = ()
 _NODE_TIMED_OUT: tuple[type[BaseException], ...] = ()
 _NOT_A_NODE_FAILURE: tuple[type[BaseException], ...] = ()
@@ -872,8 +874,16 @@ def _retries_exhausted(exc: BaseException) -> bool:
     It ends that client's own redirection loop, which sixteen TRYAGAINs (a
     straddling slot) and sixteen MOVEDs (a flapping topology) both reach. It
     says which only for a multi-key command, and only after a per-key probe.
+    Only that exact type with that exact message counts: any other
+    ``ClusterError`` (or subclass) is an unavailable backend, as before.
     """
-    return _RETRIES_EXHAUSTED is not None and type(exc) is _RETRIES_EXHAUSTED
+    return (
+        _RETRIES_EXHAUSTED is not None
+        and type(exc) is _RETRIES_EXHAUSTED
+        and len(exc.args) == 1
+        and isinstance(exc.args[0], str)
+        and exc.args[0] in _RETRIES_EXHAUSTED_MESSAGES
+    )
 
 
 def redis_get_bounded(client: Any, key: str) -> Any:
@@ -993,10 +1003,11 @@ def redis_mget_bounded(client: Any, keys: list[str]) -> list[Any]:
     key is then fetched on its own (the client follows ASK per key); callers
     still verify digests and generations, so a mixed pair is a clean miss.
     Retries are bounded and end in a named miss, never a loop. A cluster
-    client's exhausted redirection budget is probed the same way: a
-    straddling slot then answers per key, and a flapping topology fails again
-    and is raised. A cluster or master that is down is not a migration: that
-    error is raised unchanged.
+    client's exhausted redirection budget (exactly ``ClusterError("TTL
+    exhausted.")``) is probed the same way: a straddling slot then answers
+    per key, and a flapping topology fails again and is raised. Any other
+    ``ClusterError``, and a cluster or master that is down, is not a
+    migration: that error is raised unchanged.
     """
     try:
         return _mget_once(client, keys)

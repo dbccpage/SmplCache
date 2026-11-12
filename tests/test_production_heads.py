@@ -424,6 +424,13 @@ def test_head_policy_bounds():
         HeadSigner(b"short")
 
 
+def _ttl_exhausted(message):
+    """What a redis-py cluster client raises when its redirections run out."""
+    import redis.exceptions as rexc
+
+    return rexc.ClusterError("TTL exhausted.")
+
+
 class MigratingClient:
     """Wraps a client; multi-key MGET raises like a slot that is mid-migration."""
 
@@ -556,7 +563,7 @@ def test_mget_cluster_ttl_exhausted_falls_back(heads):
     import redis.exceptions as rexc
 
     h = heads
-    client = MigratingClient(h["client"], rexc.ClusterError)
+    client = MigratingClient(h["client"], _ttl_exhausted)
     r = BoundedReader(
         client,
         "test",
@@ -770,6 +777,8 @@ def test_only_ask_and_tryagain_count_as_a_migration():
     moves = [rexc.AskError("1 127.0.0.1:7102"), rexc.TryAgainError("busy")]
     others = [
         rexc.ClusterError("TTL exhausted."),
+        rexc.ClusterError("unexpected cluster failure"),
+        Derived("TTL exhausted."),
         Derived("x"),
         rexc.ClusterDownError("CLUSTERDOWN"),
         rexc.MasterDownError("MASTERDOWN"),
@@ -782,7 +791,42 @@ def test_only_ask_and_tryagain_count_as_a_migration():
     assert all(production._is_cluster_move(exc) for exc in moves)
     assert not any(production._is_cluster_move(exc) for exc in others)
     exhausted = [production._retries_exhausted(exc) for exc in moves + others]
-    assert exhausted == [False, False, True] + [False] * 8
+    assert exhausted == [False, False, True] + [False] * 10
+
+
+def test_retries_exhausted_matches_the_exact_redis_py_literal():
+    """redis-py 5.0.0 through 8.1.0 all raise ``ClusterError("TTL exhausted.")``."""
+    import redis.exceptions as rexc
+
+    from smplcache import production
+
+    assert production._RETRIES_EXHAUSTED_MESSAGES == frozenset({"TTL exhausted."})
+    assert production._retries_exhausted(rexc.ClusterError("TTL exhausted."))
+    for message in ("TTL exhausted", "TTL exhausted. ", "ttl exhausted.", ""):
+        assert not production._retries_exhausted(rexc.ClusterError(message))
+    assert not production._retries_exhausted(rexc.ClusterError("TTL", "exhausted."))
+
+
+@pytest.mark.parametrize("subclass", [False, True])
+def test_another_cluster_error_is_backend_unavailable_without_per_key_reads(
+    heads, subclass
+):
+    """Only the redirection-exhausted error earns a per-key probe."""
+    import redis.exceptions as rexc
+
+    class Derived(rexc.ClusterError):
+        pass
+
+    if subclass:
+        error = lambda message: Derived("TTL exhausted.")  # noqa: E731
+    else:
+        error = lambda message: rexc.ClusterError(  # noqa: E731
+            "unexpected cluster failure"
+        )
+    client = MigratingClient(heads["client"], error)
+    result = _bounded(heads, client).read("a", token(heads))
+    assert not result.hit and result.reason == "backend_unavailable"
+    assert client.mget_calls == 1 and client.get_calls == 0
 
 
 def test_a_flapping_topology_is_not_reported_as_a_migration(heads):
@@ -794,7 +838,7 @@ def test_a_flapping_topology_is_not_reported_as_a_migration(heads):
     """
     import redis.exceptions as rexc
 
-    client = MigratingClient(heads["client"], rexc.ClusterError, get_failures=10**6)
+    client = MigratingClient(heads["client"], _ttl_exhausted, get_failures=10**6)
     result = _bounded(heads, client).read("a", token(heads))
     assert not result.hit and result.reason == "backend_unavailable"
     # One layer of retries: the client's own budget is not multiplied by 3.
@@ -806,8 +850,8 @@ def test_per_key_get_raises_an_exhausted_client_budget_unchanged(heads):
 
     from smplcache import production
 
-    client = MigratingClient(heads["client"], rexc.ClusterError, get_failures=10**6)
-    with pytest.raises(rexc.ClusterError):
+    client = MigratingClient(heads["client"], _ttl_exhausted, get_failures=10**6)
+    with pytest.raises(rexc.ClusterError, match=r"^TTL exhausted\.$"):
         production.redis_get_bounded(client, "k")
     assert client.get_calls == 1
 

@@ -556,14 +556,26 @@ def test_duckdb_temporary_table_shadowing_the_seeded_one_is_refused():
     assert caught.value.reason == REASON
 
 
-def test_sqlite_failed_write_in_an_always_open_transaction_is_undone():
-    # autocommit=False: a transaction is always open, so the adapter never
-    # begins its own; a savepoint still makes its write all-or-nothing.
-    conn = sqlite3.connect(":memory:", autocommit=False)
+@pytest.mark.parametrize(
+    "transaction_mode",
+    ["explicit"]
+    + (["autocommit_false"] if hasattr(sqlite3.Connection, "autocommit") else []),
+)
+def test_sqlite_failed_write_in_an_open_transaction_is_undone(transaction_mode):
+    # Exercise caller-owned transactions on every supported Python. Python 3.12+
+    # additionally supplies autocommit=False, which reopens after each commit.
+    conn = (
+        sqlite3.connect(":memory:", autocommit=False)
+        if transaction_mode == "autocommit_false"
+        else sqlite3.connect(":memory:")
+    )
     sub = ColdRebuildSubstrate(conn)
     sub.create_and_seed_table(
         "amounts", [{"id": 1, "amount": Decimal(5)}, {"id": 2, "amount": Decimal(10)}]
     )
+    if transaction_mode == "explicit":
+        conn.execute("BEGIN")
+    assert conn.in_transaction
     with pytest.raises(Exception):
         sub.apply_write_event(
             WriteEvent(
@@ -572,6 +584,7 @@ def test_sqlite_failed_write_in_an_always_open_transaction_is_undone():
             pk_col="id",
         )
     assert _stored_columns(sub) == ["id", "amount"]
+    assert conn.in_transaction
     assert sub.query_group_state(SUM) == {(): (Decimal(15), 2, 2)}
     sub.apply_write_event(
         WriteEvent("amounts", new={"id": 4, "amount": Decimal(1), "note": "x"}),

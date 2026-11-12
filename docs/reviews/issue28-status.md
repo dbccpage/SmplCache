@@ -48,6 +48,13 @@ targets before the provenance assertions could execute. The fixture now uses
 valid unqualified targets in the trigger body, retaining the `main.other`
 trigger binding and both fail-closed assertions.
 
+Linux matrix validation subsequently exposed two older-Python test assumptions.
+The transaction rollback test now exercises an explicitly opened transaction on
+every supported Python and additionally tests `autocommit=False` when that API
+exists (Python 3.12+). The BLOB test asserts the unavailable-API boundary on
+Python 3.10 and retains its actual incremental-write assertions on Python 3.11+.
+No case is relabeled as having executed an unavailable API.
+
 ## Local validation
 
 On Windows with Python 3.14.2:

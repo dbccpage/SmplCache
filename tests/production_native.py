@@ -2484,8 +2484,10 @@ def test_production_native_cli_binds_c_collation_text_end_to_end():
                 identity,
                 TokenAuthority(b"native-test-key-only" * 2, namespace),
                 mirror,
+                # The final catalog prepare bound: the identity was built
+                # from it, so the scope check accepts exactly it.
                 source.authorizer(
-                    identity, {s["subject"]: frozenset({context})}, authority
+                    identity, {s["subject"]: frozenset({context})}, authority, catalog
                 ),
             )
 

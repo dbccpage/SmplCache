@@ -819,3 +819,14 @@ def test_a_missing_origin_another_session_creates_meanwhile_needs_no_lock():
     catalog.execute = racing
     ensure_control_origins(catalog, pool, 5000)
     assert len(polls) == 2 and catalog.origins == set(pool) and not catalog.mine
+
+
+def test_bootstrap_slot_claim_key_is_its_own_key_space():
+    from smplcache.production import CONTROL_INIT_LOCK_KEY, _origin_lock_key
+    from smplcache.production_postgres import bootstrap_slot_lock_key
+
+    keys = {bootstrap_slot_lock_key(f"slot_{i}") for i in range(64)}
+    assert len(keys) == 64
+    assert not keys & {CONTROL_INIT_LOCK_KEY, *(_origin_lock_key(i) for i in range(4))}
+    assert all(-(2**63) <= k < 2**63 for k in keys)
+    assert bootstrap_slot_lock_key("slot_0") == bootstrap_slot_lock_key("slot_0")

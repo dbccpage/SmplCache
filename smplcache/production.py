@@ -138,6 +138,50 @@ CONTROL_INIT_LOCK_KEY = int.from_bytes(
 CONTROL_LOCK_WAIT_MS = 5000
 
 
+# Every control document has these fields. A PostgreSQL document written by
+# this release also has POOL_DOCUMENT_FIELDS: ``control_origins`` is the
+# marker that its worker filters the whole origin pool, and ``origin_ids``
+# binds each control origin's name to the numeric identifier the slot's
+# filter uses (``None`` until the namespace is bound).
+DOCUMENT_FIELDS = frozenset(
+    {
+        "version",
+        "identity",
+        "fence",
+        "owner",
+        "expires",
+        "generation",
+        "policy_epoch",
+        "status",
+        "reason",
+        "updated",
+        "manifest",
+        "history",
+    }
+)
+POOL_DOCUMENT_FIELDS = frozenset({"control_origins", "origin_ids"})
+CONTROL_ORIGINS_MARKER = "pool-v1"
+
+# Namespaces of this database, other than the given one, whose lease is live
+# (``expires`` past the given server time) and whose document lacks the pool
+# marker: an older worker, which filters only the pre-pool origin. Only the
+# document's top-level pairs are inspected (the wire form is
+# ``["dict", [[key, value], ...]]`` with tagged scalars), in strict mode with
+# errors suppressed, so data nested in a manifest cannot pose as either field.
+_CUTOVER_BLOCKERS_SQL = (
+    "SELECT namespace FROM public.smplcache_control WHERE namespace <> %s"
+    " AND jsonb_path_exists(document::jsonb,"
+    ' \'strict $ ? (@[0] == "dict")[1][*] ? (@[0][0] == "str"'
+    ' && @[0][1] == "expires" && @[1][0] == "int" && @[1][1] > $now)\','
+    " jsonb_build_object('now', %s::bigint), true)"
+    " AND NOT jsonb_path_exists(document::jsonb,"
+    ' \'strict $[1][*] ? (@[0][0] == "str" && @[0][1] == "control_origins"'
+    ' && @[1][0] == "str" && @[1][1] == "' + CONTROL_ORIGINS_MARKER + "\")',"
+    " '{}', true)"
+    " ORDER BY namespace LIMIT 100"
+)
+
+
 def _lock_unless(
     conn: Any, key: int, wait_ms: int, reason: str, done: Callable[[], bool]
 ) -> bool:
@@ -485,6 +529,7 @@ class Authority:
         # computed once, not on every control write.
         self._lock_key = advisory_lock_key(namespace)
         self._origin: str | None = None
+        self._names: list[str] = []
         self._pool: list[str] = []
         try:
             with self._connection(write=not postgres) as conn:
@@ -580,9 +625,56 @@ class Authority:
             oid = conn.execute(
                 "SELECT oid::text FROM pg_database WHERE datname=current_database()"
             ).fetchone()[0]
-            self._pool = control_origin_names(oid)[:CONTROL_ORIGIN_POOL]
+            self._names = control_origin_names(oid)
+            self._pool = self._names[:CONTROL_ORIGIN_POOL]
             self._origin = control_origin_name(oid, self.namespace)
         return self._origin
+
+    def _origin_ids(self, conn: Any) -> dict[str, int]:
+        """The numeric identifier of each control origin of this database
+        that exists now: the whole pool (refused otherwise) and the pre-pool
+        origin if an older release left it."""
+        self._origin_name(conn)
+        ids = {
+            str(name): int(ident)
+            for name, ident in conn.execute(
+                "SELECT roname, roident FROM pg_replication_origin"
+                " WHERE roname = ANY(%s)",
+                (self._names,),
+            ).fetchall()
+        }
+        require(all(name in ids for name in self._pool), "control_origin_required")
+        return ids
+
+    def _cutover_blockers(self, conn: Any, now: int) -> list[str]:
+        if not self.postgres:
+            return []
+        return [
+            str(row[0])
+            for row in conn.execute(
+                _CUTOVER_BLOCKERS_SQL, (self.namespace, now)
+            ).fetchall()
+        ]
+
+    def cutover_blockers(self) -> list[str]:
+        """Other namespaces of this database (at most 100) that a worker of
+        an older release holds now: their lease is live and their document
+        lacks the pool marker. While any exists, :meth:`acquire` refuses
+        with ``control_origin_cutover_incomplete``."""
+        if not self.postgres:
+            return []
+        with self._connection(write=False) as conn:
+            if not conn.execute(
+                "SELECT to_regclass('public.smplcache_control') IS NOT NULL"
+            ).fetchone()[0]:
+                conn.rollback()
+                return []
+            now = _integer_ms(
+                conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
+            )
+            blockers = self._cutover_blockers(conn, now)
+            conn.rollback()
+            return blockers
 
     @staticmethod
     def _alive(conn: Any) -> bool:
@@ -696,6 +788,22 @@ class Authority:
         write: bool = True,
         row_lock: bool = False,
     ) -> Iterator[tuple[dict[str, Any], int]]:
+        with self._locked_conn(identity, write=write, row_lock=row_lock) as (
+            _,
+            doc,
+            now,
+        ):
+            yield doc, now
+
+    @contextmanager
+    def _locked_conn(
+        self,
+        identity: Identity | None = None,
+        *,
+        write: bool = True,
+        row_lock: bool = False,
+    ) -> Iterator[tuple[Any, dict[str, Any], int]]:
+        """``_locked``, also yielding the connection of its transaction."""
         with self._connection(write) as conn:
             conn.execute("BEGIN" if self.postgres else "BEGIN IMMEDIATE")
             if self.postgres:
@@ -726,6 +834,10 @@ class Authority:
                     "manifest": None,
                     "history": [],
                 }
+                if self.postgres:
+                    initial.update(
+                        control_origins=CONTROL_ORIGINS_MARKER, origin_ids=None
+                    )
                 conn.execute(
                     f"INSERT INTO smplcache_control(namespace, document) VALUES ({self.marker}, {self.marker}) ON CONFLICT(namespace) DO NOTHING",
                     (self.namespace, encode(initial, self.limits)),
@@ -746,22 +858,25 @@ class Authority:
             require(
                 type(doc) is dict and doc.get("version") == 1, "incompatible_authority"
             )
+            # A document an older release wrote has no pool fields; this
+            # release adds them at its first lease or bootstrap.
             require(
-                set(doc)
-                == {
-                    "version",
-                    "identity",
-                    "fence",
-                    "owner",
-                    "expires",
-                    "generation",
-                    "policy_epoch",
-                    "status",
-                    "reason",
-                    "updated",
-                    "manifest",
-                    "history",
-                },
+                set(doc) == DOCUMENT_FIELDS
+                or (
+                    self.postgres
+                    and set(doc) == DOCUMENT_FIELDS | POOL_DOCUMENT_FIELDS
+                    and doc["control_origins"] == CONTROL_ORIGINS_MARKER
+                    and (
+                        doc["origin_ids"] is None
+                        or (
+                            type(doc["origin_ids"]) is dict
+                            and all(
+                                type(k) is str and type(v) is int and v > 0
+                                for k, v in doc["origin_ids"].items()
+                            )
+                        )
+                    )
+                ),
                 "invalid_authority_schema",
             )
             for field in ("fence", "expires", "generation", "policy_epoch", "updated"):
@@ -803,7 +918,7 @@ class Authority:
                     "durable_authority_required",
                 )
             before = encode(doc, self.limits)
-            yield doc, now
+            yield conn, doc, now
             after = encode(doc, self.limits)
             require(write or before == after, "read_only_authority_mutated")
             if before != after:
@@ -825,8 +940,23 @@ class Authority:
     def acquire(self, identity: Identity, owner: str, ttl_ms: int = 30_000) -> Lease:
         require(type(owner) is str and 0 < len(owner) <= 256, "invalid_owner")
         require(type(ttl_ms) is int and 100 <= ttl_ms <= 300_000, "invalid_lease_ttl")
-        with self._locked(identity) as (doc, now):
+        with self._locked_conn(identity) as (conn, doc, now):
             require(doc["expires"] <= now, "owner_already_active")
+            if self.postgres:
+                # Mixed-version fence. A worker of an older release filters
+                # only the pre-pool origin, so it would decode every control
+                # write of this release (all under pool origins) as a source
+                # transaction. While one holds a live lease on this database,
+                # this release takes no lease and so writes nothing under a
+                # pool origin; the refusal rolls back. Checked at every lease
+                # acquisition, so an older worker that starts later is seen
+                # by the next one, not by owners already running.
+                require(
+                    not self._cutover_blockers(conn, now),
+                    "control_origin_cutover_incomplete",
+                )
+                doc["control_origins"] = CONTROL_ORIGINS_MARKER
+                doc.setdefault("origin_ids", None)
             doc.update(owner=owner, fence=doc["fence"] + 1, expires=now + ttl_ms)
             return Lease(owner, doc["fence"])
 
@@ -854,12 +984,28 @@ class Authority:
         Only the row is locked. The origin session and its advisory lock are
         not taken: a backend that is going away releases that lock before its
         origin session, which would make this fail although the outcome is
-        already decided. A transaction that only locks a row changes no
-        data, so logical decoding emits nothing for it: the source never
-        sees a settled read and publishes nothing because of one.
+        already decided. This is read-only for source data and for the
+        document, but it is not free of WAL: locking the row assigns a
+        transaction id and writes a row-lock record, outside any control
+        origin. PostgreSQL 16 logical decoding emits nothing for a
+        transaction whose only record is a row lock (a native test pins
+        this), so on that version the worker does not see it.
         """
         with self._locked(write=False, row_lock=True) as (doc, now):
             return doc, now
+
+    def bind_control_origins(self, lease: Lease) -> dict[str, int]:
+        """Bind a namespace that has no origin binding yet (a document of an
+        older release, which used only the pre-pool origin) to the control
+        origins' current identifiers. Any existing binding is kept: only a
+        bootstrap, which starts a new slot, rebinds."""
+        require(self.postgres, "control_origins_postgres_only")
+        with self._locked_conn() as (conn, doc, now):
+            self._owns(doc, lease, now)
+            doc["control_origins"] = CONTROL_ORIGINS_MARKER
+            if doc.get("origin_ids") is None:
+                doc["origin_ids"] = self._origin_ids(conn)
+            return dict(doc["origin_ids"])
 
     def view(self) -> tuple[dict[str, Any], int]:
         """Read the committed document without a row lock or replication origin.
@@ -980,7 +1126,7 @@ class Authority:
                 and type(output["valid"]) is bool,
                 "invalid_output_identity",
             )
-        with self._locked(identity) as (doc, now):
+        with self._locked_conn(identity) as (conn, doc, now):
             self._owns(doc, lease, now)
             for old in doc["history"]:
                 if old["transaction_id"] == transaction_id:
@@ -1012,6 +1158,11 @@ class Authority:
                     actual_offset is None or offset >= actual_offset,
                     "snapshot_offset_regressed",
                 )
+                if self.postgres:
+                    # A new slot starts here: bind the numeric identifier of
+                    # every control origin its filter will use.
+                    doc["control_origins"] = CONTROL_ORIGINS_MARKER
+                    doc["origin_ids"] = self._origin_ids(conn)
             if observed_at is not None:
                 require(observed_at <= now, "invalid_freshness_observation")
                 doc["updated"] = max(doc["updated"], observed_at)

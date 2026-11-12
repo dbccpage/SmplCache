@@ -181,6 +181,12 @@ def main(argv: list[str] | None = None) -> int:
                         "max_slot_lag_bytes": config.get(
                             "max_slot_lag_bytes", DEFAULT_MAX_SLOT_LAG_BYTES
                         ),
+                        # Namespaces an older-release worker holds now; a
+                        # worker of this release refuses to take a lease
+                        # (control_origin_cutover_incomplete) until none is.
+                        "control_origin_cutover_blockers": (
+                            authority.cutover_blockers()
+                        ),
                     }
                 )
             )

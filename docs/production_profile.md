@@ -26,20 +26,24 @@ on a database that has both therefore takes no shared lock, and a pool lock
 held for long (a writer hung mid-write) delays only writes on that pool
 origin. A start that cannot get the one lock it needs within five seconds
 refuses with `control_init_lock_timeout` or `control_origin_lock_timeout`.
-The source filters exactly those four names and the per-database origin
-`smplcache_control_v1_<dboid>` of older releases, and never peeks while a pool
-origin is missing, because a control write under a missing origin could not be
-filtered. A control write recreates its own origin first if it was dropped, so
-no control write ever runs without one. A poll that finds a pool origin
-missing recreates it the same way (waiting at most one second for its lock)
-and ends with the transient `control_origin_recreated`, which does not block
-the namespace; the next poll carries on. If it cannot (the source role may not
-create origins, or the lock is held), it refuses with
-`control_origin_required` and blocks until a new snapshot; starting any
-authority on the database also recreates the pool. Do not drop control origins
-while workers run: a recreated origin can get a different identifier, and
-control writes made under the old one and not yet decoded each cost one empty
-generation. The cost is at most four state entries
+A control write recreates its own origin first if it was dropped, so no
+control write ever runs without one. The source filters by number, not by
+name: a bootstrap records in the control document (`origin_ids`) the numeric
+identifier of each of those four origins and of the per-database origin
+`smplcache_control_v1_<dboid>` of older releases if it exists, and every peek
+filters exactly those identifiers. A peek refuses with
+`control_origin_replaced`, before decoding and again after, unless the
+control origins that exist are exactly those names with exactly those
+identifiers; that blocks the namespace until a new snapshot binds again. A
+dropped origin may be recreated under another identifier, and its old one
+may be reused by an unrelated origin (a subscription, say): filtering by the
+current name would decode undecoded control writes under the old identifier
+as source transactions, and filtering the old identifier could drop real
+source changes. The source never recreates origins. So do not drop control
+origins while workers run. A namespace that an older release bootstrapped
+has no binding; this release binds it once, at its first poll (its slot can
+carry only the older per-database origin, whose identifier is unchanged).
+The cost is at most four state entries
 per database (five where the older origin was used) however many namespaces
 exist, and creating or deleting a namespace never creates or releases an
 origin. In PostgreSQL 16, `max_replication_slots` sizes two separate
@@ -53,10 +57,22 @@ single-`bigint` advisory form with keys
 database must use a different hash domain or the two-`int4` form.
 
 Upgrade from a release with the single per-database origin: a worker of the
-older release filters only that origin, so it decodes control writes that
-newer processes make under the pool origins as empty transactions and publishes
-a spurious generation for each. Stop every older worker and control writer of a
-database before starting the new release on it; do not run the two side by side. Control locks/statements
+older release filters only that origin, so it would decode control writes
+that newer processes make under the pool origins as empty transactions and
+publish a spurious generation for each. A control document of this release
+carries the marker `control_origins: "pool-v1"`. Every lease acquisition of
+this release first looks for other namespaces of the database whose lease is
+live and whose document lacks the marker, and while one exists it refuses
+with `control_origin_cutover_incomplete` (the worker treats it as transient)
+instead of writing under a pool origin; `check` lists those namespaces as
+`control_origin_cutover_blockers`. The fence is checked at lease
+acquisition, so an older worker started after a newer worker took its lease
+is not seen by that worker: stop every older worker and control writer of a
+database before starting the new release on it, and do not start older
+releases on it afterwards. A document of this release is refused by older
+releases (`invalid_authority_schema`), so a namespace cannot be rolled back
+in place.
+Control locks/statements
 time out after five seconds; timeouts force origin fallback or worker recovery.
 The fixed control table lives in `public`, independent of the role's search path.
 The source and control row reside on the **same PostgreSQL primary**. The source
@@ -98,10 +114,26 @@ Existing slots are never silently dropped or reseeded. The one exception is a
 slot that the failing bootstrap attempt itself created: it is dropped once the
 control row, read under its row lock so that a COMMIT still completing on the
 server is waited for, proves that this bootstrap's identity has no generation
-at or past the slot's creation LSN, so an aborted bootstrap cannot pin WAL. If
-that cannot be established, the drop fails, or the caller named no authority,
-the slot is kept and a `bootstrap_slot_leaked` warning names it for the
-operator. One case drops the slot of a generation that may be durable: when the
+at or past the slot's creation LSN, so an aborted bootstrap cannot pin WAL.
+That read (`Authority.settled()`) changes no data but is not free of WAL: the
+row lock assigns a transaction id outside any control origin, which
+PostgreSQL 16 decoding does not emit. The drop is one statement that also
+requires the slot to be inactive and its `confirmed_flush_lsn` to equal the
+consistent point this attempt's creation returned, so a slot that was
+dropped and recreated under the same name, or advanced, in the meantime is
+kept (`slot_replaced`). A `CREATE_REPLICATION_SLOT` that fails with a
+connection error is ownership-unknown even if the slot exists afterwards
+(another creator may have made it, and the lost reply may have been the
+duplicate-object error), so that slot is kept (`slot_creation_unknown`), as
+is a created slot whose reply was not read (`slot_incarnation_unknown`).
+Every bootstrap of a slot holds a session advisory lock on its name, key
+`SHA-256("smplcache.bootstrap.v1.slot-lock:<slot>")[:8]`, from before it looks
+for the slot until its cleanup is over, so two bootstraps of one slot never
+interleave; one that cannot get it within five seconds refuses with
+`bootstrap_slot_lock_timeout`. Advisory locks are per database, so two
+databases must not bootstrap slots of the same name. If the outcome cannot be
+established, the drop fails, or the caller named no authority, the slot is
+kept and a `bootstrap_slot_leaked` warning names it for the operator. One case drops the slot of a generation that may be durable: when the
 control row and the live source disagree on the source incarnation (the
 timeline changes at the first checkpoint after a promotion, which can fall
 inside a bootstrap). That generation is refused by every read and write with

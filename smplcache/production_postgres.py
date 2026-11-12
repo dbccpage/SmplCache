@@ -12,6 +12,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
+import hashlib
 import json
 import logging
 import re
@@ -21,7 +22,6 @@ from typing import Any, Callable, Iterator, Mapping
 
 from smplcache.debezium import parse_postgres_lsn
 from smplcache.production import (
-    CONTROL_ORIGIN_POOL,
     Authority,
     Identity,
     Limits,
@@ -33,15 +33,32 @@ from smplcache.production import (
     control_origin_names,
     digest,
     encode,
-    ensure_control_origins,
     postgres_incarnation,
     require,
 )
 from smplcache.production_runtime import RuntimeCatalog, event_units, lsn_text
 
-# How long one poll waits for a pool lock to recreate a missing control
-# origin before it refuses instead.
-CONTROL_ORIGIN_HEAL_WAIT_MS = 1000
+# How long a bootstrap waits for its slot's claim lock (another bootstrap of
+# the same slot name holds it) before it refuses.
+BOOTSTRAP_SLOT_LOCK_WAIT_MS = 5000
+
+
+def bootstrap_slot_lock_key(slot: str) -> int:
+    """Session advisory key every bootstrap of ``slot`` holds from before it
+    checks for the slot until its cleanup has finished.
+
+    Single-``bigint`` form: the first 8 bytes (big-endian, signed) of
+    ``SHA-256("smplcache.bootstrap.v1.slot-lock:" + slot)``, a domain apart
+    from the control init and pool keys and from any two-``int4`` key.
+    Advisory locks are per database, as a logical slot is.
+    """
+    return int.from_bytes(
+        hashlib.sha256(b"smplcache.bootstrap.v1.slot-lock:" + slot.encode()).digest()[
+            :8
+        ],
+        "big",
+        signed=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -315,64 +332,108 @@ class PostgresSource:
         then carries this bootstrap's identity and a manifest at or past the
         slot's creation LSN.
 
-        Never dropped: a slot this attempt did not create; a slot whose
-        bootstrap committed or may have (``PostCommitError``, a durable
-        manifest of this identity at its LSN, or an authority whose outcome
-        cannot be settled in time); and any slot when no ``authority`` is
-        given, as before this cleanup existed. The one exception is a control
-        row that the authority refuses to read because the source incarnation
-        changed (``_settle_failed_bootstrap``): that generation is unusable
-        whether or not it committed, and its slot is dropped. A slot this
-        attempt created and kept, or could not drop, is reported as a
-        ``bootstrap_slot_leaked`` warning. Only ``Exception`` triggers the cleanup: an interrupt or
+        Never dropped: a slot this attempt did not provably create (a
+        ``CREATE_REPLICATION_SLOT`` that failed is ownership-unknown even if
+        the slot exists afterwards: another creator may have made it); a
+        slot whose bootstrap committed or may have (``PostCommitError``, a
+        durable manifest of this identity at its LSN, or an authority whose
+        outcome cannot be settled in time); a slot that is no longer the
+        incarnation this attempt created (the drop is one statement that
+        also requires the slot's ``confirmed_flush_lsn`` to equal the
+        consistent point creation returned, so a slot dropped and recreated
+        under the name, or advanced since, is kept); and any slot when no
+        ``authority`` is given, as before this cleanup existed. The one
+        exception is a control row that the authority refuses to read
+        because the source incarnation changed (``_settle_failed_bootstrap``):
+        that generation is unusable whether or not it committed, and its slot
+        is dropped. A slot this attempt created or may have created and
+        kept, or could not drop, is reported as a ``bootstrap_slot_leaked``
+        warning. Only ``Exception`` triggers the cleanup: an interrupt or
         process exit propagates at once.
+
+        Every bootstrap of this slot name holds its claim lock
+        (``bootstrap_slot_lock_key``) on a session of its own from before it
+        checks for the slot until its cleanup is over, so compliant
+        bootstraps of one slot never interleave. One that cannot get the
+        claim within ``BOOTSTRAP_SLOT_LOCK_WAIT_MS`` refuses with
+        ``bootstrap_slot_lock_timeout`` before touching the slot.
         """
         created: list[int | None] = []
+        claim = self._claim_slot()
         try:
-            with self._snapshot(identity, created) as opened:
-                yield opened
-        except PostCommitError:
+            try:
+                with self._snapshot(identity, created) as opened:
+                    yield opened
+            except PostCommitError:
+                raise
+            except Exception:
+                if created and authority is not None:
+                    self._settle_failed_bootstrap(identity, authority, created[-1])
+                elif created:
+                    self._leaked("no_authority")
+                raise
+        finally:
+            try:
+                claim.close()
+            except Exception:
+                pass
+
+    def _claim_slot(self) -> Any:
+        """A fresh session holding this slot's bootstrap claim lock.
+
+        The lock is polled, not waited for, so a refusal is a named one.
+        Closing the session releases it."""
+        key = bootstrap_slot_lock_key(self.slot)
+        conn: Any = self.connect(self.dsn, connect_timeout=5, autocommit=True)
+        try:
+            deadline = time.monotonic_ns() + BOOTSTRAP_SLOT_LOCK_WAIT_MS * 1_000_000
+            while not conn.execute(
+                "SELECT pg_try_advisory_lock(%s)", (key,)
+            ).fetchone()[0]:
+                require(time.monotonic_ns() < deadline, "bootstrap_slot_lock_timeout")
+                time.sleep(0.02)
+        except BaseException:
+            conn.close()
             raise
-        except Exception:
-            if created and authority is not None:
-                self._settle_failed_bootstrap(identity, authority, created[-1])
-            elif created:
-                self._leaked("no_authority")
-            raise
+        return conn
 
     def _settle_failed_bootstrap(
         self, identity: Identity, authority: Authority, offset: int | None
     ) -> None:
         """Drop the slot this attempt created unless its bootstrap is durable
         or the outcome cannot be established. Never raises."""
-        if offset is not None:
-            # A slot whose LSN is known may have been published to.
-            try:
-                doc: dict[str, Any] | None = authority.settled()[0]
-            except ProductionError as exc:
-                # The settled row and the live source disagree on the source
-                # incarnation (a restore or promotion; the timeline part
-                # changes at the first checkpoint after a promotion, which
-                # can fall inside a bootstrap). Whether or not this bootstrap
-                # committed, that generation is unusable: every read and
-                # write of the row refuses it the same way, and only a new
-                # bootstrap, which needs this slot name free, recovers. So
-                # the slot is dropped even if its generation is durable.
-                if str(exc) != "source_failover_requires_new_snapshot":
-                    self._leaked("bootstrap_outcome_unknown", exc)
-                    return
-                doc = None
-            except Exception as exc:
+        if offset is None:
+            # Created, but its reply (and so the consistent point that
+            # identifies this incarnation of the slot) was never read. A
+            # drop could not be bound to it: keep the slot.
+            self._leaked("slot_incarnation_unknown")
+            return
+        try:
+            doc: dict[str, Any] | None = authority.settled()[0]
+        except ProductionError as exc:
+            # The settled row and the live source disagree on the source
+            # incarnation (a restore or promotion; the timeline part
+            # changes at the first checkpoint after a promotion, which
+            # can fall inside a bootstrap). Whether or not this bootstrap
+            # committed, that generation is unusable: every read and
+            # write of the row refuses it the same way, and only a new
+            # bootstrap, which needs this slot name free, recovers. So
+            # the slot is dropped even if its generation is durable.
+            if str(exc) != "source_failover_requires_new_snapshot":
                 self._leaked("bootstrap_outcome_unknown", exc)
                 return
-            if (
-                doc is not None
-                and doc["identity"] == identity.__dict__
-                and doc["manifest"] is not None
-                and doc["manifest"]["offset"] >= offset
-            ):
-                return
-        self._drop_orphan_slot()
+            doc = None
+        except Exception as exc:
+            self._leaked("bootstrap_outcome_unknown", exc)
+            return
+        if (
+            doc is not None
+            and doc["identity"] == identity.__dict__
+            and doc["manifest"] is not None
+            and doc["manifest"]["offset"] >= offset
+        ):
+            return
+        self._drop_orphan_slot(offset)
 
     def _slot_exists(self) -> bool:
         with self.connection(autocommit=True) as conn:
@@ -393,24 +454,38 @@ class PostgresSource:
             "none" if exc is None else type(exc).__name__,
         )
 
-    def _drop_orphan_slot(self) -> None:
+    def _drop_orphan_slot(self, offset: int) -> None:
         """Drop the slot this attempt created; never masks the original
-        failure. Waits briefly for the dying walsender to release it, and
-        reports a slot it could not drop."""
+        failure. ``offset`` is the consistent point its creation returned,
+        which an unused logical slot keeps as ``confirmed_flush_lsn``: the
+        drop is one statement that requires both that and an inactive slot,
+        so a slot replaced under the same name (or advanced since) is never
+        dropped and is reported instead. Waits briefly for a walsender to
+        release the slot, and reports a slot it could not drop."""
+        lsn = lsn_text(offset)
         try:
             for _ in range(50):
                 with self.connection(autocommit=True) as conn:
-                    row = conn.execute(
-                        "SELECT active FROM pg_replication_slots WHERE slot_name=%s",
-                        (self.slot,),
-                    ).fetchone()
-                    if row is None:
-                        return
-                    if not row[0]:
+                    if (
                         conn.execute(
-                            "SELECT pg_drop_replication_slot(%s)", (self.slot,)
-                        )
+                            "SELECT pg_drop_replication_slot(slot_name)"
+                            " FROM pg_replication_slots WHERE slot_name=%s"
+                            " AND NOT active AND confirmed_flush_lsn = %s::pg_lsn",
+                            (self.slot, lsn),
+                        ).fetchone()
+                        is not None
+                    ):
                         return
+                    row = conn.execute(
+                        "SELECT active, confirmed_flush_lsn = %s::pg_lsn"
+                        " FROM pg_replication_slots WHERE slot_name=%s",
+                        (lsn, self.slot),
+                    ).fetchone()
+                if row is None:
+                    return
+                if row[1] is not True:
+                    self._leaked("slot_replaced")
+                    return
                 time.sleep(0.1)
         except Exception as exc:
             self._leaked("drop_failed", exc)
@@ -446,20 +521,16 @@ class PostgresSource:
                     ).format(sql.Identifier(self.slot))
                 )
             except OperationalError:
-                # The connection can fail after the server created the slot.
-                # A slot that was not there before and is there now is taken
-                # to be this attempt's. If the command reached the server
-                # that is certain: a concurrent creator would have made it
-                # fail with a duplicate-object error, which is not caught
-                # here. Only if the connection failed before the command
-                # reached the server, and another bootstrapper of this same
-                # slot name (the lease must have lapsed for there to be one)
-                # created it between the check above and the check below,
-                # is the slot claimed here the other one's. A slot carries
-                # no creator identity to tell the two cases apart.
+                # The connection can fail after the server created the slot,
+                # but a slot that was not there before and is there now does
+                # not prove that: another creator (one that does not take
+                # the claim lock) may have made it, and this command's
+                # duplicate-object reply may be what was lost. A slot
+                # carries no creator identity, so ownership is unknown and
+                # the slot is never dropped here; it is reported.
                 try:
                     if not existed and self._slot_exists():
-                        made.append(None)
+                        self._leaked("slot_creation_unknown")
                 except Exception as exc:
                     self._leaked("slot_creation_unknown", exc)
                 raise
@@ -599,16 +670,63 @@ class PostgresSource:
         }
 
     def peek(
-        self, identity: Identity, durable_offset: int
+        self,
+        identity: Identity,
+        durable_offset: int,
+        *,
+        origins: Mapping[str, int] | None,
     ) -> tuple[dict[str, Any], int] | IdleBoundary:
         """The next committed transaction after the slot, or the idle frontier."""
-        batch = self.peek_many(identity, durable_offset, 1)
+        batch = self.peek_many(identity, durable_offset, 1, origins=origins)
         return batch if isinstance(batch, IdleBoundary) else batch[0]
 
+    def _origin_names(self, conn: Any) -> list[str]:
+        if self._control_origins is None:
+            self._control_origins = control_origin_names(
+                conn.execute(
+                    "SELECT oid::text FROM pg_database"
+                    " WHERE datname=current_database()"
+                ).fetchone()[0]
+            )
+        return self._control_origins
+
+    def _current_origin_ids(self, conn: Any) -> dict[str, int]:
+        return {
+            str(name): int(ident)
+            for name, ident in conn.execute(
+                "SELECT roname, roident FROM pg_replication_origin"
+                " WHERE roname = ANY(%s)",
+                (self._origin_names(conn),),
+            ).fetchall()
+        }
+
+    def control_origin_ids(self) -> dict[str, int]:
+        """This database's control origins that exist now, by name."""
+        with self.connection(autocommit=True) as conn:
+            return self._current_origin_ids(conn)
+
     def peek_many(
-        self, identity: Identity, durable_offset: int, max_transactions: int
+        self,
+        identity: Identity,
+        durable_offset: int,
+        max_transactions: int,
+        *,
+        origins: Mapping[str, int] | None,
     ) -> PeekedBatch | IdleBoundary:
         """Up to ``max_transactions`` consecutive committed transactions.
+
+        ``origins`` is the namespace's origin binding (``origin_ids`` of its
+        control document): the numeric identifier of each control origin
+        when its slot was bootstrapped. The decode filters exactly those
+        identifiers, and refuses with ``control_origin_replaced`` unless the
+        control origins that exist now are exactly those names with exactly
+        those identifiers. A dropped and recreated origin can get another
+        identifier, and an identifier freed by a drop can be reused by an
+        unrelated origin; filtering by the current name alone would then
+        decode undecoded control writes under the old identifier as source
+        transactions, and filtering old identifiers could drop real source
+        changes. So the namespace stays refused until a new snapshot binds
+        again.
 
         wal2json format-version 1 emits one row per transaction, so the native
         ``upto_nchanges`` count is a transaction count. The rows are cut on the
@@ -628,42 +746,16 @@ class PostgresSource:
             frontier = conn.execute(
                 "SELECT pg_current_wal_flush_lsn()::text"
             ).fetchone()[0]
-            if self._control_origins is None:
-                self._control_origins = control_origin_names(
-                    conn.execute(
-                        "SELECT oid::text FROM pg_database"
-                        " WHERE datname=current_database()"
-                    ).fetchone()[0]
-                )
-            # Exactly this database's control origins (pool and pre-pool).
-            # Every pool origin must exist: a control write under a missing
-            # one could not be filtered, and the worker would publish again
-            # for each of its own publications. Nothing is peeked with an
-            # incomplete set.
-            origin = conn.execute(
-                "SELECT string_agg(roident::text, ',' ORDER BY roident),"
-                " count(*) FILTER (WHERE roname = ANY(%s))"
-                " FROM pg_replication_origin WHERE roname = ANY(%s)",
-                (
-                    self._control_origins[:CONTROL_ORIGIN_POOL],
-                    self._control_origins,
-                ),
-            ).fetchone()
-            if origin is None or origin[0] is None or origin[1] != CONTROL_ORIGIN_POOL:
-                # A dropped origin that no running namespace writes under
-                # would otherwise stay missing until some authority starts.
-                try:
-                    ensure_control_origins(
-                        conn,
-                        self._control_origins[:CONTROL_ORIGIN_POOL],
-                        CONTROL_ORIGIN_HEAL_WAIT_MS,
-                    )
-                except Exception as exc:
-                    raise ProductionError("control_origin_required") from exc
-                # The pool is whole again, but this poll read its origin set
-                # before that. It ends here, transiently; the next one reads
-                # the complete set.
-                raise ProductionError("control_origin_recreated")
+            if origins is None:
+                raise ProductionError("control_origin_unbound")
+            # Exactly this database's control origins (pool and pre-pool),
+            # by the identifiers bound at bootstrap. Nothing is peeked unless
+            # they are all still there, unchanged, with no other one added.
+            require(
+                self._current_origin_ids(conn) == dict(origins),
+                "control_origin_replaced",
+            )
+            origin = ",".join(str(ident) for ident in sorted(origins.values()))
             frontier_lsn = parse_postgres_lsn(frontier)
             if frontier_lsn is None:
                 raise ProductionError("native_idle_lsn_required")
@@ -675,10 +767,17 @@ class PostgresSource:
             upto = frontier_lsn
             if max_transactions > 1:
                 upto = min(frontier_lsn, durable_offset + self.limits.max_bytes)
-            rows = self._peek_rows(conn, upto, max_transactions, origin[0])
+            rows = self._peek_rows(conn, upto, max_transactions, origin)
             if not rows and upto < frontier_lsn:
                 upto = frontier_lsn
-                rows = self._peek_rows(conn, upto, 1, origin[0])
+                rows = self._peek_rows(conn, upto, 1, origin)
+            # Checked again once decoded (a peek consumes nothing): a
+            # replacement between the check above and the decode, whose WAL
+            # the decode may already include, refuses the rows it produced.
+            require(
+                self._current_origin_ids(conn) == dict(origins),
+                "control_origin_replaced",
+            )
             if not rows:
                 return IdleBoundary(frontier_lsn)
             batch: list[tuple[dict[str, Any], int]] = []
@@ -875,7 +974,7 @@ TRANSIENT_POLL_REASONS = frozenset(
         "heartbeat_generation_changed",
         "generation_conflict",
         "stale_or_expired_owner",
-        "control_origin_recreated",
+        "control_origin_cutover_incomplete",
     }
 )
 
@@ -908,6 +1007,11 @@ class PostgresWorker:
         # Read before the slot is created: every commit before this instant
         # is inside the exported snapshot, so it is a sound freshness mark.
         _, observed_at = p.authority.view()
+        # Also before the slot exists: the control origins its WAL can carry.
+        # The bootstrap publication binds the identifiers it reads; if they
+        # are not these, an origin was replaced while the slot was new, and
+        # control writes under the old identifier may be in its WAL.
+        before = self.source.control_origin_ids()
         with self.source.snapshot(p.identity, authority=p.authority) as (
             tables,
             offset,
@@ -921,6 +1025,9 @@ class PostgresWorker:
                 lambda _: None,
                 observed_at=observed_at,
             )
+        if p.authority.view()[0].get("origin_ids") != before:
+            self._block("control_origin_replaced")
+            raise ProductionError("control_origin_replaced")
         self.source.acknowledge(p.authority, p.identity, offset)
         return receipt
 
@@ -935,9 +1042,17 @@ class PostgresWorker:
         p = self.publisher
         doc, observed_at = p.authority.view()
         require(doc["manifest"] is not None, "aligned_snapshot_required")
+        if doc.get("origin_ids") is None:
+            # A namespace an older release bootstrapped: it used only the
+            # pre-pool origin, so the pool is new and nothing in the slot
+            # can carry a pool origin's earlier identifier. Bind once.
+            p.authority.bind_control_origins(p.lease)
+            doc, observed_at = p.authority.view()
         previous = doc["manifest"]["offset"]
         try:
-            batch = self.source.peek_many(p.identity, previous, self.max_coalesce)
+            batch = self.source.peek_many(
+                p.identity, previous, self.max_coalesce, origins=doc["origin_ids"]
+            )
             if isinstance(batch, IdleBoundary):
                 # Batch idle metadata writes so the worker does not continuously
                 # chase its own control WAL. Every acknowledged frontier was

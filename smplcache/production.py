@@ -115,10 +115,21 @@ def advisory_lock_key(namespace: str) -> int:
     cannot coincide with these ``CONTROL_ORIGIN_POOL`` keys except by a
     64-bit hash collision.
     """
-    digest = hashlib.sha256(
-        b"smplcache.control.v1.origin-lock:%d" % control_origin_index(namespace)
-    ).digest()
+    return _origin_lock_key(control_origin_index(namespace))
+
+
+def _origin_lock_key(index: int) -> int:
+    digest = hashlib.sha256(b"smplcache.control.v1.origin-lock:%d" % index).digest()
     return int.from_bytes(digest[:8], "big", signed=True)
+
+
+# Serializes first-start initialization (the control table and the pool
+# origins) across every namespace of a database. Same single-``bigint``
+# advisory form as the pool keys, under its own SHA-256 domain, so it meets
+# neither them nor a two-``int4`` advisory key.
+CONTROL_INIT_LOCK_KEY = int.from_bytes(
+    hashlib.sha256(b"smplcache.control.v1.init-lock").digest()[:8], "big", signed=True
+)
 
 
 def control_origin_name(database_oid: int | str, namespace: str) -> str:
@@ -385,19 +396,49 @@ class Authority:
         # computed once, not on every control write.
         self._lock_key = advisory_lock_key(namespace)
         self._origin: str | None = None
-        with self._connection() as conn:
+        self._pool: list[str] = []
+        with self._connection(write=not postgres) as conn:
             if postgres:
-                # ``_connection`` holds the origin's advisory lock here, so
-                # two namespaces sharing a pool origin cannot both find it
-                # missing and both create it.
-                origin = self._origin_name(conn)
-                if not conn.execute(
-                    "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
-                ).fetchone():
-                    conn.execute("SELECT pg_replication_origin_create(%s)", (origin,))
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {'public.' if postgres else ''}smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
-            )
+                self._initialize(conn)
+            else:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
+                )
+                conn.commit()
+
+    def _initialize(self, conn: Any) -> None:
+        """Create the control table and the whole origin pool, serialized.
+
+        Authorities of any namespaces may start together on a database that
+        has neither. ``CREATE TABLE IF NOT EXISTS`` is not safe against a
+        concurrent creator, so it runs under the database-wide init lock.
+        Each pool origin is created under its own pool lock, the lock every
+        control write on that origin holds, one lock at a time. The source
+        filters on the whole pool and refuses unless all of it exists, so all
+        of it is created here, not only this namespace's member (an unused
+        origin holds no replication-origin state).
+        """
+        conn.execute("SELECT pg_advisory_lock(%s)", (CONTROL_INIT_LOCK_KEY,))
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS public.smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
+        )
+        conn.commit()
+        conn.execute("SELECT pg_advisory_unlock(%s)", (CONTROL_INIT_LOCK_KEY,))
+        conn.commit()
+        self._origin_name(conn)
+        for index, origin in enumerate(self._pool):
+            conn.execute("SELECT pg_advisory_lock(%s)", (_origin_lock_key(index),))
+            self._ensure_origin(conn, origin)
+            conn.execute("SELECT pg_advisory_unlock(%s)", (_origin_lock_key(index),))
+            conn.commit()
+
+    @staticmethod
+    def _ensure_origin(conn: Any, origin: str) -> None:
+        """Create ``origin`` if it is missing. The caller holds its pool lock."""
+        if not conn.execute(
+            "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
+        ).fetchone():
+            conn.execute("SELECT pg_replication_origin_create(%s)", (origin,))
             conn.commit()
 
     @classmethod
@@ -431,6 +472,7 @@ class Authority:
             oid = conn.execute(
                 "SELECT oid::text FROM pg_database WHERE datname=current_database()"
             ).fetchone()[0]
+            self._pool = control_origin_names(oid)[:CONTROL_ORIGIN_POOL]
             self._origin = control_origin_name(oid, self.namespace)
         return self._origin
 
@@ -498,15 +540,15 @@ class Authority:
                     conn.execute("SELECT pg_advisory_lock(%s)", (self._lock_key,))
                     locked = True
                     origin = self._origin_name(conn)
-                    exists = conn.execute(
-                        "SELECT 1 FROM pg_replication_origin WHERE roname=%s",
-                        (origin,),
-                    ).fetchone()
-                    if exists:
-                        conn.execute(
-                            "SELECT pg_replication_origin_session_setup(%s)", (origin,)
-                        )
-                        origin_selected = True
+                    # A control write never runs without its origin: the
+                    # source would decode it as a change of its own and
+                    # publish again, endlessly. If the origin was dropped it
+                    # is recreated here, under the lock that covers it.
+                    self._ensure_origin(conn, origin)
+                    conn.execute(
+                        "SELECT pg_replication_origin_session_setup(%s)", (origin,)
+                    )
+                    origin_selected = True
                     conn.commit()
                 yield conn
             except BaseException as exc:
@@ -540,7 +582,11 @@ class Authority:
 
     @contextmanager
     def _locked(
-        self, identity: Identity | None = None, *, write: bool = True
+        self,
+        identity: Identity | None = None,
+        *,
+        write: bool = True,
+        row_lock: bool = False,
     ) -> Iterator[tuple[dict[str, Any], int]]:
         with self._connection(write) as conn:
             conn.execute("BEGIN" if self.postgres else "BEGIN IMMEDIATE")
@@ -576,7 +622,7 @@ class Authority:
                     f"INSERT INTO smplcache_control(namespace, document) VALUES ({self.marker}, {self.marker}) ON CONFLICT(namespace) DO NOTHING",
                     (self.namespace, encode(initial, self.limits)),
                 )
-            suffix = " FOR UPDATE" if self.postgres and write else ""
+            suffix = " FOR UPDATE" if self.postgres and (write or row_lock) else ""
             row = conn.execute(
                 f"SELECT document FROM smplcache_control WHERE namespace = {self.marker}{suffix}",
                 (self.namespace,),
@@ -696,8 +742,14 @@ class Authority:
         has). What it returns is therefore the definite outcome of every
         earlier write. If such a transaction outlasts the control lock
         timeout this raises, and the outcome is still unknown.
+
+        Only the row is locked. The origin session and its advisory lock are
+        not taken: a backend that is going away releases that lock before its
+        origin session, which would make this fail although the outcome is
+        already decided. The row lock assigns a transaction id, so the source
+        later sees this as one empty transaction.
         """
-        with self._locked() as (doc, now):
+        with self._locked(write=False, row_lock=True) as (doc, now):
             return doc, now
 
     def view(self) -> tuple[dict[str, Any], int]:

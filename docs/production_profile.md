@@ -14,19 +14,35 @@ PostgreSQL holds one durable control row per namespace. A row lock serializes
 lease acquisition, fence allocation, revocation, and generation publication.
 Control writes run under a replication origin so the source slot can filter
 them out. PostgreSQL 16 allows only one active session per origin and keeps one
-replication-state entry (out of `max_replication_slots`, cluster-wide) for every
-origin ever used, until it is dropped. SmplCache therefore uses a fixed pool of
-`CONTROL_ORIGIN_POOL` (4) origins per database, named
-`smplcache_control_v1_<dboid>_p<0..3>`; a namespace always uses the pool origin
-chosen by its SHA-256 hash, and a session advisory lock keyed on that origin
-serializes only the namespaces that share it. The cost is at most four state
-entries per database (five where an older release left the per-database origin
-`smplcache_control_v1_<dboid>`, which stays filtered) however many namespaces
-exist; size `max_replication_slots` for that plus the replication slots.
-Creating or deleting a namespace never creates or releases an origin. The lock
-uses the single-`bigint` advisory form with keys
-`SHA-256("smplcache.control.v1.origin-lock:<index>")[:8]`; other advisory locks
-in the database must use a different hash domain. Control locks/statements
+replication-origin state entry for every origin that has been used, until it is
+dropped. SmplCache therefore uses a fixed pool of `CONTROL_ORIGIN_POOL` (4)
+origins per database, named `smplcache_control_v1_<dboid>_p<0..3>`; a namespace
+always uses the pool origin chosen by its SHA-256 hash, and a session advisory
+lock keyed on that origin serializes only the namespaces that share it. The
+first authority to start on a database creates the control table and the whole
+pool, under a separate database-wide init lock. The source filters exactly
+those four names and the per-database origin `smplcache_control_v1_<dboid>` of
+older releases. It refuses with `control_origin_required` while any pool origin
+is missing, because a control write under a missing origin could not be
+filtered; a control write recreates its own origin first if it was dropped, so
+no control write ever runs without one. The cost is at most four state entries
+per database (five where the older origin was used) however many namespaces
+exist, and creating or deleting a namespace never creates or releases an
+origin. In PostgreSQL 16, `max_replication_slots` sizes two separate
+cluster-wide arrays, the replication slots and the origin states (there is no
+separate setting for origins), so it must be at least the number of slots and
+at least the number of origins in use across the cluster: five per database
+that uses SmplCache, plus those of any subscriptions. The locks use the
+single-`bigint` advisory form with keys
+`SHA-256("smplcache.control.v1.origin-lock:<index>")[:8]` and
+`SHA-256("smplcache.control.v1.init-lock")[:8]`; other advisory locks in the
+database must use a different hash domain or the two-`int4` form.
+
+Upgrade from a release with the single per-database origin: a worker of the
+older release filters only that origin, so it decodes control writes that
+newer processes make under the pool origins as empty transactions and publishes
+a spurious generation for each. Stop every older worker and control writer of a
+database before starting the new release on it; do not run the two side by side. Control locks/statements
 time out after five seconds; timeouts force origin fallback or worker recovery.
 The fixed control table lives in `public`, independent of the role's search path.
 The source and control row reside on the **same PostgreSQL primary**. The source
@@ -69,8 +85,14 @@ slot that the failing bootstrap attempt itself created: it is dropped once the
 control row, read under its row lock so that a COMMIT still completing on the
 server is waited for, proves that this bootstrap's identity has no generation
 at or past the slot's creation LSN, so an aborted bootstrap cannot pin WAL. If
-that cannot be established, or the drop fails, the slot is kept and a
-`bootstrap_slot_leaked` warning names it for the operator. Reads and head
+that cannot be established, the drop fails, or the caller named no authority,
+the slot is kept and a `bootstrap_slot_leaked` warning names it for the
+operator. One case drops the slot of a generation that may be durable: when the
+control row and the live source disagree on the source incarnation (the
+timeline changes at the first checkpoint after a promotion, which can fall
+inside a bootstrap). That generation is refused by every read and write with
+`source_failover_requires_new_snapshot` and only a new bootstrap, which needs
+the slot name free, recovers. Reads and head
 attestation refuse with `source_slot_lag_exceeded` while the worker has left
 more than `max_slot_lag_bytes` of WAL unconfirmed (optional configuration
 field, 1 GiB by default, measured from the slot's `confirmed_flush_lsn`); the

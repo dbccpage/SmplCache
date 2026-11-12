@@ -677,4 +677,5 @@ def test_control_writes_resolve_the_origin_and_lock_key_once():
         with authority._connection(True):
             pass
     assert sum("pg_database" in q for q in queries) == 1
-    assert sum("pg_advisory_lock" in q for q in queries) == 6
+    # Start-up: the init lock, then each pool origin's lock. Then one per write.
+    assert sum("pg_advisory_lock" in q for q in queries) == 1 + 4 + 5

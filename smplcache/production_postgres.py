@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from smplcache.debezium import parse_postgres_lsn
 from smplcache.production import (
+    CONTROL_ORIGIN_POOL,
     Authority,
     Identity,
     Limits,
@@ -313,9 +314,12 @@ class PostgresSource:
         bootstrap committed or may have (``PostCommitError``, a durable
         manifest of this identity at its LSN, or an authority whose outcome
         cannot be settled in time); and any slot when no ``authority`` is
-        given, as before this cleanup existed. A slot that is kept, or that
-        could not be dropped, is reported as a ``bootstrap_slot_leaked``
-        warning. Only ``Exception`` triggers the cleanup: an interrupt or
+        given, as before this cleanup existed. The one exception is a control
+        row that the authority refuses to read because the source incarnation
+        changed (``_settle_failed_bootstrap``): that generation is unusable
+        whether or not it committed, and its slot is dropped. A slot this
+        attempt created and kept, or could not drop, is reported as a
+        ``bootstrap_slot_leaked`` warning. Only ``Exception`` triggers the cleanup: an interrupt or
         process exit propagates at once.
         """
         created: list[int | None] = []
@@ -327,6 +331,8 @@ class PostgresSource:
         except Exception:
             if created and authority is not None:
                 self._settle_failed_bootstrap(identity, authority, created[-1])
+            elif created:
+                self._leaked("no_authority")
             raise
 
     def _settle_failed_bootstrap(
@@ -339,9 +345,14 @@ class PostgresSource:
             try:
                 doc: dict[str, Any] | None = authority.settled()[0]
             except ProductionError as exc:
-                # The settled row belongs to another source incarnation (a
-                # restore or promotion). This bootstrap verified the live
-                # incarnation as its own, so it cannot have published there.
+                # The settled row and the live source disagree on the source
+                # incarnation (a restore or promotion; the timeline part
+                # changes at the first checkpoint after a promotion, which
+                # can fall inside a bootstrap). Whether or not this bootstrap
+                # committed, that generation is unusable: every read and
+                # write of the row refuses it the same way, and only a new
+                # bootstrap, which needs this slot name free, recovers. So
+                # the slot is dropped even if its generation is durable.
                 if str(exc) != "source_failover_requires_new_snapshot":
                     self._leaked("bootstrap_outcome_unknown", exc)
                     return
@@ -357,6 +368,16 @@ class PostgresSource:
             ):
                 return
         self._drop_orphan_slot()
+
+    def _slot_exists(self) -> bool:
+        with self.connection(autocommit=True) as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM pg_replication_slots WHERE slot_name=%s",
+                    (self.slot,),
+                ).fetchone()
+                is not None
+            )
 
     def _leaked(self, reason: str, exc: BaseException | None = None) -> None:
         # Never the driver's message (it can carry connection details).
@@ -397,7 +418,7 @@ class PostgresSource:
     ) -> Iterator[tuple[dict[str, list[dict[str, Any]]], int]]:
         """``made`` receives ``None`` as soon as this attempt has created the
         slot, then the slot's creation LSN once it is known."""
-        from psycopg import ClientCursor, sql
+        from psycopg import ClientCursor, OperationalError, sql
 
         with self.connection(
             autocommit=True, replication="database", cursor_factory=ClientCursor
@@ -412,11 +433,24 @@ class PostgresSource:
                 str(system[0]) == identity.incarnation.split(":")[0],
                 "source_incarnation_changed",
             )
-            creation = replication.execute(
-                sql.SQL(
-                    "CREATE_REPLICATION_SLOT {} LOGICAL wal2json (SNAPSHOT 'export')"
-                ).format(sql.Identifier(self.slot))
-            )
+            existed = self._slot_exists()
+            try:
+                creation = replication.execute(
+                    sql.SQL(
+                        "CREATE_REPLICATION_SLOT {} LOGICAL wal2json (SNAPSHOT 'export')"
+                    ).format(sql.Identifier(self.slot))
+                )
+            except OperationalError:
+                # The connection can fail after the server created the slot.
+                # A slot that was not there before and is there now is this
+                # attempt's (a concurrent creator would have made this
+                # command fail with a duplicate-object error instead).
+                try:
+                    if not existed and self._slot_exists():
+                        made.append(None)
+                except Exception as exc:
+                    self._leaked("slot_creation_unknown", exc)
+                raise
             # The command succeeded, so the slot exists and is this attempt's,
             # whatever happens while its reply is read.
             made.append(None)
@@ -590,13 +624,23 @@ class PostgresSource:
                     ).fetchone()[0]
                 )
             # Exactly this database's control origins (pool and pre-pool).
+            # Every pool origin must exist: a control write under a missing
+            # one could not be filtered, and the worker would publish again
+            # for each of its own publications.
             origin = conn.execute(
-                "SELECT string_agg(roident::text, ',' ORDER BY roident)"
+                "SELECT string_agg(roident::text, ',' ORDER BY roident),"
+                " count(*) FILTER (WHERE roname = ANY(%s))"
                 " FROM pg_replication_origin WHERE roname = ANY(%s)",
-                (self._control_origins,),
+                (
+                    self._control_origins[:CONTROL_ORIGIN_POOL],
+                    self._control_origins,
+                ),
             ).fetchone()
             require(
-                origin is not None and origin[0] is not None, "control_origin_required"
+                origin is not None
+                and origin[0] is not None
+                and origin[1] == CONTROL_ORIGIN_POOL,
+                "control_origin_required",
             )
             frontier_lsn = parse_postgres_lsn(frontier)
             if frontier_lsn is None:

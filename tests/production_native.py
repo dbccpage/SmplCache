@@ -1852,3 +1852,32 @@ def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms)
         now = conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
     assert type(value) is int and value == expected_ms and kind == "bigint"
     assert type(now) is int
+
+
+@pytest.mark.parametrize("literal", ["Infinity", "-Infinity"])
+def test_production_native_infinite_numeric_is_refused_like_nan(literal):
+    """Both infinities are non-finite too: in the snapshot (row_to_json spells
+    them as strings) and in the WAL (wal2json prints null; the live probe
+    must recognise them)."""
+
+    def prepare(conn, schema):
+        conn.execute(f"INSERT INTO \"{schema}\".items VALUES (3,1,'{literal}')")
+
+    with native(prepare=prepare) as s:
+        outputs = s["authority"].view()[0]["manifest"]["outputs"]
+        assert outputs["tenant-1"]["valid"] is False
+        assert s["authority"].view()[0]["status"] == "ready"
+    with native() as s:
+        s["conn"].execute(
+            f"INSERT INTO \"{s['schema']}\".items VALUES (4,1,'{literal}')"
+        )
+        catch_up(s)
+        outputs = s["authority"].view()[0]["manifest"]["outputs"]
+        assert outputs["tenant-1"]["valid"] is False
+        assert _nan_read(s, "tenant-1").reason == "output_invalidated"
+
+
+def test_production_native_snapshot_cursor_batches_rows():
+    import smplcache.production_postgres as pg
+
+    assert pg.SNAPSHOT_ITERSIZE >= 2000

@@ -252,3 +252,38 @@ def test_wal_nullable_null_without_nan_stays_valid_and_nan_removal_does_not_heal
     )
     out = p.authority.view()[0]["manifest"]["outputs"]
     assert out["a"]["valid"] is False and out["b"]["valid"] is True
+
+
+# --- Review: tests killing surviving mutants -------------------------------
+
+
+def test_wal_null_old_value_in_not_null_numeric_refuses_the_binding(tmp_path):
+    """The pre-image counts too: an UPDATE/DELETE whose old NOT NULL numeric
+    is null (a non-finite value under wal2json) refuses the binding."""
+    cat, p, metadata = two_relation_catalog(tmp_path)
+    notnull = [[*c[:3], True] if c[0] == "amount" else c for c in COLUMNS]
+    metadata["public.other"]["columns"] = notnull
+    cat.set_numeric_guard(metadata, lambda relation, column: False)
+    cat.bootstrap(p, {"public.items": [], "public.other": []}, 10, lambda _: None)
+    cat.apply(
+        p,
+        {"xid": 1, "change": [wal("other", [1, 1, 7], [1, 1, None])]},
+        20,
+        10,
+        lambda _: None,
+    )
+    out = p.authority.view()[0]["manifest"]["outputs"]
+    assert out["b"]["valid"] is False and out["a"]["valid"] is True
+
+
+def test_binding_accounting_refuses_by_name_before_publish(tmp_path):
+    """The per-binding running total is the early bound: a total exactly at
+    ``max_bytes`` is admitted, anything past it is ``state_bytes_limit``."""
+    outputs = {"k": {"context": "c", "valid": True, "value": {(): Decimal(1)}}}
+    snapshots = {"k": {"aux": [1]}}
+    piece = RuntimeCatalog._account(0, outputs, snapshots, "k", production.Limits())
+    assert piece > 0
+    limits = production.Limits(max_bytes=piece)
+    assert RuntimeCatalog._account(0, outputs, snapshots, "k", limits) == piece
+    with pytest.raises(production.ProductionError, match="state_bytes_limit"):
+        RuntimeCatalog._account(piece, outputs, snapshots, "k", limits)

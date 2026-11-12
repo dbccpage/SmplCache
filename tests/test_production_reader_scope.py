@@ -1718,3 +1718,47 @@ def test_pool_documents_survive_the_identity_manifest_and_receipt_fuzz(tmp_path)
     for name, mutated in _mutations(doc):
         with pytest.raises(ControlDocumentError):
             _parse(mutated, postgres=True)
+
+
+# --- Merge with main: a catalog whose bindings carry the postgres_c profile -
+
+
+def test_the_catalog_scope_check_follows_the_postgres_c_profile():
+    """The profile changes the fingerprint: the scope check compares exactly it.
+
+    The reader must hand over the catalog the identity was built from, with
+    the profile the CLI chose; the same SQL bound without it is another catalog.
+    """
+    from smplcache.stateful_spec import POSTGRES_C_PROFILE
+
+    sql = "SELECT COUNT(DISTINCT txt) FROM public.words"
+    context = ReadContext({}, source_id="pg", policy_version="v1")
+    profiled = RuntimeCatalog(
+        [
+            Binding(
+                "words",
+                parse_sql(
+                    sql, dialect="postgres", text_profile=POSTGRES_C_PROFILE
+                ).shape,
+                context,
+            )
+        ]
+    )
+    plain = RuntimeCatalog(
+        [Binding("words", parse_sql(sql, dialect="postgres").shape, context)]
+    )
+    assert profiled.bindings[0].shape.distinct_text_profile == POSTGRES_C_PROFILE
+    assert profiled.fingerprint != plain.fingerprint
+    assert profiled.relations == plain.relations == frozenset({"public.words"})
+    source, calls = _scoped_source(profiled)
+    identity = _identity(profiled)
+    grants = {"bob": frozenset({context.digest})}
+    authorize = source.authorizer(identity, grants, None, profiled)
+    assert authorize("bob", context.digest, VIEW) is True
+    # The context's scope is its binding's relations, under either profile.
+    assert [p for _, p in calls] == [("bob", "public.words", "bob", "public")]
+    assert source.attestation(identity, grants, profiled)
+    with pytest.raises(ProductionError, match="^authorization_catalog_mismatch$"):
+        source.authorizer(identity, grants, None, plain)
+    with pytest.raises(ProductionError, match="^authorization_catalog_mismatch$"):
+        source.attestation(identity, grants, plain)

@@ -338,7 +338,11 @@ python -m smplcache.production_cli incident --config /etc/smplcache.json
 ```
 
 `check` inspects identity and initializes the control table/origin; it is not a
-read-only database command. Bootstrap runs once with a fresh slot. `run` restores
+read-only database command. Every command first runs the schema preflight on the
+bound catalog: a binding is kept in its plain shape unless only its `postgres_c`
+text-profile shape passes, and when neither passes the command refuses with the
+plain shape's reason (for example `query_source_type_or_column_mismatch` for
+`GROUP BY` on a boolean) and prints no identity. Bootstrap runs once with a fresh slot. `run` restores
 that namespace and consumes new commits. Run exactly one active worker per
 namespace; competing owners are refused. The CLI admits the existing single-table
 aggregate extractor profile; the Python `RuntimeCatalog` also accepts admitted

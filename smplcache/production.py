@@ -13,6 +13,7 @@ import base64
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from decimal import Decimal
+import functools
 import hashlib
 import hmac
 import inspect
@@ -670,9 +671,14 @@ class Authority:
     def _parse_document(self, raw: Any) -> dict[str, Any]:
         """Decode and validate a stored control document."""
         try:
+            # SQLite can hold a BLOB in the TEXT column; it is not a document.
+            require(type(raw) is str, "invalid_state_text")
             doc = decode(raw, self.limits)
             require(
-                type(doc) is dict and doc.get("version") == 1, "incompatible_authority"
+                type(doc) is dict
+                and type(doc.get("version")) is int
+                and doc["version"] == 1,
+                "incompatible_authority",
             )
             # ``holder`` is optional: a document written before a worker bound
             # its source session, or by a release without one, has none.
@@ -995,7 +1001,28 @@ class Authority:
                 # SQLite stores any value in a TEXT column: a BLOB, or text
                 # that is not UTF-8, cannot be fetched as ``str``. Its driver's
                 # decode error also quotes the stored text, so the bytes are
-                # read as a BLOB.
+                # read as a BLOB: by incremental BLOB I/O where the driver has
+                # it (Python 3.11+), which reads the stored pages a chunk at a
+                # time, and otherwise by ``substr`` chunks, which bound only
+                # what Python receives (SQLite loads the value for each one).
+                blobopen = getattr(conn, "blobopen", None)
+                if callable(blobopen):
+                    found = conn.execute(f"SELECT rowid {where}", (self.namespace,))
+                    row = found.fetchone()
+                    if row is None:
+                        return None
+                    with blobopen(
+                        "smplcache_control", "document", row[0], readonly=True
+                    ) as blob:
+                        length = len(blob)
+                        if length <= cap:
+                            data = bytes(blob.read())
+                            return hashlib.sha256(data).hexdigest(), len(data), data
+                        hasher = hashlib.sha256()
+                        chunk = min(INCIDENT_HASH_CHUNK, cap)
+                        while piece := blob.read(chunk):
+                            hasher.update(piece)
+                        return hasher.hexdigest(), length, None
                 row = conn.execute(
                     f"SELECT length(CAST(document AS BLOB)) {where}", (self.namespace,)
                 ).fetchone()
@@ -1276,6 +1303,33 @@ class ReadResult:
     generation: int | None = None
 
 
+def _is_async(authorize: Any) -> bool:
+    """Whether calling ``authorize`` would return an awaitable.
+
+    ``functools.wraps`` chains, ``partial`` and bound methods are seen
+    through, and so is a callable object's ``__call__``.
+    """
+    seen = 0
+    while seen < 100:
+        seen += 1
+        if inspect.iscoroutinefunction(authorize) or inspect.isasyncgenfunction(
+            authorize
+        ):
+            return True
+        if isinstance(authorize, functools.partial):
+            authorize = authorize.func
+        elif getattr(authorize, "__wrapped__", None) is not None:
+            authorize = authorize.__wrapped__
+        elif not inspect.isroutine(authorize) and callable(authorize):
+            call = getattr(type(authorize), "__call__", None)
+            if call is None or call is authorize:
+                return False
+            authorize = call
+        else:
+            return False
+    return False
+
+
 def _with_view(authorize: Callable[..., bool]) -> Callable[..., bool]:
     """``authorize`` as ``(subject, context, view)``, decided once.
 
@@ -1326,6 +1380,9 @@ class Reader:
             authorize,
         )
         self.retry_races = retry_races
+        # A coroutine function would hand back an un-awaited coroutine, which
+        # is truthy whatever it would decide. The protocol is synchronous.
+        require(not _is_async(authorize), "authorizer_protocol_mismatch")
         self._authorize = _with_view(authorize)
 
     def read(
@@ -1404,7 +1461,15 @@ class Reader:
                 # Not an outage: the authorizer (or a wrapper around it) was
                 # called with arguments it does not take.
                 raise ProductionError("authorizer_protocol_mismatch") from exc
-            require(authorized, "authorization_denied")
+            # Only ``True`` allows. A coroutine, ``"False"``, ``1`` or any
+            # other truthy object is not an answer, and never an ALLOW.
+            if inspect.isawaitable(authorized):
+                close = getattr(authorized, "close", None)
+                if callable(close):
+                    close()  # no "never awaited" warning, nothing left pending
+                raise ProductionError("authorizer_protocol_mismatch")
+            require(type(authorized) is bool, "authorizer_protocol_mismatch")
+            require(authorized is True, "authorization_denied")
             require(doc["status"] == "ready", "source_not_ready")
             require(doc["expires"] > now, "owner_offline")
             # ``updated`` is never written above the authority's own ``now``,

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
 import json
+import logging
 import re
 import secrets
 import threading
@@ -66,6 +67,15 @@ def _context_scopes(catalog: RuntimeCatalog) -> dict[str, frozenset[str]]:
             binding.relations
         )
     return scopes
+
+
+LOG = logging.getLogger(__name__)
+
+BACKEND_START_HIDDEN_WARNING = (
+    "this PostgreSQL role cannot see other roles' backend_start, so strict"
+    " reads refuse with source_owner_backend_unverifiable while the worker"
+    " peeks the slot; GRANT pg_read_all_stats (or pg_monitor) to it"
+)
 
 
 # Advisory-lock key space of the owner lock. It is the two-``int4`` form,
@@ -122,6 +132,7 @@ class PostgresSource:
         self._lease: Lease | None = None
         self._authority: Authority | None = None
         self._guard = threading.RLock()
+        self._visibility_warned = False
 
     @contextmanager
     def connection(self, **kwargs: Any) -> Iterator[Any]:
@@ -708,6 +719,30 @@ class PostgresSource:
         )
         return _context_scopes(catalog)
 
+    def backend_start_visible(self) -> bool | None:
+        """Whether this role can see another role's ``backend_start``.
+
+        PostgreSQL shows it to a superuser and to a role with the privileges
+        of ``pg_read_all_stats`` (``pg_monitor`` includes it). A catalog
+        question about the current role, so no secret is involved. ``None``
+        when it cannot be answered.
+        """
+        try:
+            with self.connection(autocommit=True) as conn:
+                value = conn.execute(
+                    "SELECT rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')"
+                    " FROM pg_roles WHERE rolname = current_user"
+                ).fetchone()[0]
+        except Exception:
+            return None
+        return value if type(value) is bool else None
+
+    def _warn_if_backend_start_hidden(self) -> None:
+        # Once per source, at setup: never a per-read cost.
+        if not self._visibility_warned and self.backend_start_visible() is False:
+            self._visibility_warned = True
+            LOG.warning(BACKEND_START_HIDDEN_WARNING)
+
     def authorizer(
         self,
         identity: Identity,
@@ -731,6 +766,7 @@ class PostgresSource:
         """
         allowed = {subject: frozenset(contexts) for subject, contexts in grants.items()}
         scopes = self._scopes(identity, catalog)
+        self._warn_if_backend_start_hidden()
 
         def authorize(
             subject: str, context: str, view: tuple[dict[str, Any], int]

@@ -4,6 +4,7 @@
 
 import dataclasses
 from dataclasses import replace
+from decimal import Decimal
 import hashlib
 import json
 import sqlite3
@@ -81,6 +82,7 @@ def _scoped_source(catalog, readable=None):
         "dsn", "slot", catalog.relations, connect=lambda *a, **k: None
     )
     source.health = lambda *a, **k: None
+    source.backend_start_visible = lambda: True  # the setup-time catalog check
     calls: list = []
     source.connection = (
         _recording_connection(calls)
@@ -944,7 +946,7 @@ def _document(**changes):
 @pytest.mark.parametrize(
     ("sql", "stored", "code"),
     [
-        ("?", b'{"SECRET":1}\xff', "state_bytes_limit"),
+        ("?", b'{"SECRET":1}\xff', "invalid_state_text"),
         ("CAST(? AS TEXT)", b"\xff\xfeSECRET", "OperationalError"),
         ("?", _document(history=5).encode(), "invalid_authority_schema"),
         ("?", _document(identity="SECRET").encode(), "invalid_authority_schema"),
@@ -1094,13 +1096,43 @@ def test_production_cli_incident_exits_zero_on_undecodable_authority(
 
 
 class _CountingConnection:
-    """A SQLite connection that records the size of every value it returns."""
+    """A SQLite connection that records the size of every value it returns.
 
-    def __init__(self, conn, fetched):
-        self._conn, self._fetched = conn, fetched
+    With ``blob_io`` it also offers incremental BLOB I/O and records the
+    size of every read; without, it has none (as before Python 3.11).
+    """
+
+    def __init__(self, conn, fetched, blob_io=False):
+        self._conn, self._fetched, self._blob_io = conn, fetched, blob_io
 
     def __getattr__(self, name):
+        if name == "blobopen":
+            if not self._blob_io:
+                raise AttributeError(name)
+            return self._blobopen
         return getattr(self._conn, name)
+
+    def _blobopen(self, *args, **kwargs):
+        blob = self._conn.blobopen(*args, **kwargs)
+        fetched = self._fetched
+
+        class Counted:
+            def __enter__(self):
+                blob.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return blob.__exit__(*exc)
+
+            def __len__(self):
+                return len(blob)
+
+            def read(self, *size):
+                data = blob.read(*size)
+                fetched.append(len(data))
+                return data
+
+        return Counted()
 
     def execute(self, sql, params=()):
         cursor = self._conn.execute(sql, params)
@@ -1121,12 +1153,12 @@ class _CountingConnection:
         return Rows()
 
 
-def _counting_authority(path, limits=Limits()):
+def _counting_authority(path, limits=Limits(), blob_io=False):
     fetched: list = []
 
     def connect():
         conn = sqlite3.connect(path, timeout=10)
-        return _CountingConnection(conn, fetched)
+        return _CountingConnection(conn, fetched, blob_io)
 
     return Authority(connect, "ns", limits=limits), fetched
 
@@ -1266,13 +1298,14 @@ def test_incident_backstop_turns_an_interpretation_fault_into_unreadable(
     assert "SECRET" not in json.dumps(bundle)
 
 
-def test_incident_never_materializes_an_oversized_document(tmp_path):
+@pytest.mark.parametrize("blob_io", [True, False])
+def test_incident_never_materializes_an_oversized_document(tmp_path, blob_io):
     from smplcache.production import INCIDENT_DOCUMENT_CAP
 
     limits = Limits(max_bytes=4096)
     cap = INCIDENT_DOCUMENT_CAP * limits.max_bytes
     path = str(tmp_path / "c.db")
-    authority, fetched = _counting_authority(path, limits)
+    authority, fetched = _counting_authority(path, limits, blob_io)
     stored = b"\xffSECRET" * (cap // 7 * 5)  # a corrupt BLOB, 5x the cap
     assert len(stored) > 4 * cap
     with sqlite3.connect(path) as conn:
@@ -1318,3 +1351,279 @@ def test_incident_reports_a_small_unreadable_document_as_not_oversized(tmp_path)
     bundle = authority.incident()
     assert bundle["error"] == "invalid_authority_schema"
     assert bundle["oversized"] is False
+
+
+# --- Round 3: only ``True`` allows; boundaries; reasons; visibility --------
+
+
+def _async_shapes():
+    import functools
+
+    async def deny3(subject, context, view):
+        return False
+
+    async def allow3(subject, context, view):
+        return True
+
+    async def deny2(subject, context):
+        return False
+
+    class AsyncCall:
+        async def __call__(self, subject, context, view):
+            return False
+
+    @functools.wraps(deny3)
+    def wrapped(*args, **kwargs):
+        return deny3(*args, **kwargs)
+
+    return {
+        "deny3": deny3,
+        "allow3": allow3,
+        "deny2": deny2,
+        "callable_object": AsyncCall(),
+        "partial": functools.partial(deny3, "alice"),
+        "wraps": wrapped,
+    }
+
+
+@pytest.mark.parametrize("shape", sorted(_async_shapes()))
+def test_an_async_authorizer_is_refused_at_construction(tmp_path, shape):
+    import warnings
+
+    authorize = _async_shapes()[shape]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)  # "never awaited"
+        with pytest.raises(ProductionError, match="^authorizer_protocol_mismatch$"):
+            _spied_reader(tmp_path, authorize)
+
+
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [
+        (False, "authorization_denied"),
+        ("False", "authorizer_protocol_mismatch"),
+        ("True", "authorizer_protocol_mismatch"),
+        (1, "authorizer_protocol_mismatch"),
+        (0, "authorizer_protocol_mismatch"),
+        (None, "authorizer_protocol_mismatch"),
+        (object(), "authorizer_protocol_mismatch"),
+        ([True], "authorizer_protocol_mismatch"),
+    ],
+)
+def test_only_true_allows_a_read(tmp_path, result, reason):
+    spied, reader, grant = _spied_reader(tmp_path, lambda subject, context: result)
+    outcome = reader.read("a", grant)
+    assert not outcome.hit and outcome.reason == reason
+
+
+def test_an_awaitable_result_is_refused_and_closed(tmp_path):
+    """A sync wrapper that returns a coroutine: never an ALLOW, never leaked."""
+    import gc
+    import warnings
+
+    async def deny(subject, context):
+        return False
+
+    made: list = []
+
+    def sync_wrapper(subject, context):
+        made.append(deny(subject, context))
+        return made[-1]
+
+    spied, reader, grant = _spied_reader(tmp_path, sync_wrapper)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        outcome = reader.read("a", grant)
+        assert not outcome.hit and outcome.reason == "authorizer_protocol_mismatch"
+        assert made and made[0].cr_frame is None  # closed, not left pending
+        del made[:]
+        gc.collect()
+
+
+def test_a_document_of_exactly_max_bytes_is_read(tmp_path):
+    from smplcache.production import encode
+
+    path = str(tmp_path / "c.db")
+    writer = Authority.sqlite(path, "ns")
+    writer.acquire(IDENTITY, "w", 300_000)
+    size = len(encode(writer.view()[0]).encode())
+    assert Authority.sqlite(path, "ns", limits=Limits(max_bytes=size)).view()
+    with pytest.raises(ProductionError, match="^state_bytes_limit$"):
+        Authority.sqlite(path, "ns", limits=Limits(max_bytes=size - 1)).view()
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_incident_reads_a_document_of_exactly_the_cap(tmp_path, delta):
+    from smplcache.production import INCIDENT_DOCUMENT_CAP
+
+    limits = Limits(max_bytes=4096)
+    cap = INCIDENT_DOCUMENT_CAP * limits.max_bytes
+    path = str(tmp_path / "c.db")
+    authority = Authority.sqlite(path, "ns", limits=limits)
+    stored = "x" * (cap + delta)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO smplcache_control(namespace, document) VALUES ('ns', ?)",
+            (stored,),
+        )
+    bundle = authority.incident()
+    assert bundle["oversized"] is (delta > 0)
+    assert bundle["document_bytes"] == len(stored)
+    assert bundle["document_sha256"] == hashlib.sha256(stored.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("blob_io", [True, False])
+@pytest.mark.parametrize("extra", [0, 1, 2])
+def test_incident_hashes_every_byte_of_a_chunked_document(
+    tmp_path, monkeypatch, blob_io, extra
+):
+    """k chunks plus a short tail: the last chunk is hashed too."""
+    from smplcache import production
+
+    monkeypatch.setattr(production, "INCIDENT_HASH_CHUNK", 1000)
+    limits = Limits(max_bytes=1000)
+    path = str(tmp_path / "c.db")
+    # Without incremental BLOB I/O the driver path is ``substr`` chunks.
+    authority, fetched = _counting_authority(path, limits, blob_io)
+    # Exactly 10 chunks of 1000, then a tail of 0, 1 or 2 bytes.
+    stored = (bytes(range(256)) * 40)[:10_000] + b"\xff" * extra
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO smplcache_control(namespace, document) VALUES ('ns', ?)",
+            (stored,),
+        )
+    bundle = authority.incident()
+    assert bundle["oversized"] is True
+    assert bundle["document_bytes"] == len(stored)
+    assert bundle["document_sha256"] == hashlib.sha256(stored).hexdigest()
+    assert max(fetched) <= 1000
+
+
+def test_an_identity_with_another_codec_is_refused_by_the_identity_check(tmp_path):
+    """No manifest, so nothing but the Identity construction can refuse it."""
+    from smplcache.production import ControlDocumentError
+
+    for name, identity, code in [
+        ("codec", {**_IDENTITY, "codec": "smpl-generation-v0"}, "incompatible_codec"),
+        ("length", {**_IDENTITY, "schema": "S" * 513}, "invalid_identity"),
+        ("empty", {**_IDENTITY, "schema": ""}, "invalid_identity"),
+    ]:
+        directory = tmp_path / name
+        directory.mkdir()
+        authority = _incident_authority(directory, "?", (_document(identity=identity),))
+        with pytest.raises(ControlDocumentError, match=f"^{code}$"):
+            authority.view()
+        assert authority.incident()["error"] == code
+
+
+@pytest.mark.parametrize("version", [True, Decimal("1"), "1", 2, None])
+def test_only_the_integer_version_one_is_read(tmp_path, version):
+    from smplcache.production import ControlDocumentError
+
+    authority = _incident_authority(tmp_path, "?", (_document(version=version),))
+    with pytest.raises(ControlDocumentError, match="^incompatible_authority$"):
+        authority.view()
+
+
+def test_a_small_blob_document_is_reported_as_not_text(tmp_path):
+    authority = _incident_authority(tmp_path, "?", (_document().encode(),))
+    bundle = authority.incident()
+    assert bundle["error"] == "invalid_state_text" and bundle["oversized"] is False
+
+
+class _VisibilityConnection:
+    def __init__(self, answer, statements):
+        self.answer, self.statements = answer, statements
+
+    def execute(self, sql, params=()):
+        self.statements.append(sql)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return SimpleNamespace(fetchone=lambda: (self.answer,))
+
+
+def _visibility_source(answer):
+    from contextlib import contextmanager
+
+    statements: list = []
+    source = PostgresSource(
+        "dsn", "slot", frozenset({"s.t"}), connect=lambda *a, **k: None
+    )
+
+    @contextmanager
+    def connection(**kwargs):
+        yield _VisibilityConnection(answer, statements)
+
+    source.connection = connection
+    return source, statements
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [(True, True), (False, False), (None, None), (RuntimeError("down"), None)],
+)
+def test_backend_start_visibility_is_a_catalog_question(answer, expected):
+    source, statements = _visibility_source(answer)
+    assert source.backend_start_visible() is expected
+    assert len(statements) == 1
+    sql = statements[0]
+    assert "pg_read_all_stats" in sql and "rolsuper" in sql
+    assert "pg_has_role" in sql and "current_user" in sql
+
+
+def test_the_authorizer_warns_once_when_backend_start_is_hidden(caplog):
+    import logging
+
+    catalog = _two_binding_catalog()
+    ctx_a = catalog.bindings[0].context.digest
+    source, calls = _scoped_source(catalog)
+    answers = iter([False])
+    source.backend_start_visible = lambda: next(answers)
+    with caplog.at_level(logging.WARNING, logger="smplcache.production_postgres"):
+        authorize = source.authorizer(
+            _identity(catalog), {"bob": frozenset({ctx_a})}, None, catalog
+        )
+        source.authorizer(
+            _identity(catalog), {"bob": frozenset({ctx_a})}, None, catalog
+        )
+        for _ in range(3):
+            assert authorize("bob", ctx_a, VIEW) is True
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "pg_read_all_stats" in warnings[0].getMessage()
+    assert "source_owner_backend_unverifiable" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("visible", [True, None])
+def test_the_authorizer_does_not_warn_when_visible_or_unknown(caplog, visible):
+    import logging
+
+    catalog = _two_binding_catalog()
+    ctx_a = catalog.bindings[0].context.digest
+    source, _ = _scoped_source(catalog)
+    source.backend_start_visible = lambda: visible
+    with caplog.at_level(logging.WARNING, logger="smplcache.production_postgres"):
+        source.authorizer(
+            _identity(catalog), {"bob": frozenset({ctx_a})}, None, catalog
+        )
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.mark.parametrize(
+    ("visible", "printed"), [(True, True), (False, False), (None, "unknown")]
+)
+def test_production_cli_check_reports_backend_start_visibility(
+    monkeypatch, capsys, visible, printed
+):
+    authority = SimpleNamespace(limits=Limits())
+    source = SimpleNamespace(close=lambda: None, backend_start_visible=lambda: visible)
+    mirror = SimpleNamespace(client=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(production_cli, "configuration", lambda path: {})
+    monkeypatch.setattr(
+        production_cli,
+        "prepare",
+        lambda config: (source, None, IDENTITY, authority, mirror),
+    )
+    authority.close = lambda: None
+    assert production_cli.main(["check", "--config", "unused"]) == 0
+    assert json.loads(capsys.readouterr().out)["owner_backend_visible"] == printed

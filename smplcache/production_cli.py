@@ -141,6 +141,10 @@ def prepare(
     return source, catalog, identity, authority, mirror
 
 
+def _visibility(visible: bool | None) -> bool | str:
+    return "unknown" if visible is None else visible
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("bootstrap", "run", "incident", "check"))
@@ -161,6 +165,11 @@ def main(argv: list[str] | None = None) -> int:
                         "limits": asdict(authority.limits),
                         "max_coalesce": config.get(
                             "max_coalesce", DEFAULT_MAX_COALESCE
+                        ),
+                        # Readers whose role cannot see it refuse strict reads
+                        # while the worker peeks (pg_read_all_stats fixes it).
+                        "owner_backend_visible": _visibility(
+                            source.backend_start_visible()
                         ),
                     }
                 )

@@ -111,7 +111,12 @@ with three or more *required* positional parameters is called with
 parameter, a bare `*args`, no readable signature) is called with
 `(subject, context)`. A wrapper that drops the view of an authorizer that
 requires it makes every read refuse with `authorizer_protocol_mismatch`, not
-`backend_unavailable`.
+`backend_unavailable`. The protocol is synchronous and only the value `True`
+allows a read: `False` is `authorization_denied`, and any other result
+(`"False"`, `1`, `None`, a coroutine or any other object) is
+`authorizer_protocol_mismatch`. An `async def` authorizer, or one whose
+`functools.wraps`/`partial` chain or `__call__` is a coroutine function, is
+refused when the `Reader` is constructed.
 An active slot refuses the read unless its backend is the one the live lease
 recorded. Each time the worker opens its persistent source session it claims
 it: it draws a random nonce, takes the exclusive session advisory lock
@@ -135,7 +140,13 @@ backend reusing the recorded pid. PostgreSQL hides `backend_start` of other
 roles' sessions from a role without `pg_read_all_stats`, so a reader role
 that cannot see it refuses the owner's backend with
 `source_owner_backend_unverifiable`; grant the reader's role
-`pg_read_all_stats` (or `pg_monitor`). Because every claim uses a fresh nonce,
+`pg_read_all_stats` (or `pg_monitor`). Measured natively, strict reads by a
+reader role without it while the worker polls continuously: 1 of 126 reads
+(0.8%) refused as unverifiable when idle, 7 of 58 (12%) under 50 writes/s;
+with the grant, and for a superuser, none. `production_cli check` reports
+`owner_backend_visible` (`true`, `false` or `unknown`) for its configured
+role, and `PostgresSource.authorizer()` logs one WARNING at setup, never per
+read, when its role cannot see it. Because every claim uses a fresh nonce,
 squatting an earlier claim's key cannot stop a reconnect. A worker that loses
 three draws in a row stops with `source_owner_lock_unavailable`; treat a
 repeated `source_owner_lock_unavailable` as a security event. The authorizer's
@@ -310,9 +321,18 @@ the byte length of the stored bytes, never its contents. As a backstop, a
 a document is reported the same way, by exception class name only. Operational
 refusals (a replica, a failover, a non-durable server) still raise. A control
 read never fetches a document over `Limits.max_bytes` (it is refused as
-`state_bytes_limit`), and `incident()` never materializes one over
-`INCIDENT_DOCUMENT_CAP` (2) times `Limits.max_bytes`: PostgreSQL hashes it in
-place and SQLite in bounded chunks, and the bundle says `oversized: true`.
+`state_bytes_limit`), and `incident()` never fetches one over
+`INCIDENT_DOCUMENT_CAP` (2) times `Limits.max_bytes`; the bundle says
+`oversized: true`. On PostgreSQL the server computes its SHA-256 and length,
+and nothing over the cap crosses the wire. On SQLite (a test and fault-injection
+store, not the production control store) it is hashed by incremental BLOB I/O
+in bounded chunks; on a driver without `blobopen` (before Python 3.11) by
+`substr` chunks, which bound only what Python receives, since SQLite loads the
+value for each one. A BLOB stored in the SQLite TEXT column is
+`invalid_state_text`. The document format gained an optional `holder` (the
+recorded owner backend): a release before it reads such a document as
+`invalid_authority_schema` and fails closed. A version change needs a new
+namespace anyway, because the identity includes the binary fingerprint.
 Native CI retains JUnit results, these incident records, installed dependencies,
 container digests and the checked commit in `production-native-results`.
 

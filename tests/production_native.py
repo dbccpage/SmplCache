@@ -70,6 +70,89 @@ def nonfinite_capable(*tables):
     return prepare
 
 
+# A run killed before its teardown (SIGKILL, a timeout) leaves its stack in the
+# shared database. A stack is taken as abandoned only when nothing can still be
+# using it: its slot, if any, is inactive, and its table file has not been
+# written for ``ABANDONED_AFTER_S`` (no native test runs that long), so a live
+# test of another lane, idle between two polls, is never touched.
+ABANDONED_AFTER_S = 30 * 60
+_STACK_NAME = r"^smplp_[0-9a-f]{12}$"
+_swept = False
+
+
+def sweep_abandoned_stacks(
+    conn, client=None, *, older_than_s=ABANDONED_AFTER_S, names=None
+):
+    """Drop abandoned ``native()`` stacks (slot, schema, control row, mirror
+    head); returns the schemas dropped."""
+    rows = conn.execute(
+        "SELECT n.nspname FROM pg_namespace n"
+        " JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = 'items'"
+        " WHERE n.nspname ~ %s"
+        " AND (pg_stat_file(pg_relation_filepath(c.oid))).modification"
+        "     < now() - make_interval(secs => %s)"
+        " AND NOT EXISTS (SELECT 1 FROM pg_replication_slots s"
+        "                 WHERE s.slot_name = n.nspname AND s.active)"
+        " ORDER BY 1",
+        (_STACK_NAME, older_than_s),
+    ).fetchall()
+    dropped = []
+    for (schema,) in rows:
+        if names is not None and schema not in names:
+            continue
+        suffix = schema[len("smplp_") :]
+        # The slot only while it is still inactive; otherwise keep everything.
+        conn.execute(
+            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots"
+            " WHERE slot_name = %s AND NOT active",
+            (schema,),
+        )
+        if conn.execute(
+            "SELECT 1 FROM pg_replication_slots WHERE slot_name = %s", (schema,)
+        ).fetchone():
+            continue
+        conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        if conn.execute(
+            "SELECT to_regclass('public.smplcache_control') IS NOT NULL"
+        ).fetchone()[0]:
+            conn.execute(
+                "DELETE FROM smplcache_control WHERE namespace = %s",
+                ("production-" + suffix,),
+            )
+        if client is not None:
+            client.delete(
+                RedisMirror(client, "production-" + suffix).prefix + "current"
+            )
+        dropped.append(schema)
+    return dropped
+
+
+def _sweep_once():
+    """Once per test process, before the first stack: clear stacks of runs
+    killed earlier, so they stop pinning WAL and piling up."""
+    global _swept
+    if _swept:
+        return
+    _swept = True
+    import psycopg
+    import redis
+
+    with psycopg.connect(os.environ["SMPL_TEST_PG_DSN"], autocommit=True) as conn:
+        client = redis.Redis.from_url(
+            os.environ["SMPL_TEST_REDIS_URL"], socket_timeout=3
+        )
+        try:
+            dropped = sweep_abandoned_stacks(conn, client)
+        finally:
+            client.close()
+    if dropped:
+        directory = Path(".review-results/production-native")
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "swept-stacks.json").write_text(
+            json.dumps(dropped, indent=2), encoding="utf-8"
+        )
+
+
 @contextmanager
 def native(
     *, cluster=False, limits=Limits(), prepare=None, bootstrap=True, with_other=False
@@ -79,6 +162,7 @@ def native(
     import psycopg
     import redis
 
+    _sweep_once()
     suffix = uuid.uuid4().hex[:12]
     schema, slot, namespace = (
         f"smplp_{suffix}",
@@ -272,6 +356,77 @@ def test_production_native_setup_failure_drops_its_schema():
             pass  # pragma: no cover - setup fails first
     with psycopg.connect(os.environ["SMPL_TEST_PG_DSN"], autocommit=True) as conn:
         assert made and not _schema_exists(conn, made[0])
+
+
+def test_production_native_abandoned_stacks_are_swept_only_when_idle_and_old():
+    """Test hygiene: the stack of a run killed before its teardown (here: a
+    schema and an inactive slot of the native naming, nothing else) is
+    dropped once it is old and its slot inactive; a recent one, or one whose
+    slot is in use, is kept."""
+    import psycopg
+
+    dsn = os.environ["SMPL_TEST_PG_DSN"]
+    if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
+        pytest.skip("Explicit production native services are not enabled")
+    name = "smplp_" + uuid.uuid4().hex[:12]
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f'CREATE SCHEMA "{name}"')
+        conn.execute(f'CREATE TABLE "{name}".items (id INTEGER PRIMARY KEY)')
+        conn.execute(
+            "SELECT pg_create_logical_replication_slot(%s, 'wal2json')", (name,)
+        )
+        try:
+            # Recent: kept.
+            assert sweep_abandoned_stacks(conn, names={name}) == []
+            assert _schema_exists(conn, name)
+            # In use (a streaming consumer holds the slot): kept, slot and
+            # schema, however old.
+            from psycopg.conninfo import conninfo_to_dict
+
+            params = conninfo_to_dict(dsn)
+            consumer = subprocess.Popen(
+                [
+                    "/usr/lib/postgresql/16/bin/pg_recvlogical",
+                    "-h",
+                    str(params.get("host", "127.0.0.1")),
+                    "-p",
+                    str(params.get("port", "5432")),
+                    "-U",
+                    str(params.get("user", "postgres")),
+                    "-d",
+                    str(params.get("dbname", "postgres")),
+                    "--slot",
+                    name,
+                    "--start",
+                    "-f",
+                    "/dev/null",
+                ],
+                env={**os.environ, "PGPASSWORD": str(params.get("password", ""))},
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while not _slot_row(conn, name)[0]:
+                    assert time.monotonic() < deadline, "the slot never became active"
+                    time.sleep(0.05)
+                assert sweep_abandoned_stacks(conn, older_than_s=0, names={name}) == []
+            finally:
+                consumer.terminate()
+                consumer.wait(10)
+            deadline = time.monotonic() + 10
+            while _slot_row(conn, name)[0]:
+                assert time.monotonic() < deadline, "the slot stayed active"
+                time.sleep(0.05)
+            assert _schema_exists(conn, name) and _slot_row(conn, name) is not None
+            # Idle and old enough: dropped.
+            assert sweep_abandoned_stacks(conn, older_than_s=0, names={name}) == [name]
+            assert not _schema_exists(conn, name) and _slot_row(conn, name) is None
+        finally:
+            conn.execute(
+                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots"
+                " WHERE slot_name=%s",
+                (name,),
+            )
+            conn.execute(f'DROP SCHEMA IF EXISTS "{name}" CASCADE')
 
 
 def test_production_native_failed_teardown_step_still_drops_the_rest():

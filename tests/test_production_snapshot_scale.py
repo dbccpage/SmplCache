@@ -1252,3 +1252,35 @@ def test_coalesced_refusals_match_per_transaction_publication(tmp_path, first):
         refusal.get("column"),
         refusal["offset"],
     ] in [cause[:4] for cause in batched.authority.incident()["refused_outputs"]]
+
+
+@pytest.mark.parametrize(
+    "relation, admitted",
+    [
+        ("s" * 63 + ".t", True),
+        ("s." + "t" * 63, True),
+        ("s" * 63 + "." + "t" * 63, True),
+        ("s" * 64 + ".t", False),
+        ("s." + "t" * 64, False),
+        # 32 characters, 64 bytes in UTF-8 (and not a plain lowercase name).
+        ("s." + "é" * 32, False),
+        ("s." + "é" * 31 + "t", False),
+    ],
+)
+def test_relation_name_parts_are_bounded_at_63_bytes(relation, admitted):
+    """PR #61 review 4 (finding 7): PostgreSQL truncates an identifier to 63
+    bytes, so a longer schema or relation name part would name another
+    relation than the one bound. It is refused before any query."""
+    from smplcache.production_postgres import PostgresSource
+
+    def no_query(*args, **kwargs):
+        pytest.fail("connected before validating the relation names")
+
+    if admitted:
+        source = PostgresSource("dsn", "slot", {relation}, connect=no_query)
+        assert source.relations == {relation}
+    else:
+        with pytest.raises(
+            production.ProductionError, match="^schema_qualified_relations_required$"
+        ):
+            PostgresSource("dsn", "slot", {relation, "s.ok"}, connect=no_query)

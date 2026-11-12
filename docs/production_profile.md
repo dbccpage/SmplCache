@@ -235,7 +235,9 @@ Commit receipts and history entries keep exactly the audited commit fields
 `[reason, relation, column, offset, outputs]`, and `Reader`/`BoundedReader`
 return the cause as `ReadResult.detail` with `output_invalidated`. A refused binding is recovered
 by a new snapshot: see the recovery procedure below. Relation names
-must be explicitly schema-qualified. The existing SQL/operator refusal
+must be explicitly schema-qualified, lowercase, with each part at most 63
+bytes (PostgreSQL's identifier limit; a longer part is refused with
+`schema_qualified_relations_required` before any query). The existing SQL/operator refusal
 boundaries still apply. Context parameters are bound before any cache seed.
 
 | Native effect | Profile behavior and gate |

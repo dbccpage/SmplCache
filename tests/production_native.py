@@ -5387,3 +5387,23 @@ def test_production_native_a_new_lease_keeps_the_origin_binding():
         authority.acquire(s["identity"], "restarted-owner", 300_000)
         doc = s["authority"].view()[0]
         assert doc["control_origins"] == "pool-v1" and doc["origin_ids"] == bound
+
+
+def test_production_native_a_63_byte_relation_name_is_the_name_used():
+    """PR #61 review 4 (finding 7): a 63-byte relation name (PostgreSQL's
+    identifier limit) is bound and read as itself; one byte more is refused
+    before any query, instead of PostgreSQL truncating it to another name."""
+    with native(bootstrap=False) as s:
+        schema, name = s["schema"], "t" * 63
+        s["conn"].execute(
+            f'CREATE TABLE "{schema}".{name} (id INTEGER PRIMARY KEY, amount NUMERIC)'
+        )
+        s["conn"].execute(f'ALTER TABLE "{schema}".{name} REPLICA IDENTITY FULL')
+        relation = f"{schema}.{name}"
+        metadata = PostgresSource(s["dsn"], s["slot"], {relation}).metadata()
+        assert set(metadata) == {relation}
+        assert [c[0] for c in metadata[relation]["columns"]] == ["id", "amount"]
+        with pytest.raises(
+            ProductionError, match="^schema_qualified_relations_required$"
+        ):
+            PostgresSource(s["dsn"], s["slot"], {relation + "t"})

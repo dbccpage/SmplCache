@@ -258,10 +258,14 @@ class PostgresSource:
             type(max_slot_lag_bytes) is int and max_slot_lag_bytes > 0,
             "invalid_slot_lag_limit",
         )
+        # PostgreSQL truncates an identifier to 63 bytes (NAMEDATALEN - 1),
+        # so a longer schema or relation part would name another relation
+        # than the one bound; it is refused before any query.
         require(
             bool(relations)
             and all(
                 re.fullmatch(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*", rel)
+                and all(len(part.encode()) <= 63 for part in rel.split("."))
                 for rel in relations
             ),
             "schema_qualified_relations_required",

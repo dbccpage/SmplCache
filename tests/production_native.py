@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from decimal import Decimal
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1923,19 +1924,37 @@ def test_production_native_copied_lock_key_does_not_exempt_a_foreign_consumer():
             s["conn"].execute(f'DROP ROLE "{rival}"')
 
 
-def test_production_native_lock_taken_after_the_owner_session_dropped_exempts_nobody():
+@pytest.mark.parametrize("drop", ["terminate", "close"])
+def test_production_native_lock_taken_after_the_owner_session_dropped_exempts_nobody(
+    drop,
+):
     """The owner's session is gone and its lease still live.
 
     The key was public while the owner held it and is free now. A REPLICATION
     role takes it and streams the slot from that backend. It is not the
-    recorded backend, so the reader refuses it.
+    recorded backend, so the strict reader refuses it.
     """
     with native() as s:
         rival, rival_dsn = _role(s, "REPLICATION")
         try:
             recorded, key = _claim(s)
             assert s["reader"].read("tenant-1", grant(s)).hit
-            s["worker"].source.close()  # crash or driver error; lease still live
+            if drop == "terminate":
+                # The server ends the worker's session (a crash, an admin
+                # kill); the worker process and its lease live on.
+                assert s["conn"].execute(
+                    "SELECT pg_terminate_backend(%s, 10000)", (recorded["pid"],)
+                ).fetchone() == (True,)
+            else:
+                s["worker"].source.close()  # a driver error; lease still live
+            deadline = time.monotonic() + 10
+            while s["conn"].execute(
+                "SELECT count(*) FROM pg_locks WHERE locktype='advisory'"
+                " AND classid=%s::oid AND objid=%s::oid",
+                key,
+            ).fetchone() != (0,):
+                assert time.monotonic() < deadline, "the key was never released"
+                time.sleep(0.05)
             now = s["authority"].view()
             assert now[0]["expires"] > now[1] and now[0]["holder"] == recorded
             holder = _hold_slot(s, "rival", dsn=rival_dsn, lock=key)
@@ -1998,7 +2017,8 @@ def test_production_native_squatting_the_old_lock_key_cannot_stop_the_worker():
             s["conn"].execute(f'DROP ROLE "{squatter}"')
 
 
-def test_production_native_incident_reports_an_identity_without_incarnation():
+@pytest.mark.parametrize("identity", ["empty", "without_incarnation"])
+def test_production_native_incident_reports_a_malformed_identity(identity):
     """A document fault on PostgreSQL too, not a KeyError and exit 1."""
     from smplcache.production import encode
 
@@ -2010,10 +2030,13 @@ def test_production_native_incident_reports_an_identity_without_incarnation():
         ).fetchone()[0]
         doc, _ = authority.view()
         bad = dict(doc)
-        bad["identity"] = {
-            k: v for k, v in doc["identity"].items() if k != "incarnation"
-        }
-        bad["manifest"] = None  # keep the manifest/identity digest check away
+        bad["identity"] = (
+            {}
+            if identity == "empty"
+            else {k: v for k, v in doc["identity"].items() if k != "incarnation"}
+        )
+        if identity != "empty":
+            bad["manifest"] = None  # keep the manifest/identity digest check away
         stored = encode(bad, authority.limits)
         conn.execute(
             "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
@@ -2029,6 +2052,71 @@ def test_production_native_incident_reports_an_identity_without_incarnation():
         assert bundle["status"] == "unreadable"
         assert bundle["error"] == "invalid_authority_schema"
         assert bundle["document_bytes"] == len(stored.encode())
+        assert bundle["document_sha256"] == hashlib.sha256(stored.encode()).hexdigest()
+        assert bundle["oversized"] is False
+        assert stored not in json.dumps(bundle)
+
+
+def test_production_native_incident_hashes_an_oversized_document_in_place():
+    """Only a hash and a length cross the wire for a huge stored document."""
+    from smplcache.production import INCIDENT_DOCUMENT_CAP
+
+    with native() as s:
+        limits = Limits(max_bytes=4096)
+        cap = INCIDENT_DOCUMENT_CAP * limits.max_bytes
+        small = PostgresSource(
+            s["dsn"], s["slot"], s["catalog"].relations, limits=limits
+        ).authority(s["namespace"])
+        fetched: list = []
+        real = small.connect
+
+        class Counting:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+            def execute(self, *args):
+                cursor = self.conn.execute(*args)
+
+                class Rows:
+                    def fetchone(self):
+                        row = cursor.fetchone()
+                        for value in row or ():
+                            if isinstance(value, (str, bytes)):
+                                fetched.append(len(value))
+                        return row
+
+                return Rows()
+
+        small.connect = lambda: Counting(real())
+        original = (
+            s["conn"]
+            .execute(
+                "SELECT document FROM smplcache_control WHERE namespace=%s",
+                (s["namespace"],),
+            )
+            .fetchone()[0]
+        )
+        stored = "SECRET" * (cap // 6 * 20)
+        s["conn"].execute(
+            "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+            (stored, s["namespace"]),
+        )
+        try:
+            bundle = small.incident()
+        finally:
+            s["conn"].execute(
+                "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+                (original, s["namespace"]),
+            )
+        assert bundle["status"] == "unreadable"
+        assert bundle["error"] == "state_bytes_limit" and bundle["oversized"] is True
+        assert bundle["document_bytes"] == len(stored) > 10 * cap
+        assert bundle["document_sha256"] == hashlib.sha256(stored.encode()).hexdigest()
+        assert fetched and max(fetched) <= cap
+        assert "SECRET" not in json.dumps(bundle)
 
 
 def test_production_native_reads_hit_while_the_owner_polls_continuously():

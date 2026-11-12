@@ -41,7 +41,9 @@ class Counting:
             def execute(self, sql, *args):
                 if outer.dead:
                     raise sqlite3.OperationalError("terminating connection")
-                if outer.fail_next and sql.startswith("SELECT document"):
+                # The control-row read (it fetches the document only when it
+                # is within the size limit).
+                if outer.fail_next and "THEN document END" in sql:
                     outer.fail_next = False
                     raise sqlite3.OperationalError("connection dropped")
                 return conn.execute(sql, *args)

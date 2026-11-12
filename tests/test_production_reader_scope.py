@@ -2,6 +2,7 @@
 # Copyright: Copyright 2026 Jeremy Carroll
 """Strict reader snapshot reuse, privilege scope, and the incident bundle (RD-5, RD-8)."""
 
+import dataclasses
 from dataclasses import replace
 import hashlib
 import json
@@ -17,6 +18,7 @@ from smplcache.production import (
     Authority,
     Identity,
     Lease,
+    Limits,
     ProductionError,
     Publisher,
     Reader,
@@ -1086,3 +1088,233 @@ def test_production_cli_incident_exits_zero_on_undecodable_authority(
     printed = capsys.readouterr().out
     assert json.loads(printed)["error"] == "OperationalError"
     assert "SECRET" not in printed
+
+
+# --- Owner review: the whole document schema, and a bounded incident read --
+
+
+class _CountingConnection:
+    """A SQLite connection that records the size of every value it returns."""
+
+    def __init__(self, conn, fetched):
+        self._conn, self._fetched = conn, fetched
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def execute(self, sql, params=()):
+        cursor = self._conn.execute(sql, params)
+        fetched = self._fetched
+
+        class Rows:
+            def fetchone(self):
+                row = cursor.fetchone()
+                if row is not None:
+                    fetched.append(
+                        max(
+                            [len(v) for v in row if isinstance(v, (str, bytes))],
+                            default=0,
+                        )
+                    )
+                return row
+
+        return Rows()
+
+
+def _counting_authority(path, limits=Limits()):
+    fetched: list = []
+
+    def connect():
+        conn = sqlite3.connect(path, timeout=10)
+        return _CountingConnection(conn, fetched)
+
+    return Authority(connect, "ns", limits=limits), fetched
+
+
+def _published_document(tmp_path):
+    """A real stored document with a manifest, decoded."""
+    from smplcache.production import decode
+
+    authority = Authority.sqlite(str(tmp_path / "published.db"), "ns")
+    lease = authority.acquire(IDENTITY, "w", 300_000)
+    authority.publish(
+        lease,
+        IDENTITY,
+        expected_generation=0,
+        previous_offset=None,
+        offset=5,
+        transaction_id="t1",
+        payload_hash="a" * 64,
+        outputs={"k": {"context": "c", "valid": True, "value": 1}},
+        snapshot={"k": {"state": 1}},
+        receipts=[],
+        bootstrap=True,
+    )
+    with sqlite3.connect(str(tmp_path / "published.db")) as conn:
+        stored = conn.execute("SELECT document FROM smplcache_control").fetchone()[0]
+    return decode(stored)
+
+
+def _reseal(manifest):
+    """Recompute the manifest digest, so only the schema can refuse it."""
+    from smplcache.production import encode
+
+    body = {k: v for k, v in manifest.items() if k != "digest"}
+    return {**body, "digest": hashlib.sha256(encode(body).encode()).hexdigest()}
+
+
+def _retagged(value):
+    """A value of another JSON type, carrying a marker that must not leak."""
+    if type(value) is str:
+        return 7
+    if type(value) is dict:
+        return ["SECRET-retag"]
+    return "SECRET-retag"
+
+
+def _mutations(doc):
+    for field in sorted(doc["identity"]):
+        for change in ("delete", "retag"):
+            identity = dict(doc["identity"])
+            if change == "delete":
+                del identity[field]
+            else:
+                identity[field] = _retagged(identity[field])
+            yield f"identity.{field}.{change}", {**doc, "identity": identity}
+    for field in sorted(doc["manifest"]):
+        for change in ("delete", "retag"):
+            manifest = dict(doc["manifest"])
+            if change == "delete":
+                del manifest[field]
+            else:
+                manifest[field] = _retagged(manifest[field])
+            if field != "digest":
+                manifest = _reseal(manifest)
+            yield f"manifest.{field}.{change}", {**doc, "manifest": manifest}
+    for field in sorted(doc["history"][0]):
+        for change in ("delete", "retag"):
+            receipt = dict(doc["history"][0])
+            if change == "delete":
+                del receipt[field]
+            else:
+                receipt[field] = _retagged(receipt[field])
+            yield f"history.{field}.{change}", {**doc, "history": [receipt]}
+    yield "identity.empty", {**doc, "identity": {}}
+    yield "identity.codec", {
+        **doc,
+        "identity": {**doc["identity"], "codec": "smpl-generation-v0"},
+    }
+    yield "identity.too_long", {
+        **doc,
+        "identity": {**doc["identity"], "schema": "S" * 513},
+    }
+    yield "manifest.empty", {**doc, "manifest": {}}
+    yield "manifest.output_shape", {
+        **doc,
+        "manifest": _reseal({**doc["manifest"], "outputs": {"k": ["SECRET-x"]}}),
+    }
+    yield "manifest.output_fields", {
+        **doc,
+        "manifest": _reseal(
+            {**doc["manifest"], "outputs": {"k": {"context": "c", "valid": True}}}
+        ),
+    }
+    yield "manifest.offset_negative", {
+        **doc,
+        "manifest": _reseal({**doc["manifest"], "offset": -1}),
+    }
+
+
+def test_every_malformed_identity_manifest_or_receipt_is_an_unreadable_document(
+    tmp_path,
+):
+    """Delete or retag each field in turn: incident() never raises or leaks."""
+    from smplcache.production import ControlDocumentError, encode
+
+    doc = _published_document(tmp_path)
+    reader = Authority.sqlite(str(tmp_path / "published.db"), "ns")
+    reader.view()  # the unmutated document is sound
+    cases = list(_mutations(doc))
+    assert len(cases) > 40
+    for name, mutated in cases:
+        directory = tmp_path / name
+        directory.mkdir()
+        stored = encode(mutated)
+        authority = _incident_authority(directory, "?", (stored,))
+        with pytest.raises(ControlDocumentError):
+            authority.view()
+        bundle = authority.incident()
+        assert bundle["status"] == "unreadable", name
+        assert bundle["document_sha256"] == hashlib.sha256(stored.encode()).hexdigest()
+        assert bundle["document_bytes"] == len(stored.encode())
+        assert "SECRET" not in json.dumps(bundle), name
+
+
+@pytest.mark.parametrize("error", [KeyError, TypeError, IndexError, ValueError])
+def test_incident_backstop_turns_an_interpretation_fault_into_unreadable(
+    tmp_path, error
+):
+    """A gap in validation still yields the redacted bundle, never a crash."""
+    authority = _incident_authority(tmp_path, "?", (_document(),))
+
+    def fault():
+        raise error("SECRET quoted from the document")
+
+    authority.view = fault
+    bundle = authority.incident()
+    assert bundle["status"] == "unreadable" and bundle["error"] == error.__name__
+    assert "SECRET" not in json.dumps(bundle)
+
+
+def test_incident_never_materializes_an_oversized_document(tmp_path):
+    from smplcache.production import INCIDENT_DOCUMENT_CAP
+
+    limits = Limits(max_bytes=4096)
+    cap = INCIDENT_DOCUMENT_CAP * limits.max_bytes
+    path = str(tmp_path / "c.db")
+    authority, fetched = _counting_authority(path, limits)
+    stored = b"\xffSECRET" * (cap // 7 * 5)  # a corrupt BLOB, 5x the cap
+    assert len(stored) > 4 * cap
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO smplcache_control(namespace, document) VALUES ('ns', ?)",
+            (stored,),
+        )
+    fetched.clear()
+    bundle = authority.incident()
+    assert bundle == {
+        "version": 1,
+        "namespace_digest": digest("ns"),
+        "status": "unreadable",
+        "error": "state_bytes_limit",
+        "document_sha256": hashlib.sha256(stored).hexdigest(),
+        "document_bytes": len(stored),
+        "oversized": True,
+        "limits": dataclasses.asdict(limits),
+    }
+    # No single fetched value was larger than the cap.
+    assert fetched and max(fetched) <= cap
+
+
+def test_view_never_fetches_a_document_over_the_limit(tmp_path):
+    from smplcache.production import ControlDocumentError
+
+    limits = Limits(max_bytes=4096)
+    path = str(tmp_path / "c.db")
+    authority, fetched = _counting_authority(path, limits)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO smplcache_control(namespace, document) VALUES ('ns', ?)",
+            ("x" * (limits.max_bytes * 50),),
+        )
+    fetched.clear()
+    with pytest.raises(ControlDocumentError, match="^state_bytes_limit$"):
+        authority.view()
+    assert max(fetched) <= limits.max_bytes
+
+
+def test_incident_reports_a_small_unreadable_document_as_not_oversized(tmp_path):
+    authority = _incident_authority(tmp_path, "?", (_document(history=5),))
+    bundle = authority.incident()
+    assert bundle["error"] == "invalid_authority_schema"
+    assert bundle["oversized"] is False

@@ -299,6 +299,20 @@ seconds, avoiding a publication loop on the worker's own control writes.
 
 `Authority.incident()` emits bounded identity hashes, counters, status, reason,
 lag, lease state and encoded size without source rows, user claims or credentials.
+Every control read validates the whole stored document: the complete identity
+(its fields, their types and lengths, and the pinned codec), the manifest
+(every field a reader, worker or signed head dereferences, including each
+output's `context`/`valid`/`value`), every receipt and the recorded source
+backend. A document that fails is a `ControlDocumentError`, and `incident()`
+then returns a redacted `unreadable` bundle: an error code, the SHA-256 and
+the byte length of the stored bytes, never its contents. As a backstop, a
+`KeyError`, `TypeError`, `IndexError` or `ValueError` raised while interpreting
+a document is reported the same way, by exception class name only. Operational
+refusals (a replica, a failover, a non-durable server) still raise. A control
+read never fetches a document over `Limits.max_bytes` (it is refused as
+`state_bytes_limit`), and `incident()` never materializes one over
+`INCIDENT_DOCUMENT_CAP` (2) times `Limits.max_bytes`: PostgreSQL hashes it in
+place and SQLite in bounded chunks, and the bundle says `oversized: true`.
 Native CI retains JUnit results, these incident records, installed dependencies,
 container digests and the checked commit in `production-native-results`.
 

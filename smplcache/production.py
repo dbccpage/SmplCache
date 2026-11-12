@@ -312,6 +312,90 @@ _DOCUMENT_FIELDS = frozenset(
 )
 _IDENTITY_FIELDS = frozenset(Identity.__dataclass_fields__)
 _HOLDER_FIELDS = frozenset({"pid", "started_us", "role", "nonce"})
+_MANIFEST_FIELDS = frozenset(
+    {
+        "version",
+        "identity",
+        "generation",
+        "fence",
+        "policy_epoch",
+        "offset",
+        "transaction_id",
+        "payload_hash",
+        "outputs",
+        "snapshot",
+        "receipts",
+        "digest",
+    }
+)
+_RECEIPT_FIELDS = frozenset(
+    {"generation", "offset", "transaction_id", "payload_hash", "digest"}
+)
+_OUTPUT_FIELDS = frozenset({"context", "valid", "value"})
+
+# ``incident()`` reads a stored document of at most this many times
+# ``Limits.max_bytes``; a larger one is hashed without being materialized.
+INCIDENT_DOCUMENT_CAP = 2
+INCIDENT_HASH_CHUNK = 1 << 20
+
+
+def _counter(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _hex64(value: Any) -> bool:
+    return type(value) is str and bool(re.fullmatch(r"[a-f0-9]{64}", value))
+
+
+def _transaction_id(value: Any) -> bool:
+    return type(value) is str and 0 < len(value) <= 256
+
+
+def _valid_receipt(receipt: Any) -> None:
+    """One ``history`` entry, as :meth:`Authority.publish` writes it."""
+    require(
+        type(receipt) is dict
+        and set(receipt) == _RECEIPT_FIELDS
+        and _counter(receipt["generation"])
+        and _counter(receipt["offset"])
+        and _transaction_id(receipt["transaction_id"])
+        and _hex64(receipt["payload_hash"])
+        and _hex64(receipt["digest"]),
+        "invalid_authority_schema",
+    )
+
+
+def _valid_manifest(manifest: Any) -> None:
+    """Every manifest field that a reader, worker or head dereferences."""
+    require(
+        type(manifest) is dict
+        and set(manifest) == _MANIFEST_FIELDS
+        and type(manifest["version"]) is int
+        and manifest["version"] == 1
+        and type(manifest["identity"]) is str
+        and all(
+            _counter(manifest[field])
+            for field in ("generation", "fence", "policy_epoch", "offset")
+        )
+        and _transaction_id(manifest["transaction_id"])
+        and _hex64(manifest["payload_hash"])
+        and _hex64(manifest["digest"])
+        and type(manifest["outputs"]) is dict
+        and type(manifest["snapshot"]) is dict
+        and type(manifest["receipts"]) is list,
+        "invalid_authority_schema",
+    )
+    for key, output in manifest["outputs"].items():
+        require(
+            type(key) is str
+            and bool(key)
+            and type(output) is dict
+            and set(output) == _OUTPUT_FIELDS
+            and type(output["context"]) is str
+            and bool(output["context"])
+            and type(output["valid"]) is bool,
+            "invalid_authority_schema",
+        )
 
 
 def _valid_holder(holder: Any) -> None:
@@ -540,12 +624,17 @@ class Authority:
                     (self.namespace, encode(initial, self.limits)),
                 )
             suffix = " FOR UPDATE" if self.postgres and write else ""
+            # A document over the limit is refused without fetching it.
+            size = self._size_sql
             row = conn.execute(
-                f"SELECT document FROM smplcache_control WHERE namespace = {self.marker}{suffix}",
+                f"SELECT CASE WHEN {size} <= {int(self.limits.max_bytes)} THEN document END,"
+                f" {size} FROM smplcache_control WHERE namespace = {self.marker}{suffix}",
                 (self.namespace,),
             ).fetchone()
             if row is None:
                 raise ControlDocumentError("authority_uninitialized")
+            if row[0] is None:
+                raise ControlDocumentError("state_bytes_limit")
             if self.postgres:
                 # A competing transaction may have held the row lock. Lease
                 # validation must use server time AFTER that wait, not before it.
@@ -601,6 +690,10 @@ class Authority:
                 and type(doc["history"]) is list,
                 "invalid_authority_schema",
             )
+            # Lengths and the pinned codec, exactly as a constructed Identity.
+            Identity(**identity)
+            for receipt in doc["history"]:
+                _valid_receipt(receipt)
             if "holder" in doc:
                 _valid_holder(doc["holder"])
             for field in ("fence", "expires", "generation", "policy_epoch", "updated"):
@@ -614,9 +707,9 @@ class Authority:
             )
             if doc["manifest"] is not None:
                 manifest = doc["manifest"]
+                _valid_manifest(manifest)
                 require(
-                    type(manifest) is dict
-                    and manifest.get("generation") == doc["generation"]
+                    manifest["generation"] == doc["generation"]
                     and manifest.get("identity") == digest(doc["identity"]),
                     "foreign_generation",
                 )
@@ -861,27 +954,73 @@ class Authority:
             self.last_committed = doc
             return {"duplicate": False, **receipt}
 
-    def _raw_document(self) -> bytes | None:
-        """The stored document bytes, undecoded; ``None`` if there is no row."""
-        # SQLite stores any value in a TEXT column: a BLOB, or text that is
-        # not UTF-8, cannot be fetched as ``str``. Its driver's decode error
-        # also quotes the stored text, so the bytes are read as a BLOB.
-        column = "document" if self.postgres else "CAST(document AS BLOB)"
+    @property
+    def _size_sql(self) -> str:
+        """The stored document's size in bytes, computed by the server."""
+        return (
+            "octet_length(document)"
+            if self.postgres
+            else "length(CAST(document AS BLOB))"
+        )
+
+    def _raw_document(self) -> tuple[str, int, bytes | None] | None:
+        """``(sha256, length, bytes)`` of the stored document, undecoded.
+
+        ``None`` if there is no row. The bytes are ``None`` when the document
+        is over ``INCIDENT_DOCUMENT_CAP * Limits.max_bytes``: it is then hashed
+        by the server (PostgreSQL) or in bounded chunks (SQLite), and never
+        materialized here.
+        """
+        cap = INCIDENT_DOCUMENT_CAP * self.limits.max_bytes
+        where = f"FROM smplcache_control WHERE namespace = {self.marker}"
         with self._connection(write=False) as conn:
             conn.execute("BEGIN")
             try:
+                if self.postgres:
+                    # The bytes a UTF-8 client receives, hashed in place.
+                    utf8 = "convert_to(document, 'UTF8')"
+                    row = conn.execute(
+                        f"SELECT encode(sha256({utf8}), 'hex'), octet_length({utf8}),"
+                        f" CASE WHEN octet_length({utf8}) <= %s THEN document END {where}",
+                        (cap, self.namespace),
+                    ).fetchone()
+                    if row is None:
+                        return None
+                    raw = row[2]
+                    return (
+                        str(row[0]),
+                        int(row[1]),
+                        None if raw is None else raw.encode("utf-8", "surrogateescape"),
+                    )
+                # SQLite stores any value in a TEXT column: a BLOB, or text
+                # that is not UTF-8, cannot be fetched as ``str``. Its driver's
+                # decode error also quotes the stored text, so the bytes are
+                # read as a BLOB.
                 row = conn.execute(
-                    f"SELECT {column} FROM smplcache_control WHERE namespace = {self.marker}",
-                    (self.namespace,),
+                    f"SELECT length(CAST(document AS BLOB)) {where}", (self.namespace,)
                 ).fetchone()
+                if row is None or row[0] is None:
+                    return None
+                length = int(row[0])
+                if length <= cap:
+                    blob = conn.execute(
+                        f"SELECT CAST(document AS BLOB) {where}", (self.namespace,)
+                    ).fetchone()[0]
+                    data = bytes(blob)
+                    return hashlib.sha256(data).hexdigest(), len(data), data
+                hasher, chunk = hashlib.sha256(), min(INCIDENT_HASH_CHUNK, cap)
+                for start in range(1, length + 1, chunk):
+                    hasher.update(
+                        bytes(
+                            conn.execute(
+                                f"SELECT substr(CAST(document AS BLOB), ?, ?) {where}",
+                                (start, chunk, self.namespace),
+                            ).fetchone()[0]
+                        )
+                    )
+                return hasher.hexdigest(), length, None
             finally:
                 conn.rollback()
-        if row is None or row[0] is None:
-            return None
-        raw = row[0]
-        return (
-            raw.encode("utf-8", "surrogateescape") if type(raw) is str else bytes(raw)
-        )
 
     def incident(self) -> dict[str, Any]:
         """Bounded diagnostics without SQL results, credentials or tenant claims.
@@ -901,6 +1040,10 @@ class Authority:
             # A replica, a failover, a non-durable server: the document may be
             # fine, so this is a refusal to report, not an unreadable document.
             raise
+        except (KeyError, TypeError, IndexError, ValueError) as exc:
+            # A backstop: interpreting a document that decoded but that the
+            # schema check let through. It is reported as unreadable.
+            error = type(exc).__name__
         except Exception as exc:
             error, fault = type(exc).__name__, exc
         else:
@@ -923,7 +1066,8 @@ class Authority:
             }
         # Outside the handlers, so a failure here (an unreachable authority)
         # does not carry the first exception and its message as context.
-        raw = self._raw_document()
+        stored = self._raw_document()
+        raw = None if stored is None else stored[2]
         if fault is not None and self._document_parses(raw):
             # The stored document is sound: the driver failed for another
             # reason (a timeout, a lost connection), which is not corruption.
@@ -933,13 +1077,15 @@ class Authority:
             "namespace_digest": digest(self.namespace),
             "status": "unreadable",
             "error": error,
-            "document_sha256": None if raw is None else hashlib.sha256(raw).hexdigest(),
-            "document_bytes": None if raw is None else len(raw),
+            "document_sha256": None if stored is None else stored[0],
+            "document_bytes": None if stored is None else stored[1],
+            "oversized": stored is not None and raw is None,
             "limits": asdict(self.limits),
         }
 
     def _document_parses(self, raw: bytes | None) -> bool:
         if raw is None:
+            # Absent, or too large to be a valid document at all.
             return False
         try:
             self._parse_document(raw.decode("utf-8"))

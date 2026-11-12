@@ -276,7 +276,6 @@ def test_unobserved_write_refuses_the_whole_table_snapshot_provider():
 def test_write_to_another_table_keeps_this_one_certified():
     sub = _regional()
     sub.conn.execute("CREATE TABLE log(id INTEGER, note TEXT)")
-    sub._sync_observed_changes()  # the table is part of the starting state
     by_region = QueryShape(
         relation="amounts", agg_fn="sum", agg_col="amount", group_cols=("region",)
     )
@@ -297,20 +296,6 @@ def test_write_to_another_table_keeps_this_one_certified():
     assert sub.query_group_state(by_region) == {1: (Decimal(15), 2, 2)}
     with pytest.raises(SourceTypeRefused) as caught:
         sub.query_group_state(parse_join_sql(JOIN_SQL).shape)
-    assert caught.value.reason == REASON
-
-
-def test_unfingerprinted_table_is_refused_when_rows_changed_somewhere():
-    sub = _regional()
-    # An adapter write drops the fingerprint; with no cold read since, the
-    # table cannot be shown unchanged, so the unobserved write refuses it.
-    sub.apply_write_event(
-        WriteEvent("amounts", new={"id": 2, "region": 1, "amount": 5}), pk_col="id"
-    )
-    sub.conn.execute("UPDATE amounts SET amount = '7' WHERE id = 2")
-    sub.conn.commit()
-    with pytest.raises(SourceTypeRefused) as caught:
-        sub.query_group_state(SUM)
     assert caught.value.reason == REASON
 
 
@@ -368,14 +353,39 @@ def test_external_plain_text_extremum_is_still_certified():
     assert cache.values == {"extremum": "pear"}
 
 
-def test_adapter_seeded_numeric_text_keeps_its_decimal_reading():
-    # Decimals arrive as text from CDC; the adapter observed these values.
-    sub = ColdRebuildSubstrate()
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+def test_adapter_seeded_numeric_text_extremum_is_refused(backend):
+    # The column is TEXT in the substrate, where MAX('9', '10') is '9'; the
+    # fold would read the values as numbers and answer 10.
+    if backend == "duckdb" and not HAS_DUCKDB:
+        pytest.skip("duckdb not installed")
+    sub = ColdRebuildSubstrate(backend=backend)
     sub.create_and_seed_table(
         "amounts", [{"id": 1, "amount": "9"}, {"id": 2, "amount": "10"}]
     )
+    assert sub.conn.execute("SELECT MAX(amount) FROM amounts").fetchone()[0] == "9"
+    for shape in (MIN, MAX):
+        cache = SortedMultisetExtremumCache(shape)
+        with pytest.raises(SourceTypeRefused) as caught:
+            sub.rebuild_extremum_cache(cache)
+        assert caught.value.reason == "invalid_evidence_type"
+        assert cache.values == {} and cache.is_invalidated
+
+
+def test_adapter_seeded_decimal_and_plain_text_extrema_are_still_certified():
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table(
+        "amounts",
+        [
+            {"id": 1, "amount": Decimal("9"), "name": "pear"},
+            {"id": 2, "amount": Decimal("10.5"), "name": "apple"},
+        ],
+    )
     cache = sub.rebuild_extremum_cache(SortedMultisetExtremumCache(MAX))
-    assert cache.values == {"extremum": Decimal(10)}
+    assert cache.values == {"extremum": Decimal("10.5")}
+    by_name = QueryShape(relation="amounts", agg_fn="min", agg_col="name")
+    cache = sub.rebuild_extremum_cache(SortedMultisetExtremumCache(by_name))
+    assert cache.values == {"extremum": "apple"}
 
 
 def test_snapshot_provider_names_a_float_refusal_for_a_decimal_table():
@@ -396,3 +406,395 @@ def test_duckdb_fingerprint_covers_every_column_of_a_table_with_a_column_a():
     with pytest.raises(SourceTypeRefused) as caught:
         sub.query_group_state(SUM)
     assert caught.value.reason == REASON
+
+
+# --- Review round on PR #55 ------------------------------------------------
+
+
+def _write_before_snapshot(sub, statement):
+    """Run ``statement`` behind the adapter just before the next read snapshot.
+
+    This is the window between an up-front check and the snapshot the rows are
+    read in: a check made before it does not cover the rows read after it.
+    """
+    fired = []
+
+    def racing(real):
+        def snapshot(**kwargs):
+            if not fired:
+                fired.append(True)
+                sub.conn.execute(statement)
+                sub.conn.commit()
+            return real(**kwargs)
+
+        return snapshot
+
+    for name in ("consistent_snapshot", "_read_snapshot"):
+        if hasattr(sub, name):
+            setattr(sub, name, racing(getattr(sub, name)))
+    return fired
+
+
+def test_snapshot_provider_checks_inside_its_snapshot():
+    sub = _regional()
+    provider = sub.oracle_tables_provider(["amounts"])
+    fired = _write_before_snapshot(sub, "INSERT INTO amounts VALUES (2, 1.0, '20')")
+    with pytest.raises(SourceTypeRefused) as caught:
+        provider()
+    assert fired and caught.value.reason == REASON
+
+
+def test_join_manager_checks_inside_its_snapshot():
+    sub = _regional()
+    manager = JoinCacheManager(parse_join_sql(JOIN_SQL).shape)
+    fired = _write_before_snapshot(sub, "INSERT INTO amounts VALUES (2, 1.0, '20')")
+    with pytest.raises(SourceTypeRefused) as caught:
+        sub.rebuild_join_manager(manager)
+    assert fired and caught.value.reason == REASON
+    assert manager.cache.values == {}
+
+
+def test_untyped_fetch_refuses_a_table_written_behind_the_adapter():
+    sub = _coerced()
+    with pytest.raises(SourceTypeRefused) as caught:
+        sub.fetch_table_rows("amounts")
+    assert caught.value.reason == REASON
+    assert sub.fetch_table_rows("regions") == [{"id": 1, "name": "north"}]
+
+
+def test_pool_rebuild_refuses_only_the_shapes_reading_the_written_table():
+    from smplcache import SharedJoinAuxPool
+
+    sub = _regional()
+    sub.create_and_seed_table("zones", [{"id": 1, "name": "z"}])
+    tainted = parse_join_sql(JOIN_SQL, name="a").shape
+    clean = parse_join_sql(
+        "SELECT z.name, COUNT(*) FROM regions r JOIN zones z ON r.id = z.id "
+        "GROUP BY z.name",
+        name="b",
+    ).shape
+    pool = SharedJoinAuxPool(
+        [tainted, clean],
+        tables={
+            rel: sub.fetch_table_rows(rel) for rel in ("amounts", "regions", "zones")
+        },
+    )
+    sub.conn.execute("INSERT INTO amounts VALUES (2, 1.0, '20')")
+    sub.conn.commit()
+    with pytest.raises(SourceTypeRefused):
+        sub.rebuild_shared_join_pool(pool)
+    assert pool.caches["a"].values == {} and "a" in pool.invalidated_queries
+    assert pool.caches["a"].uncacheable_reason == REASON
+    assert pool.caches["b"].values == {"z": 1}
+    assert "b" not in pool.invalidated_queries
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+def test_scope_holds_through_the_normal_cdc_loop(backend):
+    if backend == "duckdb" and not HAS_DUCKDB:
+        pytest.skip("duckdb not installed")
+    sub = ColdRebuildSubstrate(backend=backend)
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": 10}])
+    sub.create_and_seed_table("logs", [{"id": 1, "n": 1}])
+    # No cold read between the adapter's write and the write behind it.
+    sub.apply_write_event(
+        WriteEvent("amounts", new={"id": 2, "amount": 5}), pk_col="id"
+    )
+    sub.conn.execute("INSERT INTO logs VALUES (2, 2)")
+    sub.conn.commit()
+    assert sub.query_group_state(SUM) == {(): (Decimal(15), 2, 2)}
+    with pytest.raises(SourceTypeRefused) as caught:
+        sub.query_group_state(QueryShape(relation="logs", agg_fn="sum", agg_col="n"))
+    assert caught.value.reason == REASON
+    # The written table stays refused through later adapter writes to it.
+    sub.apply_write_event(WriteEvent("logs", new={"id": 3, "n": 3}), pk_col="id")
+    sub.apply_write_event(
+        WriteEvent("logs", old={"id": 2, "n": 2}, new={"id": 2, "n": 9}), pk_col="id"
+    )
+    sub.apply_write_event(WriteEvent("logs", old={"id": 2, "n": 9}), pk_col="id")
+    with pytest.raises(SourceTypeRefused):
+        sub.query_group_state(QueryShape(relation="logs", agg_fn="sum", agg_col="n"))
+    assert sub.query_group_state(SUM) == {(): (Decimal(15), 2, 2)}
+
+
+class _RacingConnection:
+    """A connection whose next commit is followed at once by a foreign write."""
+
+    def __init__(self, conn, foreign_write):
+        self._conn, self._foreign_write, self.armed = conn, foreign_write, False
+
+    def _committed(self):
+        if self.armed:
+            self.armed = False
+            self._foreign_write()
+
+    def commit(self):
+        self._conn.commit()
+        self._committed()
+
+    def execute(self, sql, *args):
+        result = self._conn.execute(sql, *args)
+        if sql == "COMMIT":
+            self._committed()
+        return result
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+@pytest.mark.parametrize("seed", [False, True])
+def test_sqlite_write_committing_inside_an_adapter_write_is_not_absorbed(
+    tmp_path, seed
+):
+    path = str(tmp_path / "x.db")
+    other = sqlite3.connect(path)
+
+    def foreign_write():
+        other.execute("INSERT INTO amounts VALUES (99, 0.1)")
+        other.commit()
+
+    conn = _RacingConnection(sqlite3.connect(path), foreign_write)
+    sub = ColdRebuildSubstrate(connection=conn)
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
+    conn.armed = True
+    if seed:
+        sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
+    else:
+        sub.apply_write_event(
+            WriteEvent("amounts", new={"id": 2, "amount": Decimal("0.2")}),
+            pk_col="id",
+        )
+    assert not conn.armed
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(SUM)
+    other.close()
+
+
+@duckdb_only
+@pytest.mark.parametrize("seed", [False, True])
+def test_duckdb_write_committing_inside_an_adapter_write_is_not_absorbed(seed):
+    import duckdb
+
+    real = duckdb.connect(":memory:")
+    other = real.cursor()
+
+    def foreign_write():
+        other.execute("INSERT INTO amounts VALUES (99, 0.1::DOUBLE)")
+
+    conn = _RacingConnection(real, foreign_write)
+    sub = ColdRebuildSubstrate(connection=conn, backend="duckdb")
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
+    conn.armed = True
+    if seed:
+        sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
+    else:
+        sub.apply_write_event(
+            WriteEvent("amounts", new={"id": 2, "amount": Decimal("0.2")}),
+            pk_col="id",
+        )
+    assert not conn.armed
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(SUM)
+
+
+def test_sqlite_unrelated_schema_changes_do_not_refuse_any_table():
+    sub = _regional()
+    sub.conn.execute("CREATE INDEX amounts_region ON amounts(region)")
+    sub.conn.execute("CREATE TABLE elsewhere(id INTEGER)")
+    sub.conn.execute("INSERT INTO elsewhere VALUES (1)")
+    sub.conn.commit()
+    by_region = QueryShape(
+        relation="amounts", agg_fn="sum", agg_col="amount", group_cols=("region",)
+    )
+    assert sub.query_group_state(by_region) == {1: (Decimal(10), 1, 1)}
+    assert sub.query_group_state(parse_join_sql(JOIN_SQL).shape) == {
+        "north": (Decimal(10), 1, 1)
+    }
+    assert sub._unverified_tables == set()
+
+
+def test_sqlite_column_definition_changed_behind_the_adapter_is_refused():
+    sub = _regional()
+    sub.conn.execute("ALTER TABLE amounts ADD COLUMN extra REAL")
+    sub.conn.commit()
+    with pytest.raises(SourceTypeRefused):
+        sub.query_group_state(SUM)
+    assert sub._unverified_tables == {"amounts"}
+
+
+def _count_scans(sub):
+    scans = []
+    real = sub._scan_fingerprint
+
+    def scan(rel):
+        scans.append(rel)
+        return real(rel)
+
+    sub._scan_fingerprint = scan
+    return scans
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+def test_adapter_writes_never_rescan_a_table(backend):
+    if backend == "duckdb" and not HAS_DUCKDB:
+        pytest.skip("duckdb not installed")
+    sub = ColdRebuildSubstrate(backend=backend)
+    sub.create_and_seed_table(
+        "amounts", [{"id": i, "amount": Decimal(i)} for i in range(1, 6)]
+    )
+    sub.create_and_seed_table("other", [{"id": 1, "n": 1}])
+    scans = _count_scans(sub)
+    for i in range(6, 16):
+        sub.apply_write_event(
+            WriteEvent("amounts", new={"id": i, "amount": Decimal(i)}), pk_col="id"
+        )
+    for i in range(1, 6):
+        sub.apply_write_event(
+            WriteEvent(
+                "amounts",
+                old={"id": i, "amount": Decimal(i)},
+                new={"id": i, "amount": Decimal("0.5")},
+            ),
+            pk_col="id",
+        )
+    for i in range(6, 11):
+        sub.apply_write_event(
+            WriteEvent("amounts", old={"id": i, "amount": Decimal(i)}), pk_col="id"
+        )
+    assert scans == []
+    assert sub.query_group_state(SUM) == {(): (Decimal("67.5"), 10, 10)}
+    # A cold read compares only the table it reads: none on SQLite when its
+    # change counters did not move, exactly one on DuckDB.
+    assert scans == ([] if backend == "sqlite" else ["amounts"])
+    # The maintained fingerprint is exactly what a scan finds.
+    assert sub._table_fingerprints["amounts"] == sub._scan_fingerprint("amounts")
+    assert sub._unverified_tables == set()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+def test_a_join_read_compares_each_of_its_tables_once(backend):
+    if backend == "duckdb" and not HAS_DUCKDB:
+        pytest.skip("duckdb not installed")
+    sub = ColdRebuildSubstrate(backend=backend)
+    sub.create_and_seed_table(
+        "amounts",
+        [{"id": 1, "region": 1, "amount": 10}],
+        columns=("id", "region", "amount"),
+    )
+    sub.create_and_seed_table("regions", [{"id": 1, "name": "north"}])
+    sub.create_and_seed_table("other", [{"id": 1, "n": 1}])
+    sub.conn.execute("INSERT INTO other VALUES (2, 2)")  # moves SQLite's counters
+    if backend == "sqlite":
+        sub.conn.commit()
+    scans = _count_scans(sub)
+    shape = parse_join_sql(JOIN_SQL).shape
+    assert sub.query_group_state(shape) == {"north": (Decimal(10), 1, 1)}
+    assert sorted(scans) == ["amounts", "regions"]
+    del scans[:]
+    manager = JoinCacheManager(shape)
+    sub.rebuild_join_manager(manager)
+    assert manager.cache.values == {"north": Decimal(10)}
+    # SQLite already compared both tables against the moved counters.
+    assert sorted(scans) == ([] if backend == "sqlite" else ["amounts", "regions"])
+
+
+def test_truncate_and_table_ddl_keep_the_fingerprint_current():
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
+    sub.apply_write_event(
+        WriteEvent("amounts", new={"id": 2, "amount": Decimal(1), "note": "x"}),
+        pk_col="id",
+    )
+    assert sub._table_fingerprints["amounts"] == sub._scan_fingerprint("amounts")
+    sub.apply_write_event(
+        WriteEvent("amounts", explicit_operation="TRUNCATE"), pk_col="id"
+    )
+    assert sub._table_fingerprints["amounts"] == sub._scan_fingerprint("amounts")
+    sub.apply_write_event(
+        WriteEvent("amounts", new={"id": 3, "amount": Decimal(2)}), pk_col="id"
+    )
+    assert sub.query_group_state(SUM) == {(): (Decimal(2), 1, 1)}
+    assert sub._unverified_tables == set()
+
+
+def test_failed_adapter_write_rolls_the_fingerprint_back():
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
+    sub.conn.execute("CREATE UNIQUE INDEX one_id ON amounts(id)")
+    sub.conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        sub.apply_write_event(
+            WriteEvent("amounts", new={"id": 1, "amount": Decimal(1)}), pk_col="id"
+        )
+    assert sub.query_group_state(SUM) == {(): (Decimal("0.5"), 1, 1)}
+    assert sub._unverified_tables == set()
+
+
+def test_sqlite_without_returning_rescans_and_still_detects(monkeypatch):
+    import smplcache.substrate as substrate
+
+    monkeypatch.setattr(substrate.sqlite3, "sqlite_version_info", (3, 31, 0))
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
+    sub.apply_write_event(
+        WriteEvent("amounts", new={"id": 2, "amount": Decimal("0.2")}), pk_col="id"
+    )
+    sub.apply_write_event(
+        WriteEvent(
+            "amounts",
+            old={"id": 2, "amount": Decimal("0.2")},
+            new={"id": 2, "amount": Decimal("0.3")},
+        ),
+        pk_col="id",
+    )
+    assert sub.query_group_state(SUM) == {(): (Decimal("0.8"), 2, 2)}
+    sub.conn.execute("INSERT INTO amounts VALUES (3, 0.1)")
+    sub.conn.commit()
+    sub.apply_write_event(
+        WriteEvent("amounts", new={"id": 4, "amount": Decimal(1)}), pk_col="id"
+    )
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(SUM)
+
+
+def test_sqlite_same_rows_under_a_different_column_affinity_are_refused():
+    sub = _regional()
+    sub.conn.execute("ALTER TABLE amounts RENAME TO old")
+    sub.conn.execute("CREATE TABLE amounts(id INTEGER, region INTEGER, amount NUMERIC)")
+    sub.conn.execute("INSERT INTO amounts SELECT * FROM old")
+    sub.conn.commit()
+    assert sub.conn.execute("SELECT * FROM amounts").fetchall() == [(1, 1, 10)]
+    with pytest.raises(SourceTypeRefused) as caught:
+        sub.query_group_state(SUM)
+    assert caught.value.reason == REASON
+
+
+class _FailingCommit:
+    """A connection whose next explicit COMMIT fails."""
+
+    def __init__(self, conn):
+        self._conn, self.armed = conn, False
+
+    def execute(self, sql, *args):
+        if sql == "COMMIT" and self.armed:
+            self.armed = False
+            raise sqlite3.OperationalError("disk I/O error")
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_write_that_fails_to_commit_leaves_the_fingerprint_unmoved():
+    conn = _FailingCommit(sqlite3.connect(":memory:"))
+    sub = ColdRebuildSubstrate(connection=conn)
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
+    before = sub._table_fingerprints["amounts"]
+    conn.armed = True
+    with pytest.raises(sqlite3.OperationalError):
+        sub.apply_write_event(
+            WriteEvent("amounts", new={"id": 2, "amount": Decimal(1)}), pk_col="id"
+        )
+    assert sub._table_fingerprints["amounts"] == before
+    assert sub.query_group_state(SUM) == {(): (Decimal("0.5"), 1, 1)}
+    assert sub._unverified_tables == set()

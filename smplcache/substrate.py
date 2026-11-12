@@ -115,13 +115,15 @@ _FLOAT_SUM_REFUSED = "smplcache:float_not_exact"
 _TEXT_SUM_REFUSED = "smplcache:invalid_evidence_type"
 
 
-def _refuse_numeric_text(value: Any) -> None:
-    """Refuse numeric text as a MIN/MAX value of a table the adapter did not seed.
+_FINGERPRINT_MODULUS = 1 << 128
 
-    The exact fold reads ``'10'`` as the number 10 (decimals arrive as text
-    from CDC), but SQL compares the text column's values as text, where
-    ``'9' > '10'``. Without adapter-observed provenance the two answers
-    differ, so neither is certified.
+
+def _refuse_numeric_text(value: Any) -> None:
+    """Refuse numeric text as a cold MIN/MAX value outside a decimal column.
+
+    The exact fold reads ``'10'`` as the number 10, but SQL compares a text
+    column's values as text, where ``'9' > '10'``. The two answers differ, so
+    neither is certified.
     """
     if isinstance(value, str) and isinstance(_comparable_extremum_val(value), Decimal):
         raise SourceTypeRefused(
@@ -250,31 +252,36 @@ class ColdRebuildSubstrate:
         # Exactness is certified only for writes the adapter observed: its
         # per-column source kinds are the provenance, not SQLite's storage
         # affinity (which turns "2" into 2 and a verified 0.1 into REAL).
-        # The adapter owns the substrate's writes. On SQLite a write it did
-        # not make is detected, on this connection through ``total_changes``
-        # and from any other connection through ``PRAGMA data_version``, and
-        # revokes exact-decimal SUM eligibility everywhere, for good: the lost
-        # source types cannot be recovered, only refused. DDL behind the
-        # adapter (``PRAGMA schema_version``) is detected the same way.
-        # DuckDB has no such counter, so there the audit compares a content
-        # fingerprint of every known table (row count, hash sum, hash xor and
-        # the table's catalog identity): inserts, deletes, in-place updates
-        # and table swaps are all caught.
-        self._observed_changes: int = 0
-        self._observed_data_version: int | None = None
-        self._observed_schema_version: int | None = None
-        # The content fingerprint of each known table as the adapter last
-        # observed it. On DuckDB it is the detector and always current. On
-        # SQLite it only scopes a detected write to the tables it changed: it
-        # is dropped by an adapter write and taken again by the next cold
-        # read, and a table without one is treated as changed.
-        self._table_fingerprints: dict[str, Any] = {}
-        # Tables changed by a write the adapter did not make. The stored
-        # values no longer prove their source types (INTEGER affinity turns
-        # ``1.0`` and ``'20'`` into integers, DECIMAL casts a DOUBLE), so no
-        # cold answer that reads a column of such a table is certified.
-        # Sticky until the table is reseeded.
+        # The adapter owns the substrate's writes, and keeps a content
+        # fingerprint of every table it writes: the row count and an
+        # order-independent sum (and xor) of row hashes, with the table's
+        # definition. Each adapter write moves the fingerprint by exactly the
+        # rows it stored, inside the write's own transaction, so it is always
+        # what the table must hold if only the adapter wrote it.
+        #
+        # A cold read recomputes the fingerprint of the tables it reads, once
+        # per operation and inside the read snapshot. A table that differs was
+        # written behind the adapter: its stored values no longer prove their
+        # source types (INTEGER affinity turns ``1.0`` and ``'20'`` into
+        # integers, DECIMAL casts a DOUBLE, a REAL may sit among decimals), so
+        # no cold answer reading a column of it is certified until it is
+        # reseeded. Other tables are unaffected.
+        self._table_fingerprints: dict[str, tuple[Any, ...]] = {}
+        self._fingerprint_columns: dict[str, tuple[str, ...]] = {}
         self._unverified_tables: set[str] = set()
+        # SQLite can tell cheaply that nothing was written behind the adapter:
+        # ``total_changes`` (this connection), ``PRAGMA data_version`` (other
+        # connections) and ``PRAGMA schema_version`` (DDL), less the adapter's
+        # own share of the first and last. A table whose last comparison saw
+        # the same token is not rescanned. DuckDB has no such counters, so
+        # there every cold read compares the tables it reads.
+        self._own_changes: int = 0
+        self._own_schema_changes: int = 0
+        self._verified_tokens: dict[str, Any] = {}
+        self._snapshot_depth: int = 0
+        self._snapshot_checked: set[str] = set()
+        self._write_depth: int = 0
+        self._ddl_dirty: set[str] = set()
         self._table_untyped_null_cols: dict[str, set[str]] = {}
         self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
@@ -282,7 +289,6 @@ class ColdRebuildSubstrate:
         self._applied_event_ids: set[str] = set()
         self._current_batch_lsn: str | None = None
         self.cold_rebuild_count: int = 0
-        self._sync_observed_changes()
 
     def _data_version(self) -> int | None:
         if self.backend != "sqlite":
@@ -302,150 +308,228 @@ class ColdRebuildSubstrate:
             return None
         return int(row[0]) if row else None
 
-    def _sync_observed_changes(self) -> None:
-        """Record the adapter's own writes as observed.
-
-        Every caller audits first, so the counters never move past a write
-        the adapter did not make.
-        """
-        self._observed_changes = int(getattr(self.conn, "total_changes", 0) or 0)
-        self._observed_data_version = self._data_version()
-        self._observed_schema_version = self._schema_version()
-
-    def _adapter_ddl(self, sql: str) -> None:
-        """Run DDL the adapter owns without reporting it as an unobserved write."""
-        clean = self._schema_version() == self._observed_schema_version
-        self.conn.execute(sql)
-        if clean:
-            self._observed_schema_version = self._schema_version()
-
-    def _known_tables(self) -> set[str]:
+    def _change_token(self) -> Any:
+        """Changes when anything but the adapter wrote (SQLite); None elsewhere."""
+        if self.backend != "sqlite":
+            return None
+        changes = getattr(self.conn, "total_changes", None)
+        schema = self._schema_version()
         return (
-            set(self._table_columns)
-            | set(self._table_decimal_cols)
-            | set(self._table_col_types)
+            None if changes is None else int(changes) - self._own_changes,
+            self._data_version(),
+            None if schema is None else schema - self._own_schema_changes,
         )
 
-    def _fingerprint(self, rel: str) -> Any:
-        """A fingerprint of the table's definition and typed content, or None.
+    @staticmethod
+    def _row_hash(row: Sequence[Any]) -> int:
+        # repr keeps the storage class apart: 1, 1.0, '1' and b'1' differ.
+        return int.from_bytes(
+            hashlib.blake2b(repr(tuple(row)).encode(), digest_size=16).digest(), "big"
+        )
 
-        Order-independent, so it is the same for the same multiset of rows.
-        """
+    def _hash_sql(self, rel: str) -> str:
+        """DuckDB expression hashing one stored row of ``rel``."""
+        columns = ", ".join(_quote_ident(c) for c in self._fingerprint_columns[rel])
+        return f"hash({columns})"
+
+    def _table_definition(self, rel: str) -> tuple[Any, ...]:
+        q_table = _quote_ident(rel)
+        if self.backend == "duckdb":
+            rows = self.conn.execute(
+                "SELECT c.table_oid, c.column_name, c.data_type "
+                "FROM duckdb_columns() c WHERE c.table_name = ? "
+                "ORDER BY c.table_oid, c.column_index",
+                (q_table[1:-1],),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(f"PRAGMA table_info({q_table})").fetchall()
+        return tuple(tuple(row) for row in rows)
+
+    def _scan_fingerprint(self, rel: str) -> tuple[Any, ...] | None:
+        """The table's definition and content fingerprint as stored now."""
         q_table = _quote_ident(rel)
         try:
+            definition = self._table_definition(rel)
+            if not definition:
+                return None
             if self.backend == "duckdb":
-                identity = self.conn.execute(
-                    "SELECT t.table_oid, list(c.data_type ORDER BY c.column_index) "
-                    "FROM duckdb_tables() t JOIN duckdb_columns() c "
-                    "ON c.table_oid = t.table_oid "
-                    "WHERE t.table_name = ? GROUP BY t.table_oid",
-                    (q_table[1:-1],),
-                ).fetchall()
-                content = self.conn.execute(
-                    "SELECT count(*), sum(hash(__smpl_row)::HUGEINT), "
-                    f"bit_xor(hash(__smpl_row)) FROM {q_table} __smpl_row"
+                expr = self._hash_sql(rel)
+                count, total, mixed = self.conn.execute(
+                    f"SELECT count(*), sum({expr}::HUGEINT), bit_xor({expr}) "
+                    f"FROM {q_table}"
                 ).fetchone()
-                return (tuple(map(tuple, identity)), tuple(content))
-            definition = tuple(
-                tuple(row)
-                for row in self.conn.execute(f"PRAGMA table_info({q_table})").fetchall()
-            )
+                return (definition, int(count), int(total or 0), int(mixed or 0))
             count, total = 0, 0
-            # repr keeps the storage class apart: 1, 1.0, '1' and b'1' differ.
             for row in self.conn.execute(f"SELECT * FROM {q_table}"):
                 count += 1
-                total += int.from_bytes(
-                    hashlib.blake2b(repr(row).encode(), digest_size=16).digest(),
-                    "big",
-                )
-            return (definition, count, total % (1 << 128))
+                total += self._row_hash(row)
+            return (definition, count, total % _FINGERPRINT_MODULUS, 0)
         except Exception:
             return None
 
-    def _note_adapter_write(self, rel: str) -> None:
-        """The adapter changed ``rel``: its recorded fingerprint is stale."""
+    def _rebaseline(self, rel: str) -> None:
+        """Take ``rel``'s fingerprint from the table: its content is observed."""
+        try:
+            definition = self._table_definition(rel)
+        except Exception:
+            definition = ()
         if self.backend == "duckdb":
-            self._table_fingerprints[rel] = self._fingerprint(rel)
-        else:
+            self._fingerprint_columns[rel] = tuple(str(row[1]) for row in definition)
+        fingerprint = self._scan_fingerprint(rel)
+        self._ddl_dirty.discard(rel)
+        if fingerprint is None:
             self._table_fingerprints.pop(rel, None)
+            self._verified_tokens.pop(rel, None)
+            return
+        self._table_fingerprints[rel] = fingerprint
+        self._verified_tokens[rel] = self._change_token()
 
-    def _unobserved_write_tables(self) -> set[str] | None:
-        """Known tables a write behind the adapter may have changed, or None."""
-        known = self._known_tables()
-        if self.backend == "duckdb":
-            changed = {
-                rel
-                for rel in known
-                if rel not in self._unverified_tables
-                and (
-                    self._table_fingerprints.get(rel) is None
-                    or self._fingerprint(rel) != self._table_fingerprints[rel]
-                )
-            }
-            return changed or None
-        changes = getattr(self.conn, "total_changes", None)
-        if self.backend != "sqlite" or changes is None:
-            return None
-        if self._schema_version() != self._observed_schema_version:
-            # DDL behind the adapter: a table may have been swapped, or a
-            # trigger may now rewrite the adapter's own writes. Nothing the
-            # adapter recorded about any table still holds.
-            return known
-        if int(changes) == self._observed_changes and (
-            self._observed_data_version is None
-            or self._data_version() == self._observed_data_version
-        ):
-            return None
-        # Rows changed somewhere. Only a table whose content provably equals
-        # what the adapter last observed keeps its provenance.
-        return {
-            rel
-            for rel in known
-            if self._table_fingerprints.get(rel) is None
-            or self._fingerprint(rel) != self._table_fingerprints[rel]
-        }
+    def _move_fingerprint(
+        self, rel: str, removed: Iterable[int] = (), added: Iterable[int] = ()
+    ) -> None:
+        """Move ``rel``'s fingerprint by the row hashes the adapter stored."""
+        fingerprint = self._table_fingerprints.get(rel)
+        if fingerprint is None:
+            return
+        definition, count, total, mixed = fingerprint
+        for value in removed:
+            count, total, mixed = count - 1, total - int(value), mixed ^ int(value)
+        for value in added:
+            count, total, mixed = count + 1, total + int(value), mixed ^ int(value)
+        if self.backend != "duckdb":
+            total, mixed = total % _FINGERPRINT_MODULUS, 0
+        self._table_fingerprints[rel] = (definition, count, total, mixed)
+
+    def _taint_table(self, rel: str) -> None:
+        self._unverified_tables.add(rel)
+        dec_cols = self._table_decimal_cols.get(rel)
+        if not dec_cols:
+            return
+        self._table_float_cols.setdefault(rel, set()).update(dec_cols)
+        kinds = self._predicate_kinds.setdefault(rel, {})
+        for column in dec_cols:
+            kinds.setdefault(column, set()).add("float")
+        dec_cols.clear()
+
+    def _verify_table(self, rel: str) -> None:
+        """Compare ``rel`` with its fingerprint; a difference revokes the table."""
+        if rel not in self._table_fingerprints or rel in self._unverified_tables:
+            return
+        token = self._change_token()
+        if token is not None and self._verified_tokens.get(rel) == token:
+            return
+        if self._scan_fingerprint(rel) == self._table_fingerprints[rel]:
+            self._verified_tokens[rel] = token
+        else:
+            self._taint_table(rel)
 
     def _audit_unobserved_writes(self, reading: Iterable[str] = ()) -> None:
-        """Revoke exactness of the tables changed behind the adapter.
+        """Revoke the tables in ``reading`` that were written behind the adapter.
 
-        Their decimal columns become float-tainted (a REAL or DOUBLE may sit
-        among them) and the tables unverified (INTEGER affinity or a DECIMAL
-        cast may have rewritten a source value). ``reading`` names the tables
-        a cold read is about to scan: with nothing detected, their content is
-        what the adapter observed, so a missing fingerprint is taken now.
+        Called inside the read snapshot, so the comparison and the read see the
+        same rows; a table is compared at most once per snapshot.
         """
-        changed = self._unobserved_write_tables()
-        if changed is None:
-            if self.backend == "sqlite":
-                self._take_fingerprints(reading)
-            return
-        for rel in changed:
-            self._table_fingerprints.pop(rel, None)
-            self._unverified_tables.add(rel)
-            dec_cols = self._table_decimal_cols.get(rel)
-            if not dec_cols:
-                continue
-            self._table_float_cols.setdefault(rel, set()).update(dec_cols)
-            kinds = self._predicate_kinds.setdefault(rel, {})
-            for column in dec_cols:
-                kinds.setdefault(column, set()).add("float")
-            dec_cols.clear()
-        self._sync_observed_changes()
-
-    def _take_fingerprints(self, relations: Iterable[str]) -> None:
-        known = self._known_tables()
-        for raw in relations:
+        for raw in reading:
             rel = normalize_relation(raw)
-            if (
-                rel not in known
-                or rel in self._unverified_tables
-                or self._table_fingerprints.get(rel) is not None
-            ):
+            if self._snapshot_depth and rel in self._snapshot_checked:
                 continue
-            fingerprint = self._fingerprint(rel)
-            # Keep it only if nothing was written while it was computed.
-            if fingerprint is not None and self._unobserved_write_tables() is None:
-                self._table_fingerprints[rel] = fingerprint
+            self._verify_table(rel)
+            if self._snapshot_depth:
+                self._snapshot_checked.add(rel)
+
+    @contextlib.contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        """One adapter write: its rows and its fingerprint move together.
+
+        The transaction is taken before the first statement (``BEGIN
+        IMMEDIATE`` on SQLite), so no other connection writes between the
+        rows the adapter reads back and the rows it stores.
+        """
+        if self._write_depth:
+            yield
+            return
+        started = False
+        if self.backend == "sqlite":
+            if getattr(self.conn, "in_transaction", None) is False:
+                self.conn.execute("BEGIN IMMEDIATE")
+                started = True
+        elif self.backend == "duckdb" and not self._snapshot_depth:
+            try:
+                self.conn.execute("BEGIN TRANSACTION")
+                started = True
+            except Exception:
+                started = False  # the caller's transaction is already open
+        saved = (
+            dict(self._table_fingerprints),
+            dict(self._fingerprint_columns),
+            dict(self._verified_tokens),
+            self._own_changes,
+            self._own_schema_changes,
+        )
+        self._write_depth += 1
+        try:
+            yield
+            if started:
+                # Explicitly: ``commit()`` is a no-op on an autocommit connection.
+                self.conn.execute("COMMIT")
+            elif hasattr(self.conn, "commit"):
+                self.conn.commit()
+        except BaseException:
+            if started:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                (
+                    self._table_fingerprints,
+                    self._fingerprint_columns,
+                    self._verified_tokens,
+                    self._own_changes,
+                    self._own_schema_changes,
+                ) = saved
+            raise
+        finally:
+            self._write_depth -= 1
+            self._ddl_dirty.clear()
+
+    def _own_dml(
+        self, sql: str, params: Sequence[Any] = (), *, returning: bool = False
+    ) -> list[Any]:
+        """Run the adapter's own DML and count its rows as the adapter's.
+
+        Only the rows the statement itself changed are counted: a change made
+        by a trigger behind the adapter stays unattributed and is detected.
+        """
+        cursor = self.conn.execute(sql, params)
+        rows = list(cursor.fetchall()) if returning else []
+        if self.backend == "sqlite":
+            changed = len(rows) if returning else getattr(cursor, "rowcount", 0)
+            self._own_changes += max(int(changed or 0), 0)
+        return rows
+
+    def _own_ddl(self, sql: str) -> None:
+        """Run DDL the adapter owns without reporting it as a foreign write."""
+        if self.backend != "sqlite":
+            self.conn.execute(sql)
+            return
+        schema = self._schema_version()
+        changes = int(getattr(self.conn, "total_changes", 0) or 0)
+        self.conn.execute(sql)
+        after = self._schema_version()
+        if schema is not None and after is not None:
+            self._own_schema_changes += after - schema
+        self._own_changes += int(getattr(self.conn, "total_changes", 0) or 0) - changes
+
+    def _table_ddl(self, rel: str, sql: str) -> None:
+        """Adapter DDL on a fingerprinted table: compare first, re-take after."""
+        if rel in self._table_fingerprints and rel not in self._ddl_dirty:
+            self._verify_table(rel)
+            self._ddl_dirty.add(rel)
+        self._own_ddl(sql)
+
+    def _finish_table_ddl(self, rel: str) -> None:
+        if rel in self._ddl_dirty:
+            self._rebaseline(rel)
 
     def _require_verified_source(self, rel: str, columns: Iterable[str]) -> None:
         """Refuse to certify from columns of a table written behind the adapter."""
@@ -573,44 +657,66 @@ class ColdRebuildSubstrate:
 
     @contextlib.contextmanager
     def consistent_snapshot(self) -> Iterator[None]:
+        if self.backend == "duckdb" and self._snapshot_depth:
+            # Nesting is the caller's error on DuckDB, as it always was.
+            self.conn.execute("BEGIN TRANSACTION")
+        with self._read_snapshot(strict=True):
+            yield
+
+    @contextlib.contextmanager
+    def _read_snapshot(self, *, strict: bool = False) -> Iterator[None]:
+        """The snapshot one cold read runs in; nested uses join the outermost.
+
+        The audit of the tables read, the provenance checks and the reads all
+        happen inside it, so a write behind the adapter cannot land between a
+        check and the rows it covers.
+        """
+        if self._snapshot_depth:
+            self._snapshot_depth += 1
+            try:
+                yield
+            finally:
+                self._snapshot_depth -= 1
+            return
+        if self.backend not in ("sqlite", "duckdb"):
+            raise ValueError(f"Unsupported snapshot backend: {self.backend!r}")
+        we_started = False
         if self.backend == "sqlite":
-            in_tx = getattr(self.conn, "in_transaction", False)
-            we_started = False
-            if not in_tx:
+            if not getattr(self.conn, "in_transaction", False):
                 self.conn.execute("BEGIN DEFERRED")
                 we_started = True
+                # A deferred transaction takes its snapshot at the first read.
+                pinned = self.conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+                if pinned is not None:
+                    pinned.fetchall()
+        elif not self._write_depth:
             try:
-                yield
-                if we_started:
-                    self.conn.execute("COMMIT")
-            except BaseException:
-                if we_started:
-                    try:
-                        self.conn.execute("ROLLBACK")
-                    except Exception:
-                        pass
-                raise
-        elif self.backend == "duckdb":
-            we_started = False
-            self.conn.execute("BEGIN TRANSACTION")
-            we_started = True
-            try:
-                yield
-                if we_started:
-                    self.conn.execute("COMMIT")
-            except BaseException:
-                if we_started:
-                    try:
-                        self.conn.execute("ROLLBACK")
-                    except Exception:
-                        pass
-                raise
-        else:
-            raise ValueError(f"Unsupported snapshot backend: {self.backend!r}")
+                self.conn.execute("BEGIN TRANSACTION")
+                we_started = True
+            except Exception as error:
+                # A single read inside the caller's own transaction uses it.
+                if strict or "within a transaction" not in str(error):
+                    raise
+        self._snapshot_depth = 1
+        self._snapshot_checked = set()
+        try:
+            yield
+            if we_started:
+                self.conn.execute("COMMIT")
+        except BaseException:
+            if we_started:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            raise
+        finally:
+            self._snapshot_depth = 0
+            self._snapshot_checked = set()
 
     def _ensure_watermark_table(self) -> None:
         if not self._watermarks_initialized:
-            self._adapter_ddl(
+            self._own_ddl(
                 'CREATE TABLE IF NOT EXISTS "_smpl_watermarks" ('
                 '"stream_id" TEXT PRIMARY KEY, "watermark_lsn" TEXT)'
             )
@@ -628,7 +734,6 @@ class ColdRebuildSubstrate:
         return str(row[0])
 
     def set_watermark(self, lsn: str, stream_id: str = "default") -> None:
-        self._audit_unobserved_writes()
         self._write_watermark(lsn, stream_id)
 
     def _write_watermark(self, lsn: str, stream_id: str = "default") -> None:
@@ -640,17 +745,16 @@ class ColdRebuildSubstrate:
         if current is not None and is_lsn_at_or_below_watermark(lsn_str, current):
             return
         self._current_batch_lsn = None
-        self.conn.execute(
+        self._own_dml(
             'DELETE FROM "_smpl_watermarks" WHERE "stream_id" = ?',
             (str(stream_id),),
         )
-        self.conn.execute(
+        self._own_dml(
             'INSERT INTO "_smpl_watermarks" ("stream_id", "watermark_lsn") VALUES (?, ?)',
             (str(stream_id), lsn_str),
         )
         if hasattr(self.conn, "commit"):
             self.conn.commit()
-        self._sync_observed_changes()
 
     def close(self) -> None:
         if self._owns_conn and self.conn is not None:
@@ -729,7 +833,6 @@ class ColdRebuildSubstrate:
         columns: Sequence[str] | None = None,
         pk_col: str = "id",
     ) -> None:
-        self._audit_unobserved_writes()
         self._check_decimal_storage(rows)
         rel = normalize_relation(table_name)
         q_table = _quote_ident(rel)
@@ -805,22 +908,22 @@ class ColdRebuildSubstrate:
         self._unverified_tables.discard(rel)
         self._table_pk_cols[rel] = pk_col.lower()
 
-        self.conn.execute(f"DROP TABLE IF EXISTS {q_table}")
-        self.conn.execute(f"CREATE TABLE {q_table} ({', '.join(col_defs)})")
+        with self._write_transaction():
+            self._own_ddl(f"DROP TABLE IF EXISTS {q_table}")
+            self._own_ddl(f"CREATE TABLE {q_table} ({', '.join(col_defs)})")
 
-        if lower_rows:
-            placeholders = ", ".join(["?"] * len(col_order))
-            q_cols = ", ".join(_quote_ident(c) for c in col_order)
-            insert_sql = f"INSERT INTO {q_table} ({q_cols}) VALUES ({placeholders})"
-            batch = [
-                tuple(_db_bind_val(r.get(c)) for c in col_order) for r in lower_rows
-            ]
-            self.conn.executemany(insert_sql, batch)
-
-        if hasattr(self.conn, "commit"):
-            self.conn.commit()
-        self._table_fingerprints[rel] = self._fingerprint(rel)
-        self._sync_observed_changes()
+            if lower_rows:
+                placeholders = ", ".join(["?"] * len(col_order))
+                q_cols = ", ".join(_quote_ident(c) for c in col_order)
+                insert_sql = f"INSERT INTO {q_table} ({q_cols}) VALUES ({placeholders})"
+                batch = [
+                    tuple(_db_bind_val(r.get(c)) for c in col_order) for r in lower_rows
+                ]
+                self.conn.executemany(insert_sql, batch)
+                if self.backend == "sqlite":
+                    self._own_changes += len(batch)
+            # Inside the seeding transaction: exactly the rows just stored.
+            self._rebaseline(rel)
 
     def _ensure_table_columns(self, rel: str, cols: Iterable[str]) -> None:
         if rel not in self._table_columns:
@@ -833,8 +936,8 @@ class ColdRebuildSubstrate:
         for c_raw in cols:
             c = str(c_raw).lower()
             if c and c not in known_cols:
-                self._adapter_ddl(
-                    f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} TEXT"
+                self._table_ddl(
+                    rel, f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} TEXT"
                 )
                 known_cols.append(c)
                 untyped_null_cols.add(c)
@@ -842,7 +945,7 @@ class ColdRebuildSubstrate:
                 changed = True
         if changed:
             self._table_columns[rel] = tuple(known_cols)
-            self._note_adapter_write(rel)
+            self._finish_table_ddl(rel)
 
     def _promote_column_types_for_row(self, rel: str, row: Mapping[str, Any]) -> None:
         self._check_decimal_storage((row,))
@@ -876,8 +979,8 @@ class ColdRebuildSubstrate:
                     new_t = "BIGINT" if self.backend == "duckdb" else "INTEGER"
                 else:
                     new_t = "TEXT"
-                self.conn.execute(
-                    f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} {new_t}"
+                self._table_ddl(
+                    rel, f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} {new_t}"
                 )
                 known_cols.append(c)
                 self._table_columns[rel] = tuple(known_cols)
@@ -904,17 +1007,20 @@ class ColdRebuildSubstrate:
                 col_types[c] = new_t
                 if new_t != "TEXT":
                     if self.backend == "duckdb":
-                        self.conn.execute(
+                        self._table_ddl(
+                            rel,
                             f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
-                            f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})"
+                            f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})",
                         )
                     else:
                         try:
-                            self.conn.execute(
-                                f"ALTER TABLE {q_table} DROP COLUMN {_quote_ident(c)}"
+                            self._table_ddl(
+                                rel,
+                                f"ALTER TABLE {q_table} DROP COLUMN {_quote_ident(c)}",
                             )
-                            self.conn.execute(
-                                f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} {new_t}"
+                            self._table_ddl(
+                                rel,
+                                f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} {new_t}",
                             )
                         except Exception:
                             pass
@@ -924,9 +1030,10 @@ class ColdRebuildSubstrate:
                 if self.backend == "duckdb" and cur_t in ("BIGINT", "INTEGER", None):
                     new_t = "DECIMAL(38, 10)"
                     col_types[c] = new_t
-                    self.conn.execute(
+                    self._table_ddl(
+                        rel,
                         f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
-                        f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})"
+                        f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})",
                     )
             elif isinstance(v, float):
                 # A float revokes exact-decimal eligibility for good: stored
@@ -942,9 +1049,10 @@ class ColdRebuildSubstrate:
                 ):
                     new_t = "DOUBLE"
                     col_types[c] = new_t
-                    self.conn.execute(
+                    self._table_ddl(
+                        rel,
                         f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
-                        f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})"
+                        f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})",
                     )
             elif not isinstance(v, (bool, int, float, Decimal)):
                 cur_t = col_types.get(c)
@@ -952,9 +1060,10 @@ class ColdRebuildSubstrate:
                     dec_cols.discard(c)
                     col_types[c] = "TEXT"
                     if self.backend == "duckdb":
-                        self.conn.execute(
+                        self._table_ddl(
+                            rel,
                             f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
-                            f"TYPE TEXT USING CAST({_quote_ident(c)} AS TEXT)"
+                            f"TYPE TEXT USING CAST({_quote_ident(c)} AS TEXT)",
                         )
 
     def apply_write_event(
@@ -971,7 +1080,6 @@ class ColdRebuildSubstrate:
             else None
         )
         evt_id = str(event.event_id) if event.event_id else "unknown"
-        self._audit_unobserved_writes()
         is_known_evt_id = evt_id not in _NON_UNIQUE_DEFAULT_EVENT_IDS
 
         if evt_lsn is not None and (
@@ -1009,39 +1117,8 @@ class ColdRebuildSubstrate:
             elif old_row and new_row:
                 op = "UPDATE"
 
-        if op == "TRUNCATE":
-            self.conn.execute(f"DELETE FROM {q_table}")
-        elif op == "INSERT" and new_row:
-            self._promote_column_types_for_row(rel, new_row)
-            cols = sorted(new_row.keys())
-            q_cols = ", ".join(_quote_ident(c) for c in cols)
-            placeholders = ", ".join(["?"] * len(cols))
-            vals = tuple(_db_bind_val(new_row[c]) for c in cols)
-            self.conn.execute(
-                f"INSERT INTO {q_table} ({q_cols}) VALUES ({placeholders})", vals
-            )
-        elif op == "DELETE" and old_row:
-            if eff_pk in old_row:
-                self.conn.execute(
-                    f"DELETE FROM {q_table} WHERE {_quote_ident(eff_pk)} = ?",
-                    (_db_bind_val(old_row[eff_pk]),),
-                )
-        elif op == "UPDATE" and new_row:
-            pk_val = old_row.get(eff_pk, new_row.get(eff_pk))
-            if pk_val is not None:
-                self._promote_column_types_for_row(rel, new_row)
-                cols = sorted(new_row.keys())
-                set_clause = ", ".join(f"{_quote_ident(c)} = ?" for c in cols)
-                vals = tuple(_db_bind_val(new_row[c]) for c in cols) + (
-                    _db_bind_val(pk_val),
-                )
-                self.conn.execute(
-                    f"UPDATE {q_table} SET {set_clause} WHERE {_quote_ident(eff_pk)} = ?",
-                    vals,
-                )
-
-        if hasattr(self.conn, "commit"):
-            self.conn.commit()
+        with self._write_transaction():
+            self._apply_row_change(rel, op, eff_pk, old_row, new_row)
 
         if is_known_evt_id:
             self._applied_event_ids.add(evt_id)
@@ -1051,14 +1128,116 @@ class ColdRebuildSubstrate:
             and parse_postgres_lsn(evt_lsn) is not None
             and (stream_id is not None or self._watermarks_initialized)
         ):
-            self._sync_observed_changes()
             self._write_watermark(evt_lsn, eff_stream)
             self._current_batch_lsn = evt_lsn
-        if rel in self._known_tables():
-            self._note_adapter_write(rel)
-        self._sync_observed_changes()
+
+    def _apply_row_change(
+        self,
+        rel: str,
+        op: str,
+        eff_pk: str,
+        old_row: Mapping[str, Any],
+        new_row: Mapping[str, Any],
+    ) -> None:
+        """Store one row change and move the table's fingerprint by it."""
+        q_table = _quote_ident(rel)
+        q_pk = _quote_ident(eff_pk)
+        if rel not in self._table_fingerprints and rel not in self._unverified_tables:
+            # First adapter write to a table it did not seed: what the table
+            # holds now is the starting point for later comparisons.
+            self._rebaseline(rel)
+        tracked = rel in self._table_fingerprints
+        # Old SQLite has no RETURNING: compare, write, then re-take by a scan.
+        rescan = tracked and (
+            self.backend == "sqlite" and sqlite3.sqlite_version_info < (3, 35, 0)
+        )
+        if rescan:
+            self._verify_table(rel)
+        incremental = tracked and not rescan
+
+        def stored(sql: str, params: Sequence[Any]) -> list[int]:
+            """Run a row statement; the hashes of the rows it returns."""
+            if not incremental:
+                self._own_dml(sql, params)
+                return []
+            if self.backend == "duckdb":
+                rows = self._own_dml(
+                    f"{sql} RETURNING {self._hash_sql(rel)}", params, returning=True
+                )
+                return [int(row[0]) for row in rows]
+            rows = self._own_dml(f"{sql} RETURNING *", params, returning=True)
+            return [self._row_hash(row) for row in rows]
+
+        if op == "TRUNCATE":
+            self._own_dml(f"DELETE FROM {q_table}")
+            if tracked:
+                definition = self._table_fingerprints[rel][0]
+                self._table_fingerprints[rel] = (definition, 0, 0, 0)
+        elif op == "INSERT" and new_row:
+            self._promote_column_types_for_row(rel, new_row)
+            self._finish_table_ddl(rel)
+            cols = sorted(new_row.keys())
+            q_cols = ", ".join(_quote_ident(c) for c in cols)
+            placeholders = ", ".join(["?"] * len(cols))
+            vals = tuple(_db_bind_val(new_row[c]) for c in cols)
+            added = stored(
+                f"INSERT INTO {q_table} ({q_cols}) VALUES ({placeholders})", vals
+            )
+            self._move_fingerprint(rel, added=added)
+        elif op == "DELETE" and old_row:
+            if eff_pk in old_row:
+                deleted = stored(
+                    f"DELETE FROM {q_table} WHERE {q_pk} = ?",
+                    (_db_bind_val(old_row[eff_pk]),),
+                )
+                self._move_fingerprint(rel, removed=deleted)
+        elif op == "UPDATE" and new_row:
+            pk_val = old_row.get(eff_pk, new_row.get(eff_pk))
+            if pk_val is not None:
+                self._promote_column_types_for_row(rel, new_row)
+                self._finish_table_ddl(rel)
+                cols = sorted(new_row.keys())
+                set_clause = ", ".join(f"{_quote_ident(c)} = ?" for c in cols)
+                vals = tuple(_db_bind_val(new_row[c]) for c in cols) + (
+                    _db_bind_val(pk_val),
+                )
+                removed: list[int] = []
+                if incremental:
+                    # The rows as stored before the update, in this transaction.
+                    select = self._hash_sql(rel) if self.backend == "duckdb" else "*"
+                    before = self.conn.execute(
+                        f"SELECT {select} FROM {q_table} WHERE {q_pk} = ?",
+                        (_db_bind_val(pk_val),),
+                    ).fetchall()
+                    removed = [
+                        (
+                            int(row[0])
+                            if self.backend == "duckdb"
+                            else self._row_hash(row)
+                        )
+                        for row in before
+                    ]
+                added = stored(
+                    f"UPDATE {q_table} SET {set_clause} WHERE {q_pk} = ?", vals
+                )
+                self._move_fingerprint(rel, removed=removed, added=added)
+        self._finish_table_ddl(rel)
+        if rescan:
+            self._rebaseline(rel)
 
     def fetch_table_rows(
+        self,
+        table_name: str,
+        *,
+        preserve_types: bool = False,
+        typed_columns: Iterable[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._read_snapshot():
+            return self._fetch_table_rows(
+                table_name, preserve_types=preserve_types, typed_columns=typed_columns
+            )
+
+    def _fetch_table_rows(
         self,
         table_name: str,
         *,
@@ -1073,9 +1252,10 @@ class ColdRebuildSubstrate:
         dec_cols = self._table_decimal_cols.get(rel, set())
         relevant = set(col_names) if typed_columns is None else set(typed_columns)
         kinds = self._predicate_kinds.get(rel, {})
+        # Every read refuses a table written behind the adapter: its rows
+        # are only ever read to be folded into a certified answer.
+        self._require_verified_source(rel, relevant)
         if preserve_types:
-            # A typed read feeds an exact fold: it certifies these columns.
-            self._require_verified_source(rel, relevant)
             for column in relevant:
                 seen_kinds = kinds.get(column, set()) - {"null"}
                 if len(seen_kinds) > 1:
@@ -1343,6 +1523,13 @@ class ColdRebuildSubstrate:
     def query_group_state(
         self, shape: QueryShape | MultiTableJoinShape
     ) -> dict[Any, tuple[Decimal, int, int]]:
+        # One snapshot: the audit, the provenance checks and the read agree.
+        with self._read_snapshot():
+            return self._query_group_state(shape)
+
+    def _query_group_state(
+        self, shape: QueryShape | MultiTableJoinShape
+    ) -> dict[Any, tuple[Decimal, int, int]]:
         if isinstance(shape, QueryShape):
             require_bound(shape)
         self._audit_unobserved_writes(
@@ -1598,19 +1785,21 @@ class ColdRebuildSubstrate:
 
     def rebuild_join_manager(self, manager: JoinCacheManager) -> AggregateCache:
         self.cold_rebuild_count += 1
-        try:
-            self._require_join_provenance(manager.shape)
-        except SourceTypeRefused as refused:
-            manager.aux_state.is_invalidated = True
-            _mark_uncacheable(manager.cache, refused.reason)
-            raise
-        membership = manager.shape.membership is not None
-        if membership:
-            manager.aux_state.is_invalidated = True
-            manager.cache.values.clear()
-            manager.cache._group_state.clear()
-            manager.cache._from_rows = False
-        with self.consistent_snapshot():
+        # The provenance checks and the reads share one snapshot, so a write
+        # behind the adapter cannot land between them.
+        with self._read_snapshot():
+            try:
+                self._require_join_provenance(manager.shape)
+            except SourceTypeRefused as refused:
+                manager.aux_state.is_invalidated = True
+                _mark_uncacheable(manager.cache, refused.reason)
+                raise
+            membership = manager.shape.membership is not None
+            if membership:
+                manager.aux_state.is_invalidated = True
+                manager.cache.values.clear()
+                manager.cache._group_state.clear()
+                manager.cache._from_rows = False
             tables = {
                 rel: (
                     self.fetch_table_rows(
@@ -1646,17 +1835,17 @@ class ColdRebuildSubstrate:
             all_rels = sorted(
                 {rel for shape in pool.shapes for rel in shape.relations()}
             )
-            with self.consistent_snapshot():
-                tables = {rel: self.fetch_table_rows(rel) for rel in all_rels}
-            self._rebuild_pool_checked(
-                pool,
-                {s.name for s in pool.shapes},
-                lambda: pool.rebuild(
-                    tables,
-                    preserve_telemetry=preserve_telemetry,
-                    only_invalidated=False,
-                ),
-            )
+            with self._read_snapshot():
+                tables = self._pool_tables(all_rels)
+                self._rebuild_pool_checked(
+                    pool,
+                    {s.name for s in pool.shapes},
+                    lambda: pool.rebuild(
+                        tables,
+                        preserve_telemetry=preserve_telemetry,
+                        only_invalidated=False,
+                    ),
+                )
             return pool.caches
 
         target_names: set[str] = set()
@@ -1685,19 +1874,33 @@ class ColdRebuildSubstrate:
                 for rel in shape.relations()
             }
         )
-        with self.consistent_snapshot():
-            tables = {rel: self.fetch_table_rows(rel) for rel in needed_rels}
-        self._rebuild_pool_checked(
-            pool,
-            target_names,
-            lambda: pool.rebuild(
-                tables,
-                preserve_telemetry=preserve_telemetry,
-                only_invalidated=only_invalidated,
-                shape_names=resolved_shape_names,
-            ),
-        )
+        with self._read_snapshot():
+            tables = self._pool_tables(needed_rels)
+            self._rebuild_pool_checked(
+                pool,
+                target_names,
+                lambda: pool.rebuild(
+                    tables,
+                    preserve_telemetry=preserve_telemetry,
+                    only_invalidated=only_invalidated,
+                    shape_names=resolved_shape_names,
+                ),
+            )
         return pool.caches
+
+    def _pool_tables(self, relations: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
+        """Rows for a pool rebuild, inside the caller's snapshot.
+
+        A table written behind the adapter contributes no rows: every shape
+        that reads it is refused by ``_rebuild_pool_checked``, and the sibling
+        shapes still rebuild from the same snapshot.
+        """
+        relations = [normalize_relation(rel) for rel in relations]
+        self._audit_unobserved_writes(relations)
+        return {
+            rel: [] if rel in self._unverified_tables else self.fetch_table_rows(rel)
+            for rel in relations
+        }
 
     def _rebuild_pool_checked(
         self,
@@ -1754,18 +1957,15 @@ class ColdRebuildSubstrate:
         if target_shape is None:
             raise KeyError(f"Unknown shape {name!r}")
         self.cold_rebuild_count += 1
-        with self.consistent_snapshot():
-            tables = {
-                rel: self.fetch_table_rows(rel)
-                for rel in sorted(target_shape.all_relations)
-            }
-        rebuilt: AggregateCache = self._rebuild_pool_checked(
-            pool,
-            {name},
-            lambda: pool.rebuild_shape(
-                target_shape, tables, preserve_telemetry=preserve_telemetry
-            ),
-        )
+        with self._read_snapshot():
+            tables = self._pool_tables(sorted(target_shape.all_relations))
+            rebuilt: AggregateCache = self._rebuild_pool_checked(
+                pool,
+                {name},
+                lambda: pool.rebuild_shape(
+                    target_shape, tables, preserve_telemetry=preserve_telemetry
+                ),
+            )
         return rebuilt
 
     def oracle_tables_provider(
@@ -1784,13 +1984,9 @@ class ColdRebuildSubstrate:
                 if relations is not None
                 else sorted(self._table_columns.keys())
             )
-            self._audit_unobserved_writes(target_rels)
-            for rel in target_rels:
-                # The caller folds whole rows: every column must be verified.
-                self._require_verified_source(
-                    rel, self._table_columns.get(rel) or ("*",)
-                )
-            with self.consistent_snapshot():
+            # fetch_table_rows refuses a table written behind the adapter,
+            # inside this snapshot: the caller folds whole rows.
+            with self._read_snapshot():
                 return {rel: self.fetch_table_rows(rel) for rel in target_rels}
 
         return _provider
@@ -1862,7 +2058,8 @@ class ColdRebuildSubstrate:
     ) -> SortedMultisetExtremumCache:
         self.cold_rebuild_count += 1
         try:
-            return self._rebuild_extremum_cache(ext_cache)
+            with self._read_snapshot():
+                return self._rebuild_extremum_cache(ext_cache)
         except BaseException:
             ext_cache.values.clear()
             ext_cache._windows.clear()
@@ -1882,8 +2079,10 @@ class ColdRebuildSubstrate:
         self._require_verified_source(
             rel, shape.required_evidence() | shape.predicate_cols
         )
-        external = rel not in self._table_columns
         agg_col = (shape.agg_col or "").lower()
+        # Outside a verified decimal column a text value is compared by SQL
+        # as text; the fold would read numeric text as a number.
+        text_values = agg_col not in self._table_decimal_cols.get(rel, set())
         if (
             not agg_col
             or shape._has_unparsed_predicate
@@ -1894,7 +2093,7 @@ class ColdRebuildSubstrate:
                 preserve_types=True,
                 typed_columns=shape.required_evidence(),
             )
-            if external:
+            if text_values:
                 for row in rows:
                     _refuse_numeric_text(row.get(agg_col))
             ext_cache.rebuild(rows)
@@ -1932,7 +2131,7 @@ class ColdRebuildSubstrate:
             rn = int(raw[num_g + 1])
             grp_cnt = int(raw[num_g + 2])
 
-            if external:
+            if text_values:
                 _refuse_numeric_text(raw_agg)
             if raw_agg is not None and agg_col in float_cols:
                 # Sticky taint, as for SUM: an integral float may read back

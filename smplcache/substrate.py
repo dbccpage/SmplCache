@@ -215,32 +215,97 @@ def _audit_ddl_stored() -> str:
         conn.close()
 
 
-def _audit_trigger_ddl(op: str, rel: str) -> str:
-    """The statement that creates ``rel``'s audit trigger for ``op``."""
-    # A trigger of main resolves the unqualified name in main.
-    return (
-        f"CREATE TRIGGER main.{_quote_ident(f'_smpl_audit_{op}_{rel}')} "
-        f"AFTER {op.upper()} ON {_quote_ident(rel)} BEGIN UPDATE "
-        f"{_quote_ident(_AUDIT_TABLE)} SET n = n + 1 "
-        f"WHERE tbl = {_format_sql_literal(rel)}; END"
+# What an audit trigger sets. Version 2 also sets ``version``, so that its
+# triggers differ from the previous release's (which set ``n`` only): a table
+# that release seeded or reseeded never passes as this version's.
+_AUDIT_SET = f"n = n + 1, version = {_AUDIT_VERSION}"
+_PREVIOUS_AUDIT_SET = "n = n + 1"
+_AUDIT_TRIGGER_PREFIX = "_smpl_audit_"
+
+
+def _audit_trigger_stored(op: str, rel: str, *, set_clause: str = _AUDIT_SET) -> str:
+    """``rel``'s audit trigger for ``op`` as SQLite stores its text.
+
+    Built by formatting, never by asking SQLite: SQLite keeps the statement
+    as written, less the ``main.`` qualifier of the trigger's name (the
+    tests compare this with what SQLite stores). ``set_clause`` gives the
+    previous release's form.
+    """
+    return _audit_trigger_text(
+        _quote_ident(f"{_AUDIT_TRIGGER_PREFIX}{op}_{rel}"),
+        op.upper(),
+        _quote_ident(rel),
+        _format_sql_literal(rel),
+        set_clause,
     )
 
 
-@functools.lru_cache(maxsize=1024)
-def _audit_trigger_stored(op: str, rel: str) -> str:
-    """``rel``'s audit trigger for ``op`` as this SQLite library records it."""
-    conn = sqlite3.connect(":memory:")
+def _audit_trigger_text(name: str, op: str, table: str, key: str, sets: str) -> str:
+    """The text of an audit trigger, from its already quoted parts."""
+    return (
+        f"CREATE TRIGGER {name} AFTER {op} ON {table} BEGIN UPDATE "
+        f"{_quote_ident(_AUDIT_TABLE)} SET {sets} WHERE tbl = {key}; END"
+    )
+
+
+def _audit_trigger_ddl(op: str, rel: str) -> str:
+    """The statement that creates ``rel``'s audit trigger for ``op``."""
+    # A trigger of main resolves the unqualified name in main.
+    stored = _audit_trigger_stored(op, rel)
+    return "CREATE TRIGGER main." + stored[len("CREATE TRIGGER ") :]
+
+
+def _audit_trigger_op(name: str) -> str | None:
+    """The operation an audit trigger's name says it counts."""
+    start = len(_AUDIT_TRIGGER_PREFIX)
+    op = name[start : start + 6]
+    if (
+        name.startswith(_AUDIT_TRIGGER_PREFIX)
+        and op in _AUDIT_OPS
+        and name[start + 6 : start + 7] == "_"
+    ):
+        return op
+    return None
+
+
+def _own_trigger_sql(name: str, sql: Any, *, set_clause: str = _AUDIT_SET) -> bool:
+    """Whether a trigger of main is exactly one the adapter creates.
+
+    The operation is read from its name and the table from its counter key;
+    the whole stored statement, name included, must then be the formatted
+    one: one comparison per trigger.
+    """
+    op = _audit_trigger_op(name)
+    key = _AUDIT_KEY_RE.search(str(sql or ""))
+    if op is None or key is None:
+        return False
+    rel = key.group(1).replace("''", "'")
     try:
-        conn.execute(f"CREATE TABLE main.{_quote_ident(_AUDIT_TABLE)} {_AUDIT_COLUMNS}")
-        conn.execute(f"CREATE TABLE {_quote_ident(rel)} (x)")
-        conn.execute(_audit_trigger_ddl(op, rel))
-        return str(
-            conn.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'trigger'"
-            ).fetchone()[0]
-        )
-    finally:
-        conn.close()
+        return bool(sql == _audit_trigger_stored(op, rel, set_clause=set_clause))
+    except Exception:
+        return False
+
+
+def _own_trigger_filter() -> str:
+    """SQL that is 1 for an adapter audit trigger whose table name needs no
+    quoting, formatted as _audit_trigger_stored formats it. Those are matched
+    inside SQLite; every other trigger is fetched and left to
+    _own_trigger_sql (exact, in Python). This only saves fetching rows.
+    """
+    start = len(_AUDIT_TRIGGER_PREFIX)
+    rel = f"substr(name, {start + 8})"
+    text = _audit_trigger_text('"%s"', "%s", '"%s"', "'%s'", _AUDIT_SET)
+    text = text.replace("'", "''")
+    return (
+        f"(type = 'trigger' AND substr(name, 1, {start}) = '{_AUDIT_TRIGGER_PREFIX}' "
+        f"AND substr(name, {start + 7}, 1) = '_' "
+        f"AND {rel} NOT GLOB '*[^a-z0-9_]*' "
+        f"AND sql = format('{text}', name, upper(substr(name, {start + 1}, 6)), "
+        f"{rel}, {rel}))"
+    )
+
+
+_OWN_TRIGGER_FILTER = _own_trigger_filter()
 
 
 # Per-table adapter bookkeeping. It describes what the database holds, so it
@@ -258,6 +323,7 @@ _TABLE_STATE = (
     "_verified_tokens",
     "_audit_expected",
     "_audit_seen",
+    "_durable_record",
 )
 
 
@@ -430,7 +496,10 @@ class ColdRebuildSubstrate:
       table's definition is not the adapter's, when any trigger or view in
       any schema other than the adapter's own audit triggers (byte for
       byte) names the audit table, or when an object outside ``main`` is
-      named like the audit table or an audit trigger.
+      named like the audit table or an audit trigger. Version-2 audit
+      triggers also set ``version``, so they differ from the previous
+      release's: a table that release seeded or reseeded is refused, and
+      the next seed removes that release's triggers.
     - SQLite: at the end of each adapter write, in that write's own
       transaction, the table's audit row records ``seen = n`` (the counter
       as the adapter leaves it), with the table's definition, the adapter's
@@ -438,13 +507,19 @@ class ColdRebuildSubstrate:
       with the write; a foreign write, a replay of a rolled-back adapter
       write included, moves only ``n``, so it is never taken for the
       adapter's. A table found written behind the adapter gets ``seen =
-      -1``.
+      -1``. Whatever moved the adapter's metadata since the last record (a
+      write on an in-memory database, whose record is skipped, or a read),
+      the next record writes it: a row's metadata always describes the
+      content its fingerprint describes.
     - SQLite, across a restart: a new substrate on the same file adopts a
       table at its first read or write when its audit row is this
       version's, ``n == seen``, the audit objects are intact and the
       table's definition (DDL, columns, audit triggers) is the recorded
-      one. Its recorded metadata and fingerprint are taken over without a
-      scan. Anything else stays unseeded and is refused until reseeded; an
+      one, and then (once per table per process, at its first use, never
+      at open) when its stored rows match the recorded content
+      fingerprint. Only then are its recorded metadata and fingerprint
+      taken over. Anything else stays unseeded and is refused until
+      reseeded; an
       audit table of an older version is replaced by the next seed (the
       tables it counted are refused until reseeded). Two substrates
       writing the same file refuse each other's tables after each other's
@@ -469,19 +544,26 @@ class ColdRebuildSubstrate:
 
     Known limits:
 
-    - A writer that deliberately manipulates the adapter's audit objects
+    - In a running substrate, a writer that deliberately manipulates the
+      adapter's audit objects and leaves the stored rows looking the same
       is not detected: one that rewrites a counter or ``seen`` directly
-      after its own write, or drops an audit trigger, writes and
-      recreates the identical trigger. (A trigger or view that names the
-      audit table is detected.) Nor is a write below SQL: editing the
-      file, or ``Connection.blobopen`` on the adapter's own connection (it
-      fires no trigger; another connection's is seen through
-      ``data_version``).
-    - Adoption after a restart trusts the audit row: a writer that sets
-      ``seen = n`` itself (``UPDATE _smpl_write_audit SET seen = n``) after
-      its write is not detected, nor is a write below SQL while no
-      substrate had the file open (it moves no counter, and adoption does
-      not rescan).
+      after its own write, drops an audit trigger, writes and recreates the
+      identical trigger, or disables triggers on its connection
+      (``SQLITE_DBCONFIG_ENABLE_TRIGGER``), for a write whose stored result
+      is identical (``SET amount = 100.0`` over integer 100). A write that
+      changes stored rows is seen by the content fingerprint. (A trigger or
+      view that names the audit table is detected.)
+    - After a restart the same holds: a write made while no substrate had
+      the file open is detected by its counter or, when it moved none
+      (triggers disabled, a column dropped and re-added, a write below
+      SQL), by the adoption scan, unless its stored result is identical
+      and the writer also set ``seen = n`` itself. A writer that also
+      rewrites the recorded fingerprint and metadata to match its rows
+      is not detected.
+    - The content fingerprint hashes every stored column value with its
+      storage class (``1``, ``1.0``, ``'1'`` and ``b'1'`` differ), summed
+      over rows: it does not see a change of rowids alone, or rows whose
+      values are exchanged between rowids. Neither changes an answer.
     - DuckDB cold reads inside a transaction the caller opened with BEGIN
       fail (DuckDB aborts the transaction on the adapter's own BEGIN).
     - Inside one caller transaction, the adapter keeps what it knew before
@@ -588,6 +670,13 @@ class ColdRebuildSubstrate:
         # inside that write's transaction, so a rollback reverts it and a
         # foreign write, replayed or not, moves only the counter).
         self._audit_seen: dict[str, int | None] = {}
+        # Per table: the definition and metadata its audit row holds, as far
+        # as the adapter wrote them (None: not written). Restored with the
+        # rest on a rollback, so it always says what the row holds.
+        self._durable_record: dict[str, tuple[Any, dict[str, Any]]] = {}
+        # Per table: the audit row an adoption scan found not to match, so
+        # the same row is not scanned again in this process.
+        self._adoption_refused: dict[str, tuple[Any, ...]] = {}
         # Tables an operation changed inside a transaction the caller owns
         # and may still roll back: per operation, what the adapter knew
         # before, its signature after, and whether it was a write.
@@ -782,6 +871,16 @@ class ColdRebuildSubstrate:
             # An older or altered audit table: replaced. Every other table it
             # counted loses its row and is refused until it is reseeded.
             self._own_ddl(f"DROP TABLE {audit}")
+        # The previous release's audit triggers (exactly its text), on any
+        # table: left in place they would fail every audit object check.
+        previous = self.conn.execute(
+            "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' "
+            f"AND substr(name, 1, {len(_AUDIT_TRIGGER_PREFIX)}) = ?",
+            (_AUDIT_TRIGGER_PREFIX,),
+        ).fetchall()
+        for name, sql in previous:
+            if _own_trigger_sql(str(name), sql, set_clause=_PREVIOUS_AUDIT_SET):
+                self._own_ddl(f"DROP TRIGGER main.{_quote_schema(str(name))}")
         self._own_ddl(f"CREATE TABLE IF NOT EXISTS {audit} {_AUDIT_COLUMNS}")
         self._own_ddl(
             f"INSERT INTO {audit} (tbl, n, seen, version) "
@@ -793,6 +892,8 @@ class ColdRebuildSubstrate:
         for op in _AUDIT_OPS:
             self._own_ddl(_audit_trigger_ddl(op, rel))
         self._audit_expected[rel], self._audit_seen[rel] = self._audit_pair(rel)
+        # The row holds no definition or metadata now: the seal writes both.
+        self._durable_record.pop(rel, None)
 
     def _audit_objects_intact(self) -> bool:
         """The audit table is the adapter's own, and nothing works around it.
@@ -802,6 +903,11 @@ class ColdRebuildSubstrate:
         triggers, byte for byte, names it; no trigger is on it; and no
         object outside main is named like it or like an audit trigger.
         Anything else may freeze, rewind or stand in for every counter.
+
+        Two statements whatever the number of tables, and no verdict is
+        cached: the adapter's own triggers are matched inside SQLite (see
+        _own_trigger_filter), so only the audit table and what is not the
+        adapter's come back.
         """
         audit = _AUDIT_TABLE.lower()
         try:
@@ -811,17 +917,19 @@ class ColdRebuildSubstrate:
                     schemas.append(str(row[1]))
             parts = []
             for index, schema in enumerate(schemas):
-                outside = (
-                    ""
-                    if schema == "main"
-                    else " OR name LIKE '\\_smpl\\_audit\\_%' ESCAPE '\\'"
-                )
+                if schema == "main":
+                    # The adapter's own triggers first: nothing else is
+                    # evaluated for them.
+                    own, outside = f"{_OWN_TRIGGER_FILTER} IS NOT 1 AND ", ""
+                else:
+                    own = ""
+                    outside = " OR name LIKE '\\_smpl\\_audit%' ESCAPE '\\'"
                 parts.append(
                     f"SELECT {index}, type, name, tbl_name, sql "
                     f"FROM {_quote_schema(schema)}.sqlite_master "
-                    "WHERE type <> 'index' AND ("
+                    f"WHERE type <> 'index' AND {own}("
                     "(type IN ('trigger', 'view') AND instr(lower(sql), ?1) > 0) "
-                    f"OR name = ?1 COLLATE NOCASE OR tbl_name = ?1 COLLATE NOCASE"
+                    "OR name = ?1 COLLATE NOCASE OR tbl_name = ?1 COLLATE NOCASE"
                     f"{outside})"
                 )
             rows = self.conn.execute(" UNION ALL ".join(parts), (audit,)).fetchall()
@@ -842,19 +950,8 @@ class ColdRebuildSubstrate:
 
     @staticmethod
     def _own_audit_trigger(name: str, sql: Any) -> bool:
-        """A trigger of main that is exactly one the adapter creates.
-
-        The table it counts is read from its own counter key; the whole
-        statement, name and table included, must then be the adapter's.
-        """
-        key = _AUDIT_KEY_RE.search(str(sql or ""))
-        if key is None or not name.startswith("_smpl_audit_"):
-            return False
-        rel = key.group(1).replace("''", "'")
-        try:
-            return any(sql == _audit_trigger_stored(op, rel) for op in _AUDIT_OPS)
-        except Exception:
-            return False
+        """A trigger of main that is exactly one the adapter creates."""
+        return _own_trigger_sql(name, sql)
 
     def _audit_matches(
         self,
@@ -1026,9 +1123,13 @@ class ColdRebuildSubstrate:
         SQLite only. Its audit row must be this version's, its counter equal
         to ``seen`` (no row written since the adapter's last write), the
         audit objects intact, and the table's definition (DDL, columns and
-        audit triggers) the one recorded with it. The recorded metadata and
-        content fingerprint are taken over without scanning the table.
-        Anything else leaves the table unseeded.
+        audit triggers) the one recorded with it. Then, last and once per
+        table per process, the stored rows are scanned and must match the
+        recorded content fingerprint: the record is never taken on trust
+        (triggers disabled on a connection, a column dropped and re-added,
+        writes below SQL while the file was closed). Only then are the
+        recorded metadata and fingerprint taken over. Anything else leaves
+        the table unseeded.
         """
         if self.backend != "sqlite" or rel in self._table_columns:
             return False
@@ -1043,6 +1144,8 @@ class ColdRebuildSubstrate:
         if row is None:
             return False
         counter, seen, version, definition, meta, fingerprint = row
+        if self._adoption_refused.get(rel) == tuple(row):
+            return False  # scanned in this process, and nothing changed since
         if (
             version != _AUDIT_VERSION
             or counter is None
@@ -1063,6 +1166,14 @@ class ColdRebuildSubstrate:
             return False
         if len(content) != 3 or "_table_columns" not in known:
             return False
+        try:
+            stored = self._scan_content(rel)
+        except Exception:
+            return False
+        if stored != content:
+            self._adoption_refused[rel] = tuple(row)
+            return False
+        self._adoption_refused.pop(rel, None)
         for name in _META_STATE:
             mapping = getattr(self, name)
             if name in known:
@@ -1072,6 +1183,7 @@ class ColdRebuildSubstrate:
         self._table_fingerprints[rel] = (current, *content)
         self._audit_expected[rel] = int(counter)
         self._audit_seen[rel] = int(seen)
+        self._durable_record[rel] = (current, _copy_state(known))
         self._unverified_tables.discard(rel)
         self._verified_tokens[rel] = self._change_token()
         return True
@@ -1202,9 +1314,11 @@ class ColdRebuildSubstrate:
             if not started or self._file_backed():
                 self._seal_tables(saved, wrote=True)
             else:
-                # An in-memory database the adapter commits itself: neither a
-                # caller rollback nor a reopen can follow, so only the
-                # counter is read back (``seen`` is left as it was).
+                # An in-memory database the adapter commits itself: no caller
+                # rollback can follow, so only the counter is read back.
+                # ``seen`` is left behind it, so a copy of the database is not
+                # adopted, and the next record writes whatever moved here
+                # (_durable_record).
                 for rel in saved:
                     if rel in self._audit_expected:
                         self._audit_expected[rel] = self._audit_count(rel)
@@ -1265,42 +1379,50 @@ class ColdRebuildSubstrate:
         that changed it. After a write (``wrote``), ``seen`` becomes the
         counter, which then holds this write too: it is read back as the
         new expectation. A table the adapter found written behind it gets
-        ``seen = -1`` instead, so no later substrate adopts it. The
-        definition and metadata are only rewritten when they changed; the
-        content fingerprint always is.
+        ``seen = -1`` instead, so no later substrate adopts it. The content
+        fingerprint is always written; the definition and metadata whenever
+        they differ from what the row holds (_durable_record), whatever
+        moved them since the last seal (a write whose seal was skipped, a
+        read). So a row is always one consistent record: the metadata it
+        holds describes the content its fingerprint describes.
         """
         if self.backend != "sqlite":
             return
         returning = sqlite3.sqlite_version_info >= (3, 35, 0)
-        for rel, state in saved.items():
+        for rel in saved:
             if rel not in self._audit_expected:
                 continue
-            known = state[0]
             fingerprint = self._table_fingerprints.get(rel)
             clean = fingerprint is not None and rel not in self._unverified_tables
-            before = known.get("_table_fingerprints")
+            durable = self._durable_record.get(rel)
             params: list[Any] = []
             if wrote:
                 seen = "n" if clean else "-1"
             else:
                 seen = "" if clean else "-1"
-            definition = meta = False
+            definition = False
             if fingerprint is not None:
                 params.append(f"{fingerprint[1]} {fingerprint[2]} {fingerprint[3]}")
-                if before is None or (
-                    before[0] is not fingerprint[0] and before[0] != fingerprint[0]
+                if (
+                    durable is None
+                    or durable[0] is None
+                    or (
+                        durable[0] is not fingerprint[0]
+                        and durable[0] != fingerprint[0]
+                    )
                 ):
                     definition = True
                     params.append(repr(fingerprint[0]))
-            if before is None or self._meta_changed(rel, known):
-                meta = True
+            current = {
+                name: getattr(self, name)[rel]
+                for name in _META_STATE
+                if rel in getattr(self, name)
+            }
+            meta = durable is None or durable[1] != current
+            if meta:
                 params.append(
                     json.dumps(
-                        {
-                            name: _meta_json(getattr(self, name)[rel])
-                            for name in _META_STATE
-                            if rel in getattr(self, name)
-                        },
+                        {name: _meta_json(value) for name, value in current.items()},
                         sort_keys=True,
                     )
                 )
@@ -1320,6 +1442,16 @@ class ColdRebuildSubstrate:
                 self._own_dml(sql, params)
                 pair = self._audit_pair(rel)
             self._audit_expected[rel], self._audit_seen[rel] = pair
+            if durable is None:
+                durable = (None, {})
+            self._durable_record[rel] = (
+                (
+                    fingerprint[0]
+                    if definition and fingerprint is not None
+                    else durable[0]
+                ),
+                _copy_state(current) if meta else durable[1],
+            )
 
     def _file_backed(self) -> bool:
         """Whether main is a database file a later substrate can reopen."""
@@ -1332,14 +1464,6 @@ class ColdRebuildSubstrate:
             except Exception:
                 self._main_file = True  # record it: the safe side
         return self._main_file
-
-    def _meta_changed(self, rel: str, known: Mapping[str, Any]) -> bool:
-        """Whether the adapter's metadata of ``rel`` differs from ``known``."""
-        current = self.__dict__
-        for name in _META_STATE:
-            if current[name].get(rel, _MISSING) != known.get(name, _MISSING):
-                return True
-        return False
 
     def _own_dml(
         self,

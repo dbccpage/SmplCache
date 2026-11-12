@@ -361,7 +361,9 @@ def test_two_adapters_on_one_file_refuse_after_each_others_writes(tmp_path):
 
 
 def test_forged_seen_is_the_documented_manipulation_limit(tmp_path):
-    # Pinned known limit: a writer that rewrites the audit row itself.
+    # Pinned known limit: a writer that rewrites the audit row itself after
+    # a write whose stored result is identical (100.0 is stored as integer
+    # 100 in a NUMERIC column), so the adoption scan matches too.
     path = tmp_path / "db.sqlite"
     _seeded_file(path)
     _foreign(

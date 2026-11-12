@@ -208,6 +208,10 @@ def test_reopen_of_another_audit_version_is_refused(tmp_path):
     _refused(ColdRebuildSubstrate(database=str(path)))
 
 
+@pytest.mark.skipif(
+    not hasattr(sqlite3.Connection, "blobopen"),
+    reason="Incremental BLOB writes require Python 3.11+",
+)
 def test_drift_found_below_sql_is_recorded_for_a_reopen(tmp_path):
     # Another connection's blob write moves no counter. The adapter finds it
     # by its fingerprint and records it, so a reopen does not adopt the table.

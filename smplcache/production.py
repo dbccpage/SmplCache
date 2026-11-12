@@ -820,25 +820,60 @@ _CLUSTER_MOVE_RETRIES = 3
 _CLUSTER_MOVE_BACKOFF_S = 0.01
 
 
-def _cluster_move_errors() -> tuple[type[BaseException], ...]:
+def _is_cluster_move(exc: BaseException) -> bool:
+    """Whether ``exc`` says a hash slot is mid-migration (and nothing worse).
+
+    redis-py follows ASK/TRYAGAIN itself and surfaces a persistent one as a
+    bare ``ClusterError("TTL exhausted.")``. Its subclasses mean the cluster
+    or a master is down (``ClusterDownError``, ``MasterDownError``), and
+    ``MovedError`` (an ``AskError`` subclass) means a stale topology. Those,
+    like every other error, are an unavailable backend, not a migration.
+    """
     try:
-        from redis.exceptions import AskError, ClusterError, TryAgainError
+        from redis.exceptions import (
+            AskError,
+            ClusterError,
+            MovedError,
+            TryAgainError,
+        )
     except ImportError:  # pragma: no cover - redis is an optional driver
-        return ()
-    # redis-py follows ASK/TRYAGAIN itself and surfaces a persistent one as
-    # ClusterError("TTL exhausted"); all three mean a slot is mid-migration.
-    return (AskError, TryAgainError, ClusterError)
+        return False
+    if isinstance(exc, MovedError):
+        return False
+    return isinstance(exc, (AskError, TryAgainError)) or type(exc) is ClusterError
 
 
 def redis_get_bounded(client: Any, key: str) -> Any:
     """GET one key, retrying a live slot migration a bounded number of times."""
-    moves = _cluster_move_errors()
     for attempt in range(_CLUSTER_MOVE_RETRIES):
         try:
             return client.get(key)
-        except moves:
+        except Exception as exc:
+            if not _is_cluster_move(exc):
+                raise
             time.sleep(_CLUSTER_MOVE_BACKOFF_S * (attempt + 1))
     raise ProductionError("cluster_slot_migrating")
+
+
+def _mget_once(client: Any, keys: list[str]) -> list[Any]:
+    """One MGET attempt, without a cluster client's own retry loop.
+
+    A cluster client answers TRYAGAIN by re-sending the same MGET up to 16
+    times, sleeping between the later ones (about 0.4 s), before it gives up.
+    While a slot is straddling a migration every one of those fails. Asking
+    the slot's node directly returns the first TRYAGAIN/ASK at once, so the
+    caller can go per key. Any other failure of the direct attempt is left to
+    the cluster client, which follows MOVED and re-reads the topology.
+    """
+    locate = getattr(client, "get_node_from_key", None)
+    connection = getattr(client, "get_redis_connection", None)
+    if locate is not None and connection is not None:
+        try:
+            return list(connection(locate(keys[0])).mget(keys))
+        except Exception as exc:
+            if _is_cluster_move(exc):
+                raise
+    return list(client.mget(keys))
 
 
 def redis_mget_bounded(client: Any, keys: list[str]) -> list[Any]:
@@ -847,13 +882,14 @@ def redis_mget_bounded(client: Any, keys: list[str]) -> list[Any]:
     ASK/TRYAGAIN means some keys of a multi-key command already moved. Each
     key is then fetched on its own (the client follows ASK per key); callers
     still verify digests and generations, so a mixed pair is a clean miss.
-    Retries are bounded and end in a named miss, never a loop.
+    Retries are bounded and end in a named miss, never a loop. A cluster or
+    master that is down is not a migration: that error is raised unchanged.
     """
-    moves = _cluster_move_errors()
     try:
-        return list(client.mget(keys))
-    except moves:
-        pass
+        return _mget_once(client, keys)
+    except Exception as exc:
+        if not _is_cluster_move(exc):
+            raise
     return [redis_get_bounded(client, key) for key in keys]
 
 

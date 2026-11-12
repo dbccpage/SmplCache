@@ -8,6 +8,7 @@ cluster); skipped cleanly when unset.
 
 from decimal import Decimal
 import os
+import time
 from urllib.parse import urlparse
 
 import pytest
@@ -32,13 +33,43 @@ URL = os.environ.get("SMPL_TEST_REDIS_CLUSTER_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="SMPL_TEST_REDIS_CLUSTER_URL unset")
 
 
-def _node(client, host, port):
+def _node(host, port):
     import redis
 
-    return redis.Redis(host=host, port=port, decode_responses=True)
+    return redis.Redis(host=host, port=port, decode_responses=True, socket_timeout=3)
 
 
-def test_bounded_reads_survive_live_slot_migration(tmp_path):
+def _settle(cluster, slot, src, dst, target):
+    """Finish the migration of ``slot`` to ``dst`` whatever state it is in.
+
+    Every key still in the slot on the source is moved first (the source
+    refuses ``SETSLOT NODE`` while it holds one), then every primary is told
+    the owner, so a failed assertion cannot leave the slot open.
+    """
+    import redis
+
+    dst_id = dst.cluster("myid")
+    while True:
+        keys = src.execute_command("CLUSTER", "GETKEYSINSLOT", slot, 100)
+        if not keys:
+            break
+        src.execute_command(
+            "MIGRATE", target.host, target.port, "", 0, 5000, "KEYS", *keys
+        )
+    for node in (dst, src):
+        node.execute_command("CLUSTER", "SETSLOT", slot, "NODE", dst_id)
+    for n in cluster.get_primaries():
+        try:
+            _node(n.host, n.port).execute_command(
+                "CLUSTER", "SETSLOT", slot, "NODE", dst_id
+            )
+        except redis.exceptions.RedisError:
+            pass
+    cluster.nodes_manager.initialize()
+
+
+@pytest.fixture
+def stack(tmp_path):
     import redis
 
     u = urlparse(URL)
@@ -64,7 +95,7 @@ def test_bounded_reads_survive_live_slot_migration(tmp_path):
         lease=lease,
         signer=signer,
         attest=lambda m: {"alice": frozenset({"tenant-a"})},
-        policy=HeadPolicy(head_ttl_ms=15_000, attest_ttl_ms=15_000),
+        policy=HeadPolicy(head_ttl_ms=30_000, attest_ttl_ms=30_000),
     )
     outs = {"a": {"context": "tenant-a", "valid": True, "value": {(): Decimal(7)}}}
     Publisher(authority, identity, lease, mirror).publish(
@@ -93,8 +124,26 @@ def test_bounded_reads_survive_live_slot_migration(tmp_path):
         )
         return reader.read("a", tok)
 
-    assert read().hit
     head_key, rec_key = mirror.keys.head, mirror.keys.output("a")
+    try:
+        yield cluster, read, head_key, rec_key
+    finally:
+        # Nothing of this test's namespace stays behind in the slot.
+        slot = cluster.cluster_keyslot(head_key)
+        tag = head_key[head_key.index("{") : head_key.index("}") + 1]
+        for n in cluster.get_primaries():
+            node = _node(n.host, n.port)
+            for key in node.execute_command("CLUSTER", "GETKEYSINSLOT", slot, 1000):
+                if tag in key:
+                    cluster.delete(key)
+        cluster.close()
+
+
+def test_bounded_reads_survive_live_slot_migration(stack):
+    import redis
+
+    cluster, read, head_key, rec_key = stack
+    assert read().hit
     slot = cluster.cluster_keyslot(head_key)
     assert slot == cluster.cluster_keyslot(rec_key)
     owner = cluster.get_node_from_key(head_key)
@@ -104,9 +153,7 @@ def test_bounded_reads_survive_live_slot_migration(tmp_path):
         if (n.host, n.port) != (owner.host, owner.port)
     ]
     target = others[0]
-    src, dst = _node(cluster, owner.host, owner.port), _node(
-        cluster, target.host, target.port
-    )
+    src, dst = _node(owner.host, owner.port), _node(target.host, target.port)
     src_id, dst_id = src.cluster("myid"), dst.cluster("myid")
     try:
         dst.execute_command("CLUSTER", "SETSLOT", slot, "IMPORTING", src_id)
@@ -118,9 +165,13 @@ def test_bounded_reads_survive_live_slot_migration(tmp_path):
         )
         with pytest.raises((redis.exceptions.TryAgainError, redis.exceptions.AskError)):
             src.mget([head_key, rec_key])
+        started = time.monotonic()
         for _ in range(20):
             result = read()
             assert result.hit and result.value == {(): Decimal(7)}, result.reason
+        # One refused MGET and two GETs per read. The cluster client's own
+        # TRYAGAIN loop would cost about 0.4 s per read (8 s here).
+        assert time.monotonic() - started < 2.0
         src.execute_command(
             "MIGRATE", target.host, target.port, "", 0, 5000, "KEYS", head_key
         )
@@ -128,14 +179,65 @@ def test_bounded_reads_survive_live_slot_migration(tmp_path):
             result = read()
             assert result.hit or result.reason in {"head_miss", "record_miss"}
     finally:
-        for n in (dst, src):
-            n.execute_command("CLUSTER", "SETSLOT", slot, "NODE", dst_id)
-        for n in cluster.get_primaries():
-            try:
-                _node(cluster, n.host, n.port).execute_command(
-                    "CLUSTER", "SETSLOT", slot, "NODE", dst_id
-                )
-            except redis.exceptions.RedisError:
-                pass
-    cluster.nodes_manager.initialize()
+        _settle(cluster, slot, src, dst, target)
+    assert read().hit
+
+
+def _cluster_state(node):
+    return node.cluster("info")["cluster_state"]
+
+
+def _await_state(nodes, state):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if all(_cluster_state(node) == state for node in nodes):
+            return
+        time.sleep(0.1)
+    pytest.fail(f"the cluster never became {state}")
+
+
+def test_a_down_cluster_is_backend_unavailable_not_a_slot_migration(stack):
+    """CLUSTERDOWN is a ClusterError subclass; it is not ASK/TRYAGAIN.
+
+    A peer master is frozen until the slot's own node reports the cluster
+    failed. That needs a signal, so the nodes must be local processes.
+    """
+    import signal
+
+    cluster, read, head_key, _ = stack
+    assert read().hit
+    owner = cluster.get_node_from_key(head_key)
+    peer = next(
+        n
+        for n in cluster.get_primaries()
+        if (n.host, n.port) != (owner.host, owner.port)
+    )
+    primaries = [_node(n.host, n.port) for n in cluster.get_primaries()]
+    pid = int(_node(peer.host, peer.port).info("server")["process_id"])
+    # A containerized node reports a pid of its own namespace: only ever
+    # signal a process that is visibly this node's redis-server.
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            command = handle.read().decode("utf-8", "replace")
+    except OSError:
+        command = ""
+    if "redis-server" not in command or f":{peer.port}" not in command:
+        pytest.skip("the cluster nodes are not local processes")
+    try:
+        os.kill(pid, signal.SIGSTOP)
+    except (ProcessLookupError, PermissionError):
+        pytest.skip("the cluster nodes are not local processes of this user")
+    try:
+        _await_state([_node(owner.host, owner.port)], "fail")
+        started = time.monotonic()
+        result = read()
+        elapsed = time.monotonic() - started
+    finally:
+        os.kill(pid, signal.SIGCONT)
+        _await_state(primaries, "ok")
+        cluster.nodes_manager.initialize()
+    assert not result.hit and result.reason == "backend_unavailable"
+    # The cluster client's own rounds only: no per-key rounds stacked on top
+    # (which took 47-59 s and reported ``cluster_slot_migrating``).
+    assert elapsed < 30.0
     assert read().hit

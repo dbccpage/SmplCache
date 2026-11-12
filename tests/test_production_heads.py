@@ -570,31 +570,39 @@ def test_mget_cluster_ttl_exhausted_falls_back(heads):
 
 
 def _strict_reader(tmp_path, client_wrapper):
+    # Self-contained: the mutation campaign copies this file without its
+    # neighbours, so it cannot import helpers from another test module.
     from smplcache.production import Reader, RedisMirror
 
-    from tests.test_production_sessions import IDENTITY as STRICT_IDENTITY
-    from tests.test_production_sessions import bootstrap as strict_bootstrap
-
+    identity = Identity(
+        "pg",
+        "cluster:timeline:db",
+        "slot",
+        "queries",
+        "schema",
+        "policy",
+        binary_fingerprint(),
+    )
     path = str(tmp_path / "strict.db")
     worker = Authority.sqlite(path, "ns")
-    lease = worker.acquire(STRICT_IDENTITY, "w", 300_000)
+    lease = worker.acquire(identity, "w", 300_000)
     server = fakeredis.FakeServer()
     Publisher(
         worker,
-        STRICT_IDENTITY,
+        identity,
         lease,
         RedisMirror(fakeredis.FakeRedis(server=server), "ns"),
-    ).publish(acknowledge=lambda _: None, **strict_bootstrap())
+    ).publish(acknowledge=lambda _: None, **generation())
     tokens = TokenAuthority(b"t" * 32, "ns")
     client = client_wrapper(fakeredis.FakeRedis(server=server))
     reader = Reader(
         Authority.sqlite(path, "ns"),
-        STRICT_IDENTITY,
+        identity,
         tokens,
         RedisMirror(client, "ns"),
         lambda subject, context: True,
     )
-    grant = tokens.issue(STRICT_IDENTITY, subject="alice", context="c", policy_epoch=1)
+    grant = tokens.issue(identity, subject="alice", context="tenant-a", policy_epoch=1)
     return reader, grant, client
 
 
@@ -633,9 +641,174 @@ def test_bounded_redis_helpers_work_without_the_redis_package(monkeypatch):
 
     from smplcache import production
 
+    import redis.exceptions as rexc
+
+    busy = rexc.TryAgainError("busy")
+    assert production._is_cluster_move(busy)
     monkeypatch.setitem(sys.modules, "redis.exceptions", None)
-    assert production._cluster_move_errors() == ()
+    assert not production._is_cluster_move(busy)
     client = fakeredis.FakeRedis()
     client.set("k", "v")
     assert production.redis_mget_bounded(client, ["k", "missing"]) == [b"v", None]
     assert production.redis_get_bounded(client, "k") == b"v"
+
+
+# --- Review: a down cluster is not a migration; no client retry loop -------
+
+
+def _bounded(h, client):
+    return BoundedReader(
+        client,
+        "test",
+        h["identity"],
+        h["tokens"],
+        HeadVerifier(h["signer"].public_key),
+        clock=h["clock"],
+    )
+
+
+def _redis_error(name):
+    import redis.exceptions as rexc
+
+    return getattr(rexc, name)
+
+
+@pytest.mark.parametrize(
+    "name", ["ClusterDownError", "MasterDownError", "SlotNotCoveredError", "MovedError"]
+)
+def test_mget_cluster_down_is_backend_unavailable_without_per_key_retries(heads, name):
+    """Only a migration is retried per key; a down cluster fails once, as before."""
+    error = _redis_error(name)
+    client = MigratingClient(
+        heads["client"],
+        lambda message: error("12182 127.0.0.1:7102"),
+        get_failures=10**6,
+    )
+    result = _bounded(heads, client).read("a", token(heads))
+    assert not result.hit and result.reason == "backend_unavailable"
+    assert client.mget_calls == 1 and client.get_calls == 0
+
+
+@pytest.mark.parametrize("name", ["ClusterDownError", "MasterDownError", "MovedError"])
+def test_per_key_get_does_not_retry_a_down_cluster(heads, name):
+    from smplcache import production
+
+    error = _redis_error(name)
+    client = MigratingClient(
+        heads["client"],
+        lambda message: error("12182 127.0.0.1:7102"),
+        get_failures=10**6,
+    )
+    with pytest.raises(error):
+        production.redis_get_bounded(client, "k")
+    assert client.get_calls == 1
+
+
+def test_strict_mirror_get_raises_a_down_cluster_unchanged(tmp_path):
+    error = _redis_error("ClusterDownError")
+    reader, grant, client = _strict_reader(
+        tmp_path,
+        lambda inner: MigratingClient(
+            inner, lambda message: error("CLUSTERDOWN"), get_failures=10**6
+        ),
+    )
+    with pytest.raises(error):
+        reader.mirror.get(reader.authority.view()[0]["manifest"])
+    assert client.get_calls == 1
+
+
+def test_only_the_bare_cluster_error_counts_as_a_migration():
+    import redis.exceptions as rexc
+
+    from smplcache import production
+
+    class Derived(rexc.ClusterError):
+        pass
+
+    moves = [
+        rexc.AskError("1 127.0.0.1:7102"),
+        rexc.TryAgainError("busy"),
+        rexc.ClusterError("TTL exhausted."),
+    ]
+    others = [
+        Derived("x"),
+        rexc.ClusterDownError("CLUSTERDOWN"),
+        rexc.MasterDownError("MASTERDOWN"),
+        rexc.MovedError("1 127.0.0.1:7102"),
+        rexc.SlotNotCoveredError("x"),
+        rexc.ConnectionError("x"),
+        rexc.ResponseError("x"),
+        ProductionError("cluster_slot_migrating"),
+    ]
+    assert all(production._is_cluster_move(exc) for exc in moves)
+    assert not any(production._is_cluster_move(exc) for exc in others)
+
+
+class ClusterShapedClient(MigratingClient):
+    """A cluster client: ``mget`` loops internally; the slot's node does not."""
+
+    def __init__(self, inner, node_error=None, locate_error=None):
+        super().__init__(inner, _redis_error("ClusterError"))
+        self.node_error, self.locate_error = node_error, locate_error
+        self.node_calls, self.located = 0, []
+
+    def get_node_from_key(self, key):
+        self.located.append(key)
+        if self.locate_error is not None:
+            raise self.locate_error
+        return "node-1"
+
+    def get_redis_connection(self, node):
+        assert node == "node-1"
+        outer = self
+
+        class Node:
+            def mget(self, keys):
+                outer.node_calls += 1
+                if outer.node_error is not None:
+                    raise outer.node_error
+                return outer.inner.mget(keys)
+
+        return Node()
+
+
+def test_cluster_mget_asks_the_slot_node_once(heads):
+    client = ClusterShapedClient(heads["client"])
+    result = _bounded(heads, client).read("a", token(heads))
+    assert result.hit and result.value == {(): Decimal(1)}
+    assert (client.node_calls, client.mget_calls, client.get_calls) == (1, 0, 0)
+    assert client.located == [heads["mirror"].keys.head]
+
+
+@pytest.mark.parametrize("name", ["TryAgainError", "AskError", "ClusterError"])
+def test_cluster_mget_goes_per_key_on_the_first_migration_answer(heads, name):
+    """The client's own 16-round TRYAGAIN loop (about 0.4 s) is never entered."""
+    client = ClusterShapedClient(
+        heads["client"], _redis_error(name)("1 127.0.0.1:7102")
+    )
+    result = _bounded(heads, client).read("a", token(heads))
+    assert result.hit and result.value == {(): Decimal(1)}
+    assert (client.node_calls, client.mget_calls, client.get_calls) == (1, 0, 2)
+
+
+@pytest.mark.parametrize(
+    "name", ["MovedError", "ClusterDownError", "ConnectionError", "TimeoutError"]
+)
+def test_cluster_mget_leaves_other_node_failures_to_the_cluster_client(heads, name):
+    """MOVED, a dead node or a down cluster need the client's topology refresh."""
+    client = ClusterShapedClient(
+        heads["client"], _redis_error(name)("1 127.0.0.1:7102")
+    )
+    client.error = lambda message: _redis_error("ClusterDownError")("CLUSTERDOWN")
+    result = _bounded(heads, client).read("a", token(heads))
+    assert not result.hit and result.reason == "backend_unavailable"
+    assert (client.node_calls, client.mget_calls, client.get_calls) == (1, 1, 0)
+
+
+def test_cluster_mget_uses_the_cluster_client_when_the_slot_has_no_node(heads):
+    client = ClusterShapedClient(
+        heads["client"], locate_error=_redis_error("SlotNotCoveredError")("x")
+    )
+    client.mget = lambda keys: client.inner.mget(keys)
+    assert _bounded(heads, client).read("a", token(heads)).hit
+    assert client.node_calls == 0

@@ -85,13 +85,13 @@ def test_legacy_csv_header_without_production_column_still_verifies(produced):
         [r for _, r in produced if "certificate" in r], buffer, format="csv"
     )
     rows = list(csv.reader(io.StringIO(buffer.getvalue())))
-    assert rows[0] == list(CSV_COLUMNS) and rows[0][-1] == "production"
-    assert all(row[-1] == "" for row in rows[1:])
+    # A certificate-only export is written with the legacy header itself.
+    assert rows[0] == list(CSV_COLUMNS[:-1]) and "production" not in rows[0]
     legacy = io.StringIO()
-    csv.writer(legacy, lineterminator="\n").writerows(row[:-1] for row in rows)
+    csv.writer(legacy, lineterminator="\n").writerows(rows)
     legacy.seek(0)
     result = verify_certificates(legacy, format="csv", expected_head=summary["head"])
-    assert result["records"] == summary["records"]
+    assert result["records"] == summary["records"] > 0
 
 
 class _Text(str):

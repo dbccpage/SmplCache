@@ -134,8 +134,11 @@ def test_unsupported_binding_receipt_needs_exactly_its_fields(drop):
     receipt = {k: v for k, v in UNSUPPORTED.items() if k != drop}
     with pytest.raises(AuditError):
         normalize_receipt(receipt)
+    # ``offset`` (the refusing generation's) is the one optional field.
     with pytest.raises(AuditError):
-        normalize_receipt({**UNSUPPORTED, "offset": 1})
+        normalize_receipt({**receipt, "offset": 1})
+    with pytest.raises(AuditError):
+        normalize_receipt({**UNSUPPORTED, "generation": 1})
     with pytest.raises(AuditError):
         normalize_receipt({**UNSUPPORTED, "certificate": {}})
 

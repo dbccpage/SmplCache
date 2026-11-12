@@ -58,18 +58,31 @@ domains, including SQL Server-specific LSN encodings and local seq:N clocks, are
 not implicitly compared to PostgreSQL LSNs. Missing/incompatible clocks or missing
 legacy recording times refuse a filtered export; they are not silently excluded.
 
-Production runtime receipts follow the same rule with one addition. A bootstrap,
-idle-advance or commit receipt is placed on the LSN axis by its own offset, and
-on the time axis by `recorded_at` when the exporter stamped one. A production
-receipt that has no clock on the selected axis (a refused binding has no offset;
-the runtime does not stamp `recorded_at`) is placed by its neighbour in the
-stream, which is the order the runtime wrote it in: by the nearest earlier
-receipt that has a clock, or, ahead of the first such receipt, by that first one.
-It is selected exactly when that neighbour's clock is. A stream that offers no
-clock at all on the selected axis is refused (`audit_lsn_unavailable` /
-`audit_time_unavailable`). Certificates never borrow a clock. Verification
-replays the same placement. A refused export has no footer and, with `--output`,
-never replaces or creates the destination file.
+Production runtime receipts follow the same rule: every receipt is placed by its
+own clock and never by a neighbouring receipt. On the LSN axis a bootstrap,
+idle-advance or commit receipt is placed by its offset. A refused-binding
+(`unsupported`) receipt is written by the runtime without one; it may carry the
+optional `offset` of the generation that refused it, and
+`smplcache.audit.manifest_receipts(manifest)` yields a generation manifest's
+receipts with that offset filled in, followed by the generation's commit
+receipt. Without it an LSN-filtered export is refused (`audit_lsn_unavailable`).
+On the time axis the runtime stamps nothing, so a time-filtered export of
+runtime receipts is refused (`audit_time_unavailable`) unless the exporter added
+`recorded_at` to each of them. The refusal comes at the first such receipt.
+
+An export is written only after every source receipt was read and admitted: a
+refused export writes nothing to its output stream, and with `--output` never
+replaces or creates the destination file.
+
+An export that holds at least one production receipt is version
+`smplcache-certs-v2`; any other export stays `smplcache-certs-v1`, byte for byte
+as before, so it verifies with a verifier that predates production receipts.
+The two versions differ only in that v2 certificate records may carry a
+`production` receipt instead of a certificate, the v2 CSV has one more column
+(`production`, last), and the schema name that prefixes every hash input is the
+export's own. A verifier accepts both; it refuses a v1 export that carries a
+production receipt, a v2 export that carries none, and a CSV whose columns are
+not those of its version.
 
 The version `smplcache-certs-v1` serializes a header, indexed certificate records
 and a required footer. Hash input is UTF-8 of the schema name, a NUL byte and the

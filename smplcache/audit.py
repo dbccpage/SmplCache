@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any, Generator, IO, Iterable, Iterator, Mapping, TextIO
 from urllib.parse import unquote, urlparse
 
@@ -21,6 +22,11 @@ from smplcache.production import COMMIT_RECEIPT_FIELDS, valid_transaction_id
 from smplcache.smplcache import DecisionKind
 
 SCHEMA = "smplcache-certs-v1"
+# v1 with production runtime receipts. An export names it exactly when it holds
+# one, so a certificate-only export stays readable by every v1 verifier.
+SCHEMA_PRODUCTION = "smplcache-certs-v2"
+_SCHEMAS = (SCHEMA, SCHEMA_PRODUCTION)
+_SPOOL_BYTES = 8 * 1024 * 1024  # selected receipts beyond this spool to disk
 CERT_FIELDS = (
     "shape",
     "event_id",
@@ -63,6 +69,8 @@ _PRODUCTION_UNSUPPORTED_REASONS = frozenset(
     {"source_numeric_nonfinite", "source_numeric_null_ambiguous"}
 )
 _PRODUCTION_UNSUPPORTED_FIELDS = {"reason", "relation", "column"}
+# Optional on a refused binding: the offset of the generation that refused it.
+_GENERATION_OFFSET = "offset"
 _COLUMN = re.compile(r"[a-z_][a-z0-9_]*\Z")
 _RELATION = re.compile(r"[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?\Z")
 _MAX_IDENTIFIER = 127  # schema.relation: two 63-byte PostgreSQL identifiers
@@ -137,7 +145,7 @@ def _production_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
             "reason": reason,
             "offset": _offset(raw["offset"]),
         }
-    if fields == _PRODUCTION_UNSUPPORTED_FIELDS:
+    if fields - {_GENERATION_OFFSET} == _PRODUCTION_UNSUPPORTED_FIELDS:
         reason, relation, column = raw["reason"], raw["relation"], raw["column"]
         if type(reason) is not str or reason not in _PRODUCTION_UNSUPPORTED_REASONS:
             raise AuditError("audit_production_reason_unknown")
@@ -155,6 +163,11 @@ def _production_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
             "reason": reason,
             "relation": relation,
             "column": column,
+            **(
+                {"offset": _offset(raw[_GENERATION_OFFSET])}
+                if _GENERATION_OFFSET in raw
+                else {}
+            ),
         }
     # ``duplicate`` is the transient replay flag of Publisher.publish results.
     if fields - {"duplicate"} == _PRODUCTION_COMMIT_FIELDS:
@@ -244,7 +257,11 @@ def normalize_receipt(raw: Any) -> dict[str, Any]:
         if set(raw) != {"production"}:
             raise AuditError("audit_receipt_envelope_invalid")
         production = _normalized_production(raw["production"])
-    elif set(raw) == {"key", "kind", *_PRODUCTION_UNSUPPORTED_FIELDS}:
+    elif set(raw) - {_GENERATION_OFFSET} == {
+        "key",
+        "kind",
+        *_PRODUCTION_UNSUPPORTED_FIELDS,
+    }:
         # A refused binding: named by its key, with no certificate to restate.
         keyed = True
         if raw.pop("kind") != "unsupported":
@@ -252,6 +269,9 @@ def normalize_receipt(raw: Any) -> dict[str, Any]:
     elif "certificate" not in raw and "offset" in raw:
         # Certificate fields never include an offset; this is a production receipt.
         production = _production_receipt(raw)
+        if production["kind"] == "unsupported":
+            # A refused binding is always named by its key.
+            raise AuditError("audit_receipt_envelope_invalid")
     if production is not None or keyed:
         key = raw.pop("key", None)
         cache_key, recorded_at = _identity(cache_key, recorded_at, key, keyed=keyed)
@@ -313,21 +333,37 @@ def normalize_receipt(raw: Any) -> dict[str, Any]:
     }
 
 
+def manifest_receipts(manifest: Any) -> Iterator[dict[str, Any]]:
+    """The receipts of one generation manifest, then its commit receipt.
+
+    A refused binding is written into the manifest without a position. Here it
+    is given the offset of the generation that refused it, which is the only
+    position it has: ``since`` never infers one from neighbouring receipts.
+    """
+    if (
+        not isinstance(manifest, Mapping)
+        or not set(COMMIT_RECEIPT_FIELDS) <= manifest.keys()
+        or type(manifest.get("receipts")) is not list
+        or type(manifest["offset"]) is not int
+        or not 0 <= manifest["offset"] <= _MAX_OFFSET
+    ):
+        raise AuditError("audit_manifest_invalid")
+    for receipt in manifest["receipts"]:
+        if isinstance(receipt, Mapping) and receipt.get("kind") == "unsupported":
+            receipt = {_GENERATION_OFFSET: manifest["offset"], **receipt}
+        yield dict(receipt) if isinstance(receipt, Mapping) else receipt
+    yield {field: manifest[field] for field in COMMIT_RECEIPT_FIELDS}
+
+
 @dataclass(frozen=True)
 class Selection:
     """``since`` filter on one axis: a PostgreSQL LSN or a timestamp.
 
-    A receipt is placed by its own clock: a production offset or a
-    certificate's ``boundary_clock`` on the LSN axis, ``recorded_at`` on the
-    time axis. A certificate without one cannot be placed and is refused
-    (``audit_lsn_unavailable`` / ``audit_time_unavailable``).
-
-    A production receipt may have no clock on the axis: a refused binding
-    carries no offset, and the runtime does not stamp ``recorded_at``. It is
-    then placed by its neighbour in the stream, which is the order the runtime
-    wrote it in: at the nearest earlier receipt that has a clock or, before the
-    first such receipt, at that first one. It is selected exactly when that
-    neighbour's clock is. A stream that never offers a clock is refused.
+    Every receipt is placed by its own clock and by nothing else: on the LSN
+    axis a production offset or a certificate's ``boundary_clock``, on the time
+    axis ``recorded_at``. A receipt without that clock is refused
+    (``audit_lsn_unavailable`` / ``audit_time_unavailable``); it is never
+    placed by a neighbouring receipt, and never silently excluded.
     """
 
     since: str | None = None
@@ -361,14 +397,10 @@ class Selection:
             return None
         return parse_postgres_lsn(clock)
 
-    def includes(self, receipt: Mapping[str, Any], neighbour: Any = None) -> bool:
-        """Whether the receipt is selected; ``neighbour`` is the clock it is
-        placed by when it is a production receipt with none of its own."""
+    def includes(self, receipt: Mapping[str, Any]) -> bool:
         if self.since is None:
             return True
         current = self.position(receipt)
-        if current is None and "production" in receipt:
-            current = neighbour
         threshold: Any = self._lsn
         if threshold is None:
             if current is None:
@@ -379,45 +411,14 @@ class Selection:
         return current >= threshold
 
 
-class _Selector:
-    """Applies a :class:`Selection` to one receipt stream, in order."""
-
-    def __init__(self, selection: Selection) -> None:
-        self.selection = selection
-        self._clock: Any = None
-        self._leading: list[dict[str, Any]] = []
-
-    def feed(self, receipt: dict[str, Any]) -> list[tuple[dict[str, Any], bool]]:
-        """The receipts this one decides, in stream order, each with its verdict.
-
-        Production receipts ahead of the stream's first clock wait for it.
-        """
-        selection = self.selection
-        own = selection.position(receipt)
-        if own is None and "production" in receipt and selection.since is not None:
-            if self._clock is None:
-                self._leading.append(receipt)
-                return []
-            return [(receipt, selection.includes(receipt, self._clock))]
-        decided = [(r, selection.includes(r, own)) for r in self._leading]
-        self._leading = []
-        if own is not None:
-            self._clock = own
-        return [*decided, (receipt, selection.includes(receipt))]
-
-    def close(self) -> None:
-        for receipt in self._leading:
-            self.selection.includes(receipt)  # raises: the stream had no clock
-
-
-def _hash(block: Mapping[str, Any]) -> str:
+def _hash(block: Mapping[str, Any], schema: str = SCHEMA) -> str:
     return hashlib.sha256(
-        (SCHEMA + "\0" + _json(dict(block))).encode("utf-8")
+        (schema + "\0" + _json(dict(block))).encode("utf-8")
     ).hexdigest()
 
 
-def _signed(block: dict[str, Any]) -> dict[str, Any]:
-    return {**block, "hash": _hash(block)}
+def _signed(block: dict[str, Any], schema: str = SCHEMA) -> dict[str, Any]:
+    return {**block, "hash": _hash(block, schema)}
 
 
 def _flatten(block: Mapping[str, Any]) -> dict[str, str]:
@@ -449,10 +450,16 @@ def _blocks(source: TextIO, format: str) -> Iterator[dict[str, Any]]:
         reader = csv.DictReader(lines, strict=True)
         if reader.fieldnames not in (list(CSV_COLUMNS), list(_LEGACY_CSV_COLUMNS)):
             raise AuditError("audit_csv_schema_mismatch")
-        for row in reader:
+        columns: tuple[str, ...] = _LEGACY_CSV_COLUMNS
+        for index, row in enumerate(reader):
             if None in row or any(v is None for v in row.values()):
                 raise AuditError("audit_csv_width_mismatch")
             block = {k: strict_json(v) for k, v in row.items() if v != ""}
+            if index == 0 and block.get("schema") == SCHEMA_PRODUCTION:
+                columns = CSV_COLUMNS
+            if index == 0 and reader.fieldnames != list(columns):
+                # Each schema version has exactly one column set.
+                raise AuditError("audit_csv_schema_mismatch")
             if block.get("type") == "certificate":
                 cert = {k: block.pop(k) for k in CERT_FIELDS if k in block}
                 receipt = {
@@ -488,50 +495,68 @@ def export_certificates(
         "provided",
     ):
         raise AuditError("audit_export_profile_invalid")
-    writer = (
-        csv.DictWriter(output, fieldnames=CSV_COLUMNS, lineterminator="\n")
-        if format == "csv"
-        else None
-    )
-    if writer is not None:
-        writer.writeheader()
+    # The schema version and the CSV columns depend on whether any selected
+    # receipt is a production one, and both are fixed by the first line. The
+    # selected receipts are therefore spooled first, and nothing is written
+    # unless every receipt was admitted.
+    with tempfile.SpooledTemporaryFile(
+        max_size=_SPOOL_BYTES, mode="w+", encoding="utf-8", newline=""
+    ) as selected:
+        production = False
+        for raw in receipts:
+            receipt = normalize_receipt(raw)
+            if selection.includes(receipt):
+                production = production or "production" in receipt
+                selected.write(_json(receipt) + "\n")
+        selected.seek(0)
+        schema = SCHEMA_PRODUCTION if production else SCHEMA
+        writer = (
+            csv.DictWriter(
+                output,
+                fieldnames=CSV_COLUMNS if production else _LEGACY_CSV_COLUMNS,
+                lineterminator="\n",
+            )
+            if format == "csv"
+            else None
+        )
+        if writer is not None:
+            writer.writeheader()
 
-    def emit(block: dict[str, Any]) -> None:
-        if writer is None:
-            output.write(_json(block) + "\n")
-        else:
-            writer.writerow(_flatten(block))
+        def emit(block: dict[str, Any]) -> None:
+            if writer is None:
+                output.write(_json(block) + "\n")
+            else:
+                writer.writerow(_flatten(block))
 
-    header = _signed(
-        {
-            "type": "header",
-            "schema": SCHEMA,
-            "algorithm": "sha256",
-            "source_kind": source_kind,
-            "selection": {"since": since},
-        }
-    )
-    emit(header)
-    previous, count = header["hash"], 0
-    selector = _Selector(selection)
-    for raw in receipts:
-        for receipt, selected in selector.feed(normalize_receipt(raw)):
-            if not selected:
-                continue
+        header = _signed(
+            {
+                "type": "header",
+                "schema": schema,
+                "algorithm": "sha256",
+                "source_kind": source_kind,
+                "selection": {"since": since},
+            },
+            schema,
+        )
+        emit(header)
+        previous, count = header["hash"], 0
+        for line in selected:
             count += 1
             block = _signed(
                 {
                     "type": "certificate",
                     "index": count,
                     "previous": previous,
-                    "receipt": receipt,
-                }
+                    "receipt": json.loads(line),
+                },
+                schema,
             )
             emit(block)
             previous = block["hash"]
-    selector.close()
-    footer = _signed({"type": "footer", "count": count, "previous": previous})
-    emit(footer)
+        footer = _signed(
+            {"type": "footer", "count": count, "previous": previous}, schema
+        )
+        emit(footer)
     return {"records": count, "head": footer["hash"]}
 
 
@@ -552,15 +577,18 @@ def verify_certificates(
         raise AuditError("audit_expected_count_invalid")
     previous: str | None = None
     count, ended = 0, False
-    selector = _Selector(Selection())
+    selection = Selection()
+    schema, production = SCHEMA, False
     for block in _blocks(source, format):
         if ended:
             raise AuditError("audit_trailing_records")
         digest = block.get("hash")
+        if previous is None and block.get("schema") in _SCHEMAS:
+            schema = block["schema"]
         if (
             type(digest) is not str
             or not _HEX.fullmatch(digest)
-            or _hash({k: v for k, v in block.items() if k != "hash"}) != digest
+            or _hash({k: v for k, v in block.items() if k != "hash"}, schema) != digest
         ):
             raise AuditError("audit_hash_mismatch")
         kind = block.get("type")
@@ -569,7 +597,7 @@ def verify_certificates(
                 set(block)
                 != {"type", "schema", "algorithm", "source_kind", "selection", "hash"}
                 or kind != "header"
-                or block["schema"] != SCHEMA
+                or block["schema"] != schema
                 or block["algorithm"] != "sha256"
                 or block["source_kind"] not in ("file", "redis", "memory", "provided")
             ):
@@ -578,7 +606,7 @@ def verify_certificates(
                 "since"
             }:
                 raise AuditError("audit_selection_invalid")
-            selector = _Selector(Selection(block["selection"]["since"]))
+            selection = Selection(block["selection"]["since"])
         elif kind == "certificate":
             if (
                 set(block) != {"type", "index", "previous", "receipt", "hash"}
@@ -588,10 +616,11 @@ def verify_certificates(
             ):
                 raise AuditError("audit_sequence_mismatch")
             normalized = normalize_receipt(block["receipt"])
-            if normalized != block["receipt"] or not all(
-                selected for _, selected in selector.feed(normalized)
-            ):
+            if normalized != block["receipt"] or not selection.includes(normalized):
                 raise AuditError("audit_receipt_not_canonical_or_selected")
+            production = production or "production" in normalized
+            if production and schema != SCHEMA_PRODUCTION:
+                raise AuditError("audit_schema_content_mismatch")
             count += 1
         elif kind == "footer":
             if (
@@ -601,7 +630,9 @@ def verify_certificates(
                 or block["previous"] != previous
             ):
                 raise AuditError("audit_footer_mismatch")
-            selector.close()
+            if production != (schema == SCHEMA_PRODUCTION):
+                # v2 is named exactly when a production receipt is present.
+                raise AuditError("audit_schema_content_mismatch")
             ended = True
         else:
             raise AuditError("audit_block_kind_invalid")

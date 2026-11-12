@@ -62,7 +62,6 @@ def _seeded_then_replaced(*replacement, backend="sqlite"):
     # DDL: no row changes for the write audit to notice.
     sub.conn.execute("CREATE TABLE base(a DOUBLE)")
     sub.conn.execute("INSERT INTO base VALUES (0.1)")
-    sub._sync_observed_changes()
     sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
     assert sub.query_group_state(SUM) == {(): (Decimal("0.5"), 1, 1)}
     for statement in replacement:
@@ -73,6 +72,10 @@ def _seeded_then_replaced(*replacement, backend="sqlite"):
 _VIEW = "CREATE VIEW amounts AS SELECT 1 AS id, a + 0 AS amount FROM base"
 
 
+# PR #55's write audit revokes a replaced seeded table first, and its
+# decimal columns then count as float evidence: float_not_exact for every
+# replacement (before the merge: unverified_column_type for the exact-looking
+# ones).
 @pytest.mark.parametrize(
     "replacement, reason",
     [
@@ -84,12 +87,12 @@ _VIEW = "CREATE VIEW amounts AS SELECT 1 AS id, a + 0 AS amount FROM base"
                 "DROP TABLE amounts",
                 "CREATE VIEW amounts AS SELECT 1 AS id, 7 AS amount",
             ),
-            "unverified_column_type",
+            "float_not_exact",
         ),
         # A temp view shadows the seeded table without touching it.
         (
             ("CREATE TEMP VIEW amounts AS SELECT 1 AS id, 7 AS amount",),
-            "unverified_column_type",
+            "float_not_exact",
         ),
         # The same columns re-created by other DDL. (Identical DDL text with no
         # row write is an empty table of the adapter's types; on SQLite a row
@@ -99,7 +102,7 @@ _VIEW = "CREATE VIEW amounts AS SELECT 1 AS id, a + 0 AS amount FROM base"
                 "DROP TABLE amounts",
                 "CREATE TABLE amounts(id INTEGER, amount NUMERIC)",
             ),
-            "unverified_column_type",
+            "float_not_exact",
         ),
     ],
 )
@@ -140,7 +143,7 @@ def test_adapter_ddl_on_a_replaced_table_does_not_make_it_the_adapters():
     )
     with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
-    assert raised.value.reason == "unverified_column_type"
+    assert raised.value.reason == "float_not_exact"
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
@@ -173,7 +176,7 @@ def test_duckdb_seeded_table_replaced_by_a_view_is_refused():
     try:
         with pytest.raises(SourceTypeRefused) as raised:
             sub.query_group_state(SUM)
-        assert raised.value.reason == "unverified_column_type"
+        assert raised.value.reason == "float_not_exact"
     finally:
         sub.close()
 
@@ -286,7 +289,9 @@ def test_store_wire_still_round_trips_finite_values():
 
 def _refused_sum_registry():
     conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE amounts(id INT, amount REAL)")
+    # Untyped: a typed column of an unseeded table is PR #55's
+    # unknown_source_provenance; the stored float is the refusal here.
+    conn.execute("CREATE TABLE amounts(id, amount)")
     conn.execute("INSERT INTO amounts VALUES (1, 0.5)")
     conn.commit()
     sub = ColdRebuildSubstrate(connection=conn)
@@ -324,7 +329,8 @@ def test_duplicate_replay_of_a_refused_rebuild_reports_the_refusal(by):
 
     # Once a clean rebuild makes the shape cacheable, a replay says so too.
     sub.conn.execute("DROP TABLE amounts")
-    sub.conn.execute("CREATE TABLE amounts(id INT, amount INT)")
+    sub.conn.execute("CREATE TABLE amounts(id, amount)")
+    sub.conn.execute("INSERT INTO amounts VALUES (1, 2)")
     sub.conn.commit()
     later = _event(
         "wal_0/16B3750_0" if by == "lsn" else "e2",
@@ -340,7 +346,7 @@ def test_duplicate_replay_of_a_refused_rebuild_reports_the_refusal(by):
 
 def test_duplicate_replay_of_a_refused_topk_rebuild_reports_the_refusal():
     conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE scores(id INT, score REAL)")
+    conn.execute("CREATE TABLE scores(id, score)")
     conn.execute("INSERT INTO scores VALUES (1, 0.5)")
     conn.commit()
     sub = ColdRebuildSubstrate(connection=conn)

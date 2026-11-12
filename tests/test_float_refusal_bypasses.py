@@ -61,16 +61,19 @@ def _amounts(declared, rows):
 def test_real_sum_is_refused_when_the_predicate_rows_hold_no_float(sql):
     sub = _amounts("REAL", [(1, 1, None), (2, 2, 0.5)])
     shape = parse_sql(sql).shape
-    with pytest.raises(FloatNotExact):
+    # A typed column of an unseeded table: PR #55's reason wins.
+    with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(shape)
+    assert raised.value.reason == "unknown_source_provenance"
     decision, cache, rebuilt = sub.process_or_rebuild(
         shape,
         AggregateCache(shape),
         WriteEvent("amounts", new={"id": 3, "region": 1, "amount": None}),
     )
     assert decision.kind == DecisionKind.UNSUPPORTED and rebuilt is False
-    assert decision.reason == "uncacheable_float_aggregate"
-    assert cache.values == {} and cache.uncacheable_reason == "float_not_exact"
+    assert decision.reason == "uncacheable_source_type"
+    assert cache.values == {}
+    assert cache.uncacheable_reason == "unknown_source_provenance"
 
 
 def test_real_column_is_never_a_verified_decimal_column():
@@ -80,19 +83,32 @@ def test_real_column_is_never_a_verified_decimal_column():
         WriteEvent("amounts", new={"id": 3, "region": 1, "amount": Decimal("0.5")}),
         pk_col="id",
     )
-    with pytest.raises(FloatNotExact):
+    # A typed column of an unseeded table: PR #55's reason wins.
+    with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
+    assert raised.value.reason == "unknown_source_provenance"
     # Nor does emptying the column of values afterwards.
     sub.conn.execute("UPDATE amounts SET amount = NULL")
     sub.conn.commit()
-    with pytest.raises(FloatNotExact):
+    with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
+    assert raised.value.reason == "unknown_source_provenance"
 
 
-@pytest.mark.parametrize("declared", ["FLOATINT", "CHARREAL", "BLOBDOUBLE", "INT REAL"])
+@pytest.mark.parametrize("declared", ["CHARREAL", "BLOBDOUBLE"])
 def test_sqlite_affinity_order_is_applied_before_real(declared):
     sub = _amounts(declared, [(1, 1, None)])
     assert sub.query_group_state(SUM) == {(): (Decimal(0), 0, 1)}
+
+
+@pytest.mark.parametrize("declared", ["FLOATINT", "INT REAL"])
+def test_sqlite_integer_affinity_before_real_is_refused_as_unknown(declared):
+    # INTEGER affinity, not REAL: an unseeded INTEGER column is PR #55's
+    # unknown_source_provenance, never a REAL column's float refusal.
+    sub = _amounts(declared, [(1, 1, None)])
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.query_group_state(SUM)
+    assert raised.value.reason == "unknown_source_provenance"
 
 
 def _text_substrate():

@@ -90,7 +90,7 @@ def test_registry_clean_sql_extremum_rebuild_clears_the_refusal():
 def test_substrate_extremum_rebuild_clears_the_refusal_for_callbacks():
     # WalStreamProcessor.on_invalidate callbacks return this cache as rebuilt.
     sub = _sqlite(
-        "CREATE TABLE amounts(id INT, amount INT)",
+        "CREATE TABLE amounts(id, amount)",
         "INSERT INTO amounts VALUES (1, 5)",
     )
     cache = SortedMultisetExtremumCache(MAX)
@@ -104,7 +104,7 @@ def test_substrate_extremum_rebuild_clears_the_refusal_for_callbacks():
 
 def test_registry_clean_aggregate_rebuild_clears_the_refusal():
     sub = _sqlite(
-        "CREATE TABLE amounts(id INT, amount NUMERIC)",
+        "CREATE TABLE amounts(id, amount)",
         "INSERT INTO amounts VALUES (1, 'abc')",
     )
     cache = AggregateCache(SUM)
@@ -139,10 +139,11 @@ EXACT_JOIN = (
 
 def _pool_substrate():
     return _sqlite(
-        "CREATE TABLE orders(id INTEGER, customer_id INTEGER, region_id INTEGER,"
-        " amount REAL)",
-        "CREATE TABLE customers(id INTEGER, tier TEXT)",
-        "CREATE TABLE regions(id TEXT, name TEXT)",
+        # Untyped: a typed column of an unseeded table is PR #55's
+        # unknown_source_provenance before any value is looked at.
+        "CREATE TABLE orders(id, customer_id, region_id, amount)",
+        "CREATE TABLE customers(id, tier)",
+        "CREATE TABLE regions(id, name)",
         "INSERT INTO orders VALUES (1, 10, 7, 0.1)",
         "INSERT INTO orders VALUES (2, 10, 7, 0.2)",
         "INSERT INTO customers VALUES (10, 'gold')",
@@ -209,10 +210,12 @@ def test_real_guard_resolves_a_sanitized_column_name():
         "CREATE TABLE amounts(id INT, unit_price REAL)",
         "INSERT INTO amounts VALUES (1, NULL)",
     )
-    # The adapter's SQL spells this column "unit_price", the stored name.
+    # The adapter's SQL spells this column "unit_price", the stored name. PR
+    # #55's rule now resolves it the same way and wins (REAL is typed).
     shape = QueryShape(relation="amounts", agg_fn="sum", agg_col="unit-price")
-    with pytest.raises(FloatNotExact):
+    with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(shape)
+    assert raised.value.reason == "unknown_source_provenance"
 
 
 class _NoPragma:
@@ -236,13 +239,15 @@ def test_real_guard_fails_closed_when_the_schema_cannot_be_read():
     conn.execute("INSERT INTO amounts VALUES (1, NULL)")
     conn.commit()
     sub = ColdRebuildSubstrate(connection=_NoPragma(conn))
+    # PR #55 reads the same catalog first: unreadable, every column of an
+    # unseeded table is of unknown provenance.
     with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
-    assert raised.value.reason == "unverified_column_type"
+    assert raised.value.reason == "unknown_source_provenance"
     cache = AggregateCache(SUM)
     decision, cache, rebuilt = sub.process_or_rebuild(SUM, cache, _amount_event("e1"))
     assert decision.reason == "uncacheable_source_type" and rebuilt is False
-    assert cache.uncacheable_reason == "unverified_column_type"
+    assert cache.uncacheable_reason == "unknown_source_provenance"
 
 
 def test_adapter_seeded_columns_still_sum_exactly_with_odd_names():
@@ -271,14 +276,16 @@ def _duckdb(declared, rows=((1, None),)):
 def test_duckdb_float_column_is_refused_even_when_all_null(declared):
     sub = _duckdb(declared)
     try:
-        with pytest.raises(FloatNotExact):
+        # A typed numeric column of an unseeded table: PR #55's reason wins.
+        with pytest.raises(SourceTypeRefused) as raised:
             sub.query_group_state(SUM)
+        assert raised.value.reason == "unknown_source_provenance"
         cache = AggregateCache(SUM)
         decision, cache, rebuilt = sub.process_or_rebuild(
             SUM, cache, _amount_event("e1")
         )
-        assert decision.reason == "uncacheable_float_aggregate" and rebuilt is False
-        assert cache.uncacheable_reason == "float_not_exact"
+        assert decision.reason == "uncacheable_source_type" and rebuilt is False
+        assert cache.uncacheable_reason == "unknown_source_provenance"
     finally:
         sub.close()
 
@@ -288,18 +295,23 @@ def test_duckdb_float_column_is_refused_when_no_row_matches_the_predicate():
     sub = _duckdb("DOUBLE", [(1, 0.5)])
     try:
         shape = parse_sql("SELECT SUM(amount) FROM amounts WHERE id > 5").shape
-        with pytest.raises(FloatNotExact):
+        with pytest.raises(SourceTypeRefused) as raised:
             sub.query_group_state(shape)
+        assert raised.value.reason == "unknown_source_provenance"
     finally:
         sub.close()
 
 
 @duckdb_only
 @pytest.mark.parametrize("declared", ["DECIMAL(38, 10)", "BIGINT", "INTEGER"])
-def test_duckdb_exact_columns_are_still_certified(declared):
+def test_duckdb_exact_columns_of_an_unseeded_table_are_unknown(declared):
+    # PR #55: an insert casts into a typed numeric column, so its stored
+    # values are not evidence of what was written.
     sub = _duckdb(declared, [(1, None), (2, 5)])
     try:
-        assert sub.query_group_state(SUM) == {(): (Decimal(5), 1, 2)}
+        with pytest.raises(SourceTypeRefused) as raised:
+            sub.query_group_state(SUM)
+        assert raised.value.reason == "unknown_source_provenance"
     finally:
         sub.close()
 
@@ -322,7 +334,7 @@ def test_duckdb_adapter_seeded_decimal_column_still_sums_exactly():
 
 def _scores(values):
     return _sqlite(
-        "CREATE TABLE scores(id INT, score REAL)",
+        "CREATE TABLE scores(id, score)",
         *[f"INSERT INTO scores VALUES ({i + 1}, {v!r})" for i, v in enumerate(values)],
     )
 
@@ -367,9 +379,11 @@ def test_registry_reports_a_float_topk_rebuild_as_unsupported():
 @pytest.mark.parametrize(
     "shape, declared, value, reason, outcome",
     [
-        (SUM, "REAL", "0.5", "float_not_exact", "uncacheable_float_aggregate"),
+        # Untyped, not REAL: a REAL column of an unseeded table is PR #55's
+        # unknown_source_provenance; the stored float is the refusal here.
+        (SUM, "", "0.5", "float_not_exact", "uncacheable_float_aggregate"),
         (SUM, "TEXT", "'abc'", "invalid_evidence_type", "uncacheable_source_type"),
-        (MAX, "REAL", "0.5", "float_not_exact", "uncacheable_float_aggregate"),
+        (MAX, "", "0.5", "float_not_exact", "uncacheable_float_aggregate"),
         (MAX, "BLOB", "x'01'", "invalid_evidence_type", "uncacheable_source_type"),
     ],
 )
@@ -553,13 +567,18 @@ def test_table_recreated_as_real_behind_the_adapter_is_refused():
     sub.conn.execute("CREATE TABLE amounts(id INT, amount REAL)")
     sub.conn.execute("INSERT INTO amounts VALUES (1, NULL)")
     sub.conn.commit()
-    with pytest.raises(FloatNotExact):
+    # PR #55's write audit revokes the table first (it held no decimal).
+    with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
+    assert raised.value.reason == "unobserved_write_unverified_source"
 
 
 @duckdb_only
 def test_duckdb_declared_type_is_resolved_as_the_query_resolves_the_table():
-    sub = _duckdb("DECIMAL(10, 2)", [(1, Decimal("0.1"))])
+    # Adapter-seeded, the same data: an unseeded DECIMAL table is refused as
+    # unknown_source_provenance before the bare name is resolved.
+    sub = ColdRebuildSubstrate(backend="duckdb")
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.1")}])
     try:
         sub.conn.execute("CREATE SCHEMA other")
         sub.conn.execute("CREATE TABLE other.amounts(id INTEGER, amount DOUBLE)")
@@ -608,10 +627,12 @@ def test_duckdb_non_numeric_amount_is_refused_not_a_binder_error(declared, value
 @pytest.mark.parametrize(
     "declared", ["TINYINT", "SMALLINT", "HUGEINT", "UBIGINT", "DECIMAL(10, 2)"]
 )
-def test_duckdb_every_exact_numeric_type_is_still_certified(declared):
+def test_duckdb_every_exact_numeric_type_of_an_unseeded_table_is_unknown(declared):
     sub = _duckdb(declared, [(1, None), (2, 5)])
     try:
-        assert sub.query_group_state(SUM) == {(): (Decimal(5), 1, 2)}
+        with pytest.raises(SourceTypeRefused) as raised:
+            sub.query_group_state(SUM)
+        assert raised.value.reason == "unknown_source_provenance"
     finally:
         sub.close()
 
@@ -628,8 +649,10 @@ def test_sqlite_view_over_an_all_null_real_column_is_refused(expression):
     )
     with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
-    # An expression column declares no type at all: nothing verifies it.
-    expected = "unverified_column_type" if "+" in expression else "float_not_exact"
+    # A view's values come from tables of any type: PR #55's reason wins
+    # (before the merge: unverified_column_type for the expression column,
+    # float_not_exact for the others).
+    expected = "unknown_source_provenance"
     assert raised.value.reason == expected
     cache = AggregateCache(SUM)
     decision, cache, rebuilt = sub.process_or_rebuild(SUM, cache, _amount_event("e1"))
@@ -662,30 +685,6 @@ _INT_B = ("CREATE TABLE b(id INT, q INT, p INT)", "INSERT INTO b VALUES (1, 2, 3
             (*_INT_B, "CREATE TABLE amounts AS SELECT id, q * p AS amount FROM b"),
             (Decimal(6), 1, 1),
         ),
-        (
-            (
-                *_INT_B,
-                "INSERT INTO b VALUES (2, 4, 5)",
-                "CREATE VIEW amounts AS SELECT id, q * p AS amount FROM b",
-            ),
-            (Decimal(26), 2, 2),
-        ),
-        (
-            (
-                *_INT_B,
-                "INSERT INTO b VALUES (2, NULL, NULL)",
-                "CREATE VIEW amounts AS SELECT id, COALESCE(q, 0) AS amount FROM b",
-            ),
-            (Decimal(2), 2, 2),
-        ),
-        (
-            (
-                "CREATE TABLE b(c INT, a INT)",
-                "INSERT INTO b VALUES (1, 2), (1, 3), (2, 4)",
-                "CREATE VIEW amounts AS SELECT c AS id, SUM(a) AS amount FROM b GROUP BY c",
-            ),
-            (Decimal(9), 2, 2),
-        ),
     ],
 )
 def test_untyped_external_column_holding_exact_values_is_still_certified(
@@ -699,10 +698,43 @@ def test_untyped_external_column_holding_exact_values_is_still_certified(
     assert cache.values == {(): expected[0]}
 
 
+@pytest.mark.parametrize(
+    "statements",
+    [
+        (
+            *_INT_B,
+            "INSERT INTO b VALUES (2, 4, 5)",
+            "CREATE VIEW amounts AS SELECT id, q * p AS amount FROM b",
+        ),
+        (
+            *_INT_B,
+            "INSERT INTO b VALUES (2, NULL, NULL)",
+            "CREATE VIEW amounts AS SELECT id, COALESCE(q, 0) AS amount FROM b",
+        ),
+        (
+            "CREATE TABLE b(c INT, a INT)",
+            "INSERT INTO b VALUES (1, 2), (1, 3), (2, 4)",
+            "CREATE VIEW amounts AS SELECT c AS id, SUM(a) AS amount FROM b GROUP BY c",
+        ),
+    ],
+)
+def test_view_over_exact_values_is_of_unknown_provenance(statements):
+    # These were certified before the merge (26, 2 and 9). PR #55: a view's
+    # values come from tables of any type, so any view is refused.
+    sub = _sqlite(*statements)
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.query_group_state(SUM)
+    assert raised.value.reason == "unknown_source_provenance"
+    cache = AggregateCache(SUM)
+    decision, cache, rebuilt = sub.process_or_rebuild(SUM, cache, _amount_event("e1"))
+    assert rebuilt is False
+    assert cache.uncacheable_reason == "unknown_source_provenance"
+
+
 def test_join_over_an_untyped_aggregate_side_is_still_certified():
     sub = _sqlite(
-        "CREATE TABLE orders(id, customer_id INTEGER, amount)",
-        "CREATE TABLE customers(id INTEGER, tier TEXT)",
+        "CREATE TABLE orders(id, customer_id, amount)",
+        "CREATE TABLE customers(id, tier)",
         "INSERT INTO orders VALUES (1, 10, 2), (2, 10, 3)",
         "INSERT INTO customers VALUES (10, 'gold')",
     )
@@ -733,10 +765,10 @@ def test_untyped_external_column_with_no_value_is_unverified():
 
 def test_expression_view_float_outside_the_predicate_is_still_refused():
     # Only NULLs match the predicate, but the column demonstrably holds floats.
+    # An untyped table with the same data: PR #55 refuses any view first.
     sub = _sqlite(
-        "CREATE TABLE base(id INT, a REAL)",
-        "INSERT INTO base VALUES (1, NULL), (9, 0.5)",
-        "CREATE VIEW amounts AS SELECT id, a + 0 AS amount FROM base",
+        "CREATE TABLE amounts(id, amount)",
+        "INSERT INTO amounts VALUES (1, NULL), (9, 0.5)",
     )
     shape = parse_sql("SELECT SUM(amount) FROM amounts WHERE id < 5").shape
     with pytest.raises(FloatNotExact):
@@ -753,8 +785,10 @@ def test_all_null_real_generated_column_is_refused(kind):
         f" amount REAL GENERATED ALWAYS AS (a * 1.0) {kind})",
         "INSERT INTO amounts(id, a) VALUES (1, NULL)",
     )
-    with pytest.raises(FloatNotExact):
+    # A typed (generated) column of an unseeded table: PR #55's reason wins.
+    with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
+    assert raised.value.reason == "unknown_source_provenance"
 
 
 # --- DuckDB precedence, exact types and the NULL placeholder --------------
@@ -783,13 +817,18 @@ def test_float_wins_over_text_in_an_adapter_column_on_both_backends(backend):
 
 @duckdb_only
 @pytest.mark.parametrize("declared", ["BIGNUM", "VARINT"])
-def test_duckdb_bignum_is_an_exact_type(declared):
+def test_duckdb_bignum_is_a_typed_numeric_column(declared):
+    # BIGNUM casts what is inserted into it like any numeric type: PR #55's
+    # list of typed numeric columns includes it (it did not before the merge,
+    # and this column was then certified from cast values).
     big = 123456789012345678901234567890123456789012345
     sub = ColdRebuildSubstrate(backend="duckdb")
     try:
         sub.conn.execute(f"CREATE TABLE amounts(id INTEGER, amount {declared})")
         sub.conn.execute(f"INSERT INTO amounts VALUES (1, {big}), (2, 1)")
-        assert sub.query_group_state(SUM) == {(): (Decimal(big + 1), 2, 2)}
+        with pytest.raises(SourceTypeRefused) as raised:
+            sub.query_group_state(SUM)
+        assert raised.value.reason == "unknown_source_provenance"
     finally:
         sub.close()
 
@@ -834,6 +873,7 @@ def test_duckdb_placeholder_changed_behind_the_adapter_is_refused(statements):
             sub.conn.execute(statement)
         with pytest.raises(SourceTypeRefused) as raised:
             sub.query_group_state(SUM)
-        assert raised.value.reason == "invalid_evidence_type"
+        # Changed behind the adapter: PR #55's write audit refuses it first.
+        assert raised.value.reason == "unobserved_write_unverified_source"
     finally:
         sub.close()

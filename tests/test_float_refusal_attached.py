@@ -2,9 +2,10 @@
 # Copyright: Copyright 2026 Jeremy Carroll
 """Refusals hold against attached catalog objects, missing columns and wires.
 
-- A trigger (or index) attached to a seeded table is part of its identity: a
-  trigger rewrites values inside the adapter's own write, where the write
-  audit counts its changes as the adapter's. Every rebuild path refuses.
+- A trigger attached to a seeded table is part of its recorded definition
+  (PR #55's write audit): it rewrites values inside the adapter's own write.
+  Every rebuild path refuses. An index is not: it stores no values, and a
+  UNIQUE one can only make an adapter write fail (no REPLACE or upsert).
 - Every row-fetch path (``fetch_table_rows``, TopK) refuses a replaced table.
 - Any column a shape reads that an external relation lacks is refused
   (SQLite would read it as a string literal).
@@ -109,7 +110,9 @@ def test_trigger_present_before_any_adapter_write_is_refused():
     sub.conn.execute(_TRIGGERS["rewrites the inserted row"].format(temp=""))
     with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
-    assert raised.value.reason == "unverified_column_type"
+    # PR #55's reason: the table is revoked, its decimal columns count as
+    # float evidence.
+    assert raised.value.reason == "float_not_exact"
 
 
 def test_trigger_on_another_table_writing_a_seeded_table_is_refused():
@@ -131,7 +134,6 @@ def test_trigger_on_an_unseeded_table_writing_a_seeded_table_is_refused():
         "CREATE TRIGGER t AFTER INSERT ON log BEGIN "
         "UPDATE amounts SET amount = 0.1; END"
     )
-    sub._sync_observed_changes()
     sub.apply_write_event(_event("e1", relation="log"), pk_col="id")
     _assert_refused_everywhere(sub)
 
@@ -157,33 +159,39 @@ def test_trigger_dropped_after_an_adapter_write_stays_refused_until_reseed():
     assert sub.query_group_state(SUM) == {(): (Decimal("0.5"), 1, 1)}
 
 
-def test_index_added_to_a_seeded_table_is_refused():
-    # An index changes no value, but a UNIQUE one changes what a write does
-    # (it fails, or REPLACE deletes): any object the adapter did not attach
-    # is refused rather than judged.
+def test_index_added_to_a_seeded_table_is_still_certified():
+    # PR #55's rule: an index stores no values. A UNIQUE one changes what a
+    # write does only through REPLACE or an upsert, which the adapter never
+    # issues on a seeded table: a conflicting adapter write fails and rolls
+    # back (tests/test_unobserved_write_scope.py pins that).
     sub = _seeded()
     sub.conn.execute("CREATE UNIQUE INDEX ix ON amounts(id)")
-    with pytest.raises(SourceTypeRefused) as raised:
-        sub.query_group_state(SUM)
-    assert raised.value.reason == "unverified_column_type"
+    sub.conn.commit()
+    assert sub.query_group_state(SUM) == {(): (Decimal("0.5"), 1, 1)}
+    sub.apply_write_event(_event("e1"), pk_col="id")
+    assert sub.query_group_state(SUM) == {(): (Decimal("0.75"), 2, 2)}
 
 
 @duckdb_only
-@pytest.mark.parametrize(
-    "statement",
-    [
-        "CREATE INDEX ix ON amounts(id)",
-        "ALTER TABLE amounts ALTER amount SET DEFAULT 0.1",
-    ],
-)
-def test_duckdb_object_attached_to_a_seeded_table_is_refused(statement):
-    # DuckDB has no triggers; an index or a default changes its identity.
+def test_duckdb_default_added_to_a_seeded_table_is_refused():
+    # DuckDB has no triggers; a default changes the table's DDL, which is
+    # part of its recorded definition (PR #55's reason wins).
     sub = _seeded("duckdb")
     try:
-        sub.conn.execute(statement)
+        sub.conn.execute("ALTER TABLE amounts ALTER amount SET DEFAULT 0.1")
         with pytest.raises(SourceTypeRefused) as raised:
             sub.query_group_state(SUM)
-        assert raised.value.reason == "unverified_column_type"
+        assert raised.value.reason == "float_not_exact"
+    finally:
+        sub.close()
+
+
+@duckdb_only
+def test_duckdb_index_added_to_a_seeded_table_is_still_certified():
+    sub = _seeded("duckdb")
+    try:
+        sub.conn.execute("CREATE INDEX ix ON amounts(id)")
+        assert sub.query_group_state(SUM) == {(): (Decimal("0.5"), 1, 1)}
     finally:
         sub.close()
 
@@ -195,7 +203,6 @@ def _replaced_scores():
     sub = ColdRebuildSubstrate()
     sub.conn.execute("CREATE TABLE base(a REAL)")
     sub.conn.execute("INSERT INTO base VALUES (0.1)")
-    sub._sync_observed_changes()
     sub.create_and_seed_table("scores", [{"id": 1, "score": Decimal("0.5")}])
     sub.conn.execute("DROP TABLE scores")
     sub.conn.execute("CREATE VIEW scores AS SELECT 1 AS id, a + 0 AS score FROM base")
@@ -210,7 +217,7 @@ def test_row_fetch_paths_refuse_a_replaced_seeded_table():
     sub = _replaced_scores()
     with pytest.raises(SourceTypeRefused) as raised:
         sub.fetch_table_rows("scores", preserve_types=True)
-    assert raised.value.reason == "unverified_column_type"
+    assert raised.value.reason == "float_not_exact"
 
     shape = _topk_shape()
     cache = TopKCache(shape)
@@ -231,7 +238,7 @@ def test_row_fetch_paths_refuse_a_replaced_seeded_table():
         WriteEvent("scores", new={"id": 9, "score": Decimal(1)}, event_id="t2")
     )
     assert result["rebuild_decision"] == "unsupported"
-    assert result["uncacheable_reason"] == "unverified_column_type"
+    assert result["uncacheable_reason"] == "float_not_exact"
     assert store.get(shape.name) is None
 
 
@@ -240,8 +247,10 @@ def test_row_fetch_paths_refuse_a_replaced_seeded_table():
 
 def _external():
     conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE a(id INTEGER, amount INTEGER)")
-    conn.execute("CREATE TABLE c(id INTEGER, tier TEXT)")
+    # Untyped: PR #55 refuses a typed column of an unseeded table outright
+    # (unknown_source_provenance) before any column is looked up.
+    conn.execute("CREATE TABLE a(id, amount)")
+    conn.execute("CREATE TABLE c(id, tier)")
     conn.execute("INSERT INTO a VALUES (1, 2), (2, 3)")
     conn.execute("INSERT INTO c VALUES (1, 'gold')")
     conn.commit()
@@ -388,20 +397,27 @@ class _Refusing:
         return getattr(self._conn, name)
 
 
-def test_unreadable_catalog_refuses_a_seeded_table():
+@pytest.mark.parametrize(
+    "fragment", ["sqlite_master", "type = 'trigger'", "PRAGMA table_info"]
+)
+def test_unreadable_catalog_refuses_a_seeded_table(fragment):
     sub = _seeded()
-    sub.conn = _Refusing(sub.conn, "sqlite_master")
-    with pytest.raises(SourceTypeRefused) as raised:
+    # Anything changed since the last read: the definition is compared again.
+    sub.conn.execute("CREATE TABLE other(x)")
+    sub.conn.commit()
+    sub.conn = _Refusing(sub.conn, fragment)
+    # PR #55's definition check fails the read: no answer is certified.
+    with pytest.raises(sqlite3.OperationalError):
         sub.query_group_state(SUM)
-    assert raised.value.reason == "unverified_column_type"
 
 
 def test_catalog_unreadable_from_the_seed_on_is_never_the_adapters():
     sub = ColdRebuildSubstrate()
-    sub.conn = _Refusing(sub.conn, "sqlite_master")
+    sub.conn = _Refusing(sub.conn, "type = 'trigger'")
     # Nothing recorded at the seed: an unreadable catalog then and now
-    # must not compare equal.
-    sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
+    # must not compare equal. PR #55 fails the seed itself.
+    with pytest.raises(sqlite3.OperationalError):
+        sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
     with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
     assert raised.value.reason == "unverified_column_type"
@@ -416,10 +432,23 @@ def test_unreadable_values_refuse_the_duckdb_placeholder():
         sub.conn = _Refusing(sub.conn, "SELECT DISTINCT typeof")
         with pytest.raises(SourceTypeRefused) as raised:
             sub.query_group_state(SUM)
-        assert raised.value.reason in (
-            "unverified_column_type",
-            "invalid_evidence_type",
-        )
+        # Written behind the adapter: PR #55's reason wins.
+        assert raised.value.reason == "unobserved_write_unverified_source"
+    finally:
+        sub.conn._conn.close()
+
+
+@duckdb_only
+def test_unreadable_values_refuse_the_duckdb_placeholder_without_a_write():
+    # The same guard with nothing written behind the adapter (PR #55 has no
+    # reason of its own to give): the placeholder's values cannot be read.
+    sub = ColdRebuildSubstrate(backend="duckdb")
+    try:
+        sub.create_and_seed_table("amounts", [{"id": 1, "amount": None}])
+        sub.conn = _Refusing(sub.conn, "SELECT DISTINCT typeof")
+        with pytest.raises(SourceTypeRefused) as raised:
+            sub.query_group_state(SUM)
+        assert raised.value.reason == "unverified_column_type"
     finally:
         sub.conn._conn.close()
 
@@ -437,7 +466,9 @@ def test_unreadable_values_refuse_an_untyped_external_column():
 
 def _refused_topk_registry():
     conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE scores(id INT, score REAL)")
+    # Untyped: a typed column of an unseeded table is refused as
+    # unknown_source_provenance; the stored float is the refusal here.
+    conn.execute("CREATE TABLE scores(id, score)")
     conn.execute("INSERT INTO scores VALUES (1, 0.5)")
     conn.commit()
     sub = ColdRebuildSubstrate(connection=conn)
@@ -453,7 +484,7 @@ def _refused_topk_registry():
 
 def _fix_scores(sub):
     sub.conn.execute("DROP TABLE scores")
-    sub.conn.execute("CREATE TABLE scores(id INT, score INT)")
+    sub.conn.execute("CREATE TABLE scores(id, score)")
     sub.conn.commit()
 
 
@@ -528,3 +559,134 @@ def test_register_shape_still_publishes_a_built_state():
         SUM, runtime_state=AggregateCache.from_rows(SUM, [{"amount": Decimal(2)}])
     )
     assert store.get(SUM.name) == {(): Decimal(2)}
+
+
+# --- merge with PR #55: one precedence, and its rule for every column -----
+
+
+def _plain(*statements):
+    conn = sqlite3.connect(":memory:")
+    for statement in statements:
+        conn.execute(statement)
+    conn.commit()
+    return ColdRebuildSubstrate(connection=conn)
+
+
+@pytest.mark.parametrize(
+    "column_sql",
+    [
+        "unit_price INT",
+        "a, unit_price INT GENERATED ALWAYS AS (a) VIRTUAL",
+        "a, unit_price INT GENERATED ALWAYS AS (a) STORED",
+    ],
+    ids=["sanitized-name", "generated-virtual", "generated-stored"],
+)
+def test_unknown_provenance_covers_every_way_the_adapter_reads_a_column(column_sql):
+    # INTEGER affinity turns the written text '5' into 5. PR #55 refuses such
+    # a column of an unseeded table; before the merge fix its check compared
+    # the shape's raw name ("unit-price", which the adapter's SQL reads as
+    # unit_price) and skipped generated columns (PRAGMA table_info omits
+    # them), so both were certified as 5.
+    fill = "a" if column_sql.startswith("a,") else "unit_price"
+    sub = _plain(
+        f"CREATE TABLE amounts(id, {column_sql})",
+        f"INSERT INTO amounts(id, {fill}) VALUES (1, '5')",
+    )
+    for agg_col in ("unit-price", "unit_price"):
+        shape = QueryShape(relation="amounts", agg_fn="sum", agg_col=agg_col)
+        with pytest.raises(SourceTypeRefused) as raised:
+            sub.query_group_state(shape)
+        assert raised.value.reason == "unknown_source_provenance"
+
+
+def _written_behind(sub):
+    sub.conn.execute("UPDATE amounts SET id = id")
+    sub.conn.commit()
+    return sub
+
+
+def _seeded_with(amount):
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": amount}])
+    return sub
+
+
+# One order on every path: PR #55's provenance refusals first (an unseeded
+# typed column or view, then a table written behind the adapter), then this
+# lane's checks (a column the relation lacks, the declared type, the values).
+_PRECEDENCE = [
+    # Unseeded, typed, and the shape reads a missing column too.
+    (
+        lambda: _plain("CREATE TABLE amounts(id INT, amount INT)"),
+        "SELECT g, SUM(amount) FROM amounts GROUP BY g",
+        "unknown_source_provenance",
+    ),
+    # Unseeded view over a float, missing column too.
+    (
+        lambda: _plain(
+            "CREATE TABLE base(a)",
+            "INSERT INTO base VALUES (0.5)",
+            "CREATE VIEW amounts AS SELECT 1 AS id, a AS amount FROM base",
+        ),
+        "SELECT g, SUM(amount) FROM amounts GROUP BY g",
+        "unknown_source_provenance",
+    ),
+    # Untyped: the missing column before the stored float.
+    (
+        lambda: _plain(
+            "CREATE TABLE amounts(id, amount)", "INSERT INTO amounts VALUES (1, 0.5)"
+        ),
+        "SELECT g, SUM(amount) FROM amounts GROUP BY g",
+        "unverified_column_type",
+    ),
+    (
+        lambda: _plain(
+            "CREATE TABLE amounts(id, amount)", "INSERT INTO amounts VALUES (1, 0.5)"
+        ),
+        "SELECT SUM(amount) FROM amounts",
+        "float_not_exact",
+    ),
+    # Seeded, written behind the adapter: PR #55 names the decimal column a
+    # float column, and any other column unverified.
+    (
+        lambda: _written_behind(_seeded_with(Decimal("0.5"))),
+        "SELECT SUM(amount) FROM amounts",
+        "float_not_exact",
+    ),
+    (
+        lambda: _written_behind(_seeded_with(5)),
+        "SELECT SUM(amount) FROM amounts",
+        "unobserved_write_unverified_source",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "make, sql, reason",
+    _PRECEDENCE,
+    ids=[
+        "typed-and-missing",
+        "view-and-missing",
+        "untyped-missing-and-float",
+        "untyped-float",
+        "seeded-written-decimal",
+        "seeded-written-integer",
+    ],
+)
+def test_one_refusal_precedence_on_every_path(make, sql, reason):
+    shape = parse_sql(sql).shape
+    with pytest.raises(SourceTypeRefused) as raised:
+        make().query_group_state(shape)
+    assert raised.value.reason == reason
+    cache = AggregateCache(shape)
+    event = WriteEvent("amounts", new={"id": 9, "amount": Decimal(1)}, event_id="e1")
+    decision, cache, rebuilt = make().process_or_rebuild(shape, cache, event)
+    assert decision.kind == DecisionKind.UNSUPPORTED and rebuilt is False
+    assert cache.uncacheable_reason == reason
+    if not shape.group_cols:
+        ext = SortedMultisetExtremumCache(
+            QueryShape(relation="amounts", agg_fn="max", agg_col="amount")
+        )
+        with pytest.raises(SourceTypeRefused) as raised:
+            make().rebuild_extremum_cache(ext)
+        assert raised.value.reason == reason

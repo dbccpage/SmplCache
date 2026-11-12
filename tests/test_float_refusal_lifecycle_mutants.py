@@ -47,14 +47,26 @@ def _external(declared, rows):
 )
 def test_every_real_affinity_spelling_refuses_an_all_null_sum(declared):
     sub = _external(declared, [(1, None)])
-    with pytest.raises(FloatNotExact):
+    # A typed column of an unseeded table: PR #55's reason wins.
+    with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
+    assert raised.value.reason == "unknown_source_provenance"
 
 
-@pytest.mark.parametrize("declared", ["INTEGER", "NUMERIC", "TEXT", "POINT"])
+@pytest.mark.parametrize("declared", ["TEXT"])
 def test_non_real_affinity_all_null_sum_is_still_certified(declared):
     sub = _external(declared, [(1, None)])
     assert sub.query_group_state(SUM) == {(): (Decimal(0), 0, 1)}
+
+
+@pytest.mark.parametrize("declared", ["INTEGER", "NUMERIC", "POINT"])
+def test_converting_affinity_all_null_sum_is_of_unknown_provenance(declared):
+    # Certified before the merge. PR #55: INTEGER and NUMERIC affinity (POINT
+    # is NUMERIC) convert what is written, so an unseeded one is refused.
+    sub = _external(declared, [(1, None)])
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.query_group_state(SUM)
+    assert raised.value.reason == "unknown_source_provenance"
 
 
 def test_blob_topk_order_value_is_unsupported_source_type():
@@ -92,7 +104,9 @@ def test_refused_extremum_never_repairs_a_same_relation_insert():
 
 
 def test_registry_marks_a_refused_extremum_cache():
-    sub = _external("REAL", [(1, 0.5)])
+    # Untyped, the same data: an unseeded REAL column is PR #55's
+    # unknown_source_provenance; the stored float is the refusal here.
+    sub = _external("", [(1, 0.5)])
     cache = SortedMultisetExtremumCache(MAX)
     registry = RegisteredShapesRegistry(InMemoryStoreAdapter())
     registry.register_shape(MAX, runtime_state=cache, substrate=sub)

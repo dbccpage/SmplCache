@@ -43,7 +43,9 @@ SUM = QueryShape(relation="amounts", agg_fn="sum", agg_col="amount")
 
 def _scores_substrate(values):
     conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE scores(id INT, score REAL)")
+    # Untyped: a typed column of an unseeded table is PR #55's
+    # unknown_source_provenance; the stored floats are the refusal here.
+    conn.execute("CREATE TABLE scores(id, score)")
     conn.executemany(
         "INSERT INTO scores VALUES (?, ?)", [(i + 1, v) for i, v in enumerate(values)]
     )
@@ -115,18 +117,28 @@ def test_external_text_amount_is_source_type_refused_not_plain_type_error():
 
 def test_external_all_null_real_amount_refuses_real_affinity():
     sub = _external_amounts("REAL", [(1, None), (2, None)])
-    with pytest.raises(FloatNotExact):
+    # A typed column of an unseeded table: PR #55's reason wins.
+    with pytest.raises(SourceTypeRefused) as info:
         sub.query_group_state(SUM)
+    assert info.value.reason == "unknown_source_provenance"
     cache = AggregateCache(SUM)
     event = WriteEvent("amounts", new={"id": 9, "amount": Decimal(1)}, event_id="e1")
     decision, cache, rebuilt = sub.process_or_rebuild(SUM, cache, event, pk_col="id")
     assert decision.kind == DecisionKind.UNSUPPORTED and rebuilt is False
-    assert cache.uncacheable_reason == "float_not_exact"
+    assert cache.uncacheable_reason == "unknown_source_provenance"
 
 
 def test_integer_and_numeric_external_columns_still_sum_exactly():
-    sub = _external_amounts("INTEGER", [(1, None), (2, 5)])
+    # Adapter-seeded, the same data: an unseeded INTEGER column is PR #55's
+    # unknown_source_provenance.
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table(
+        "amounts", [{"id": 1, "amount": None}, {"id": 2, "amount": 5}]
+    )
     assert sub.query_group_state(SUM) == {(): (Decimal(5), 1, 2)}
+    with pytest.raises(SourceTypeRefused) as info:
+        _external_amounts("INTEGER", [(1, None), (2, 5)]).query_group_state(SUM)
+    assert info.value.reason == "unknown_source_provenance"
 
 
 @pytest.mark.parametrize(

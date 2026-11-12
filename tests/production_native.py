@@ -2579,54 +2579,177 @@ def test_production_native_first_start_on_a_fresh_database_is_serialized(indices
         assert errors == []
 
 
+def _origin_present(conn, name):
+    return (
+        conn.execute(
+            "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
 @pytest.mark.parametrize("dropped", ["own", "other"])
-def test_production_native_missing_pool_origin_is_refused_not_looped(
+def test_production_native_missing_pool_origin_is_recreated_not_looped(
     monkeypatch, dropped
 ):
     """SUC-2: with a pool origin missing, a control write under it could not
     be filtered, and the worker would decode each of its own publications
-    and publish again without end. The source refuses by name instead (as
-    with the single origin before the pool), and a control write recreates
-    its own origin before it writes."""
+    and publish again without end. The source never peeks then. It recreates
+    the missing origins (no namespace may be running that would), refuses
+    that one poll without blocking the namespace, and the next poll carries
+    on: one source transaction is exactly one generation."""
     from smplcache.production import control_origin_index, control_origin_names
 
     with scratch_database() as (dsn, oid):
         monkeypatch.setenv("SMPL_TEST_PG_DSN", dsn)
         with native() as s:
-            conn, authority = s["conn"], s["publisher"].authority
+            conn = s["conn"]
             pool = control_origin_names(oid)[:4]
             own = control_origin_index(s["namespace"])
             target = pool[own if dropped == "own" else (own + 1) % 4]
-
-            def present(name):
-                return (
-                    conn.execute(
-                        "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (name,)
-                    ).fetchone()
-                    is not None
-                )
-
-            assert all(present(name) for name in pool)
+            assert all(_origin_present(conn, name) for name in pool)
             catch_up(s)
             generation = s["authority"].view()[0]["generation"]
             conn.execute("SELECT pg_replication_origin_drop(%s)", (target,))
             conn.execute(f'INSERT INTO "{s["schema"]}".items VALUES (70, 1, 1)')
-            with pytest.raises(ProductionError, match="control_origin_required"):
+            with pytest.raises(ProductionError, match="^control_origin_recreated$"):
                 s["worker"].poll()
+            doc = s["authority"].view()[0]
+            assert (doc["generation"], doc["status"]) == (generation, "ready")
+            assert all(_origin_present(conn, name) for name in pool)
+            polls = [s["worker"].poll() for _ in range(15)]
+            assert polls[0] is True and not any(polls[2:]), polls
+            assert s["authority"].view()[0]["generation"] == generation + 1
+            assert_oracle(s)
+
+
+def test_production_native_missing_pool_origin_that_cannot_be_recreated_is_refused(
+    monkeypatch,
+):
+    """If the source cannot recreate a missing pool origin (here its pool lock
+    is held elsewhere for longer than the short wait), it refuses by name and
+    blocks, as before: it never peeks with an incomplete origin filter."""
+    import psycopg
+
+    from smplcache.production import (
+        _origin_lock_key,
+        control_origin_index,
+        control_origin_names,
+    )
+
+    with scratch_database() as (dsn, oid):
+        monkeypatch.setenv("SMPL_TEST_PG_DSN", dsn)
+        with native() as s:
+            conn = s["conn"]
+            pool = control_origin_names(oid)[:4]
+            other = (control_origin_index(s["namespace"]) + 1) % 4
+            catch_up(s)
+            generation = s["authority"].view()[0]["generation"]
+            conn.execute("SELECT pg_replication_origin_drop(%s)", (pool[other],))
+            conn.execute(f'INSERT INTO "{s["schema"]}".items VALUES (70, 1, 1)')
+            with psycopg.connect(dsn, autocommit=True) as holder:
+                holder.execute(
+                    "SELECT pg_advisory_lock(%s)", (_origin_lock_key(other),)
+                )
+                started = time.monotonic()
+                with pytest.raises(ProductionError, match="^control_origin_required$"):
+                    s["worker"].poll()
+                assert time.monotonic() - started < 4
             doc = s["authority"].view()[0]
             assert doc["generation"] == generation
             assert (doc["status"], doc["reason"]) == (
                 "blocked",
                 "control_origin_required",
             )
-            # The block itself was a control write: it ran under the
-            # namespace's origin, recreating it first if it was the one gone.
-            assert present(pool[own])
-            assert present(target) is (dropped == "own")
-            with authority._connection(True) as control:
-                assert control.execute(
-                    "SELECT pg_replication_origin_session_is_setup()"
-                ).fetchone()[0]
+            assert not _origin_present(conn, pool[other])
+
+
+def test_production_native_start_does_not_wait_on_a_held_pool_lock():
+    """SUC-2: a pool lock held for long (a writer hung mid-write) must stall
+    only that pool position's writes. Starting an authority, on any pool
+    position, takes no pool lock when the table and the pool exist."""
+    import psycopg
+
+    from smplcache.production import _origin_lock_key
+
+    with scratch_database() as (dsn, _):
+
+        def connect():
+            return psycopg.connect(dsn, connect_timeout=5)
+
+        Authority(connect, _pool_namespace("held-a", 0), postgres=True)
+        with psycopg.connect(dsn, autocommit=True) as holder:
+            holder.execute("SELECT pg_advisory_lock(%s)", (_origin_lock_key(1),))
+            time.sleep(5.5)  # longer than the control lock timeout
+            for index in (0, 1, 2):
+                started = time.monotonic()
+                authority = Authority(
+                    connect, _pool_namespace("held-b", index), postgres=True
+                )
+                assert time.monotonic() - started < 2, index
+                # Reads take no pool lock either.
+                with pytest.raises(ProductionError, match="authority_uninitialized"):
+                    authority.view()
+            # A write on another pool position does not wait for the holder.
+            started = time.monotonic()
+            with Authority(
+                connect, _pool_namespace("held-b", 0), postgres=True
+            )._connection(True):
+                pass
+            assert time.monotonic() - started < 2
+
+
+def test_production_native_start_names_a_lock_it_cannot_get(monkeypatch):
+    """A start that must create a missing pool origin, or the control table,
+    waits for that one lock only, and a lock it cannot get in time is a named
+    refusal, not a raw statement cancellation."""
+    import psycopg
+
+    import smplcache.production as production
+
+    monkeypatch.setattr(production, "CONTROL_LOCK_WAIT_MS", 600)
+    with scratch_database() as (dsn, oid):
+
+        def connect():
+            return psycopg.connect(dsn, connect_timeout=5)
+
+        pool = production.control_origin_names(oid)[:4]
+        with psycopg.connect(dsn, autocommit=True) as holder:
+            holder.execute(
+                "SELECT pg_advisory_lock(%s)", (production.CONTROL_INIT_LOCK_KEY,)
+            )
+            with pytest.raises(ProductionError, match="^control_init_lock_timeout$"):
+                Authority(connect, "named-a", postgres=True)
+            holder.execute("SELECT pg_advisory_unlock_all()")
+            Authority(connect, "named-a", postgres=True)
+            assert all(_origin_present(holder, name) for name in pool)
+            holder.execute("SELECT pg_replication_origin_drop(%s)", (pool[2],))
+            holder.execute(
+                "SELECT pg_advisory_lock(%s)", (production._origin_lock_key(2),)
+            )
+            started = time.monotonic()
+            with pytest.raises(ProductionError, match="^control_origin_lock_timeout$"):
+                Authority(connect, _pool_namespace("named-b", 0), postgres=True)
+            assert time.monotonic() - started < 3
+            holder.execute("SELECT pg_advisory_unlock_all()")
+            # Only the missing origin is created, under its own lock.
+            holder.execute(
+                "SELECT pg_advisory_lock(%s)", (production._origin_lock_key(1),)
+            )
+            Authority(connect, _pool_namespace("named-b", 0), postgres=True)
+            assert all(_origin_present(holder, name) for name in pool)
+
+
+def test_production_native_settled_read_is_not_decoded():
+    """A settled read only locks the row. Logical decoding emits nothing for
+    such a transaction, so the worker does not see it and does not publish."""
+    with native() as s:
+        catch_up(s)
+        generation = s["authority"].view()[0]["generation"]
+        for _ in range(3):
+            s["authority"].settled()
+        assert [s["worker"].poll() for _ in range(8)] == [False] * 8
+        assert s["authority"].view()[0]["generation"] == generation
 
 
 def test_production_native_control_write_recreates_its_dropped_origin(monkeypatch):

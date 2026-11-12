@@ -18,14 +18,28 @@ replication-origin state entry for every origin that has been used, until it is
 dropped. SmplCache therefore uses a fixed pool of `CONTROL_ORIGIN_POOL` (4)
 origins per database, named `smplcache_control_v1_<dboid>_p<0..3>`; a namespace
 always uses the pool origin chosen by its SHA-256 hash, and a session advisory
-lock keyed on that origin serializes only the namespaces that share it. The
-first authority to start on a database creates the control table and the whole
-pool, under a separate database-wide init lock. The source filters exactly
-those four names and the per-database origin `smplcache_control_v1_<dboid>` of
-older releases. It refuses with `control_origin_required` while any pool origin
-is missing, because a control write under a missing origin could not be
-filtered; a control write recreates its own origin first if it was dropped, so
-no control write ever runs without one. The cost is at most four state entries
+lock keyed on that origin serializes only the namespaces that share it. An
+authority that starts reads what exists without a lock and creates only what
+is missing: the control table under a separate database-wide init lock, and a
+missing pool origin under that origin's own lock, one lock at a time. A start
+on a database that has both therefore takes no shared lock, and a pool lock
+held for long (a writer hung mid-write) delays only writes on that pool
+origin. A start that cannot get the one lock it needs within five seconds
+refuses with `control_init_lock_timeout` or `control_origin_lock_timeout`.
+The source filters exactly those four names and the per-database origin
+`smplcache_control_v1_<dboid>` of older releases, and never peeks while a pool
+origin is missing, because a control write under a missing origin could not be
+filtered. A control write recreates its own origin first if it was dropped, so
+no control write ever runs without one. A poll that finds a pool origin
+missing recreates it the same way (waiting at most one second for its lock)
+and ends with the transient `control_origin_recreated`, which does not block
+the namespace; the next poll carries on. If it cannot (the source role may not
+create origins, or the lock is held), it refuses with
+`control_origin_required` and blocks until a new snapshot; starting any
+authority on the database also recreates the pool. Do not drop control origins
+while workers run: a recreated origin can get a different identifier, and
+control writes made under the old one and not yet decoded each cost one empty
+generation. The cost is at most four state entries
 per database (five where the older origin was used) however many namespaces
 exist, and creating or deleting a namespace never creates or releases an
 origin. In PostgreSQL 16, `max_replication_slots` sizes two separate

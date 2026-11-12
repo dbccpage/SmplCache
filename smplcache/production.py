@@ -132,6 +132,95 @@ CONTROL_INIT_LOCK_KEY = int.from_bytes(
 )
 
 
+# How long a start waits for the one lock it needs to create something that
+# is missing (the control table, or a pool origin). A start that finds
+# everything in place takes no lock at all.
+CONTROL_LOCK_WAIT_MS = 5000
+
+
+def _lock_unless(
+    conn: Any, key: int, wait_ms: int, reason: str, done: Callable[[], bool]
+) -> bool:
+    """Take session advisory lock ``key``, unless ``done()`` comes true first.
+
+    Returns whether the lock is now held. A lock that stays taken while the
+    work stays undone for ``wait_ms`` is refused with ``reason``. The lock is
+    polled, not waited for, so the refusal is a named one and the connection
+    stays usable; nothing is held or left open between polls.
+    """
+    deadline = time.monotonic_ns() + wait_ms * 1_000_000
+    while True:
+        finished = done()
+        got = (
+            not finished
+            and conn.execute("SELECT pg_try_advisory_lock(%s)", (key,)).fetchone()[0]
+        )
+        conn.commit()
+        if finished or got:
+            return bool(got)
+        require(time.monotonic_ns() < deadline, reason)
+        time.sleep(0.02)
+
+
+def _under_lock(conn: Any, key: int, work: Callable[[], None]) -> None:
+    """Run ``work`` and commit it, then release held advisory lock ``key``."""
+    try:
+        work()
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+            conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+            conn.commit()
+        except Exception:
+            # The caller discards a connection whose statement failed, and
+            # closing the session releases the lock.
+            pass
+        raise
+    conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+    conn.commit()
+
+
+def ensure_control_origins(conn: Any, pool: list[str], wait_ms: int) -> None:
+    """Create whichever origins of ``pool`` (in pool order) are missing.
+
+    Existence is read without any lock, so with the whole pool in place this
+    waits for nobody. A missing origin is created under its own pool lock,
+    the lock every control write on that origin holds, after checking again
+    under it; one lock at a time. If that lock cannot be had within
+    ``wait_ms`` while the origin is still missing, this refuses with
+    ``control_origin_lock_timeout``.
+    """
+    present = (
+        conn.execute(
+            "SELECT array_agg(roname) FROM pg_replication_origin"
+            " WHERE roname = ANY(%s)",
+            (pool,),
+        ).fetchone()[0]
+        or []
+    )
+    conn.commit()
+    for index, origin in enumerate(pool):
+        if origin in present:
+            continue
+
+        def exists(origin: str = origin) -> bool:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
+                ).fetchone()
+                is not None
+            )
+
+        def create(origin: str = origin) -> None:
+            if not exists(origin):
+                conn.execute("SELECT pg_replication_origin_create(%s)", (origin,))
+
+        key = _origin_lock_key(index)
+        if _lock_unless(conn, key, wait_ms, "control_origin_lock_timeout", exists):
+            _under_lock(conn, key, create)
+
+
 def control_origin_name(database_oid: int | str, namespace: str) -> str:
     """The pool origin (within one database) for a namespace's control writes.
 
@@ -397,40 +486,59 @@ class Authority:
         self._lock_key = advisory_lock_key(namespace)
         self._origin: str | None = None
         self._pool: list[str] = []
-        with self._connection(write=not postgres) as conn:
-            if postgres:
-                self._initialize(conn)
-            else:
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
-                )
-                conn.commit()
+        try:
+            with self._connection(write=not postgres) as conn:
+                if postgres:
+                    self._initialize(conn)
+                else:
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
+                    )
+                    conn.commit()
+        except BaseException:
+            # A refused start (a named lock timeout) leaves a persistent
+            # session open, and nobody holds the authority to close it.
+            self.close()
+            raise
 
     def _initialize(self, conn: Any) -> None:
-        """Create the control table and the whole origin pool, serialized.
+        """Create the control table and the origin pool, whichever is missing.
 
-        Authorities of any namespaces may start together on a database that
-        has neither. ``CREATE TABLE IF NOT EXISTS`` is not safe against a
-        concurrent creator, so it runs under the database-wide init lock.
-        Each pool origin is created under its own pool lock, the lock every
-        control write on that origin holds, one lock at a time. The source
-        filters on the whole pool and refuses unless all of it exists, so all
-        of it is created here, not only this namespace's member (an unused
-        origin holds no replication-origin state).
+        What exists is read without a lock, so a start on a database that has
+        both takes no shared lock and waits for nobody, whatever any writer
+        or other start is doing. Authorities of any namespaces may start
+        together on a database that has neither. ``CREATE TABLE IF NOT
+        EXISTS`` is not safe against a concurrent creator, so a missing table
+        is created under the database-wide init lock; a missing pool origin
+        is created under its own pool lock (``ensure_control_origins``). The
+        source filters on the whole pool and never peeks unless all of it
+        exists, so all of it is created here, not only this namespace's
+        member (an unused origin holds no replication-origin state). A lock
+        that cannot be had in ``CONTROL_LOCK_WAIT_MS`` is a named refusal.
         """
-        conn.execute("SELECT pg_advisory_lock(%s)", (CONTROL_INIT_LOCK_KEY,))
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS public.smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
-        )
-        conn.commit()
-        conn.execute("SELECT pg_advisory_unlock(%s)", (CONTROL_INIT_LOCK_KEY,))
-        conn.commit()
+
+        def table_exists() -> bool:
+            return bool(
+                conn.execute(
+                    "SELECT to_regclass('public.smplcache_control') IS NOT NULL"
+                ).fetchone()[0]
+            )
+
+        def create_table() -> None:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS public.smplcache_control (namespace TEXT PRIMARY KEY, document TEXT NOT NULL)"
+            )
+
+        if _lock_unless(
+            conn,
+            CONTROL_INIT_LOCK_KEY,
+            CONTROL_LOCK_WAIT_MS,
+            "control_init_lock_timeout",
+            table_exists,
+        ):
+            _under_lock(conn, CONTROL_INIT_LOCK_KEY, create_table)
         self._origin_name(conn)
-        for index, origin in enumerate(self._pool):
-            conn.execute("SELECT pg_advisory_lock(%s)", (_origin_lock_key(index),))
-            self._ensure_origin(conn, origin)
-            conn.execute("SELECT pg_advisory_unlock(%s)", (_origin_lock_key(index),))
-            conn.commit()
+        ensure_control_origins(conn, self._pool, CONTROL_LOCK_WAIT_MS)
 
     @staticmethod
     def _ensure_origin(conn: Any, origin: str) -> None:
@@ -746,8 +854,9 @@ class Authority:
         Only the row is locked. The origin session and its advisory lock are
         not taken: a backend that is going away releases that lock before its
         origin session, which would make this fail although the outcome is
-        already decided. The row lock assigns a transaction id, so the source
-        later sees this as one empty transaction.
+        already decided. A transaction that only locks a row changes no
+        data, so logical decoding emits nothing for it: the source never
+        sees a settled read and publishes nothing because of one.
         """
         with self._locked(write=False, row_lock=True) as (doc, now):
             return doc, now

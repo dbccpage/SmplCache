@@ -33,10 +33,15 @@ from smplcache.production import (
     control_origin_names,
     digest,
     encode,
+    ensure_control_origins,
     postgres_incarnation,
     require,
 )
 from smplcache.production_runtime import RuntimeCatalog, event_units, lsn_text
+
+# How long one poll waits for a pool lock to recreate a missing control
+# origin before it refuses instead.
+CONTROL_ORIGIN_HEAL_WAIT_MS = 1000
 
 
 @dataclass(frozen=True)
@@ -442,9 +447,16 @@ class PostgresSource:
                 )
             except OperationalError:
                 # The connection can fail after the server created the slot.
-                # A slot that was not there before and is there now is this
-                # attempt's (a concurrent creator would have made this
-                # command fail with a duplicate-object error instead).
+                # A slot that was not there before and is there now is taken
+                # to be this attempt's. If the command reached the server
+                # that is certain: a concurrent creator would have made it
+                # fail with a duplicate-object error, which is not caught
+                # here. Only if the connection failed before the command
+                # reached the server, and another bootstrapper of this same
+                # slot name (the lease must have lapsed for there to be one)
+                # created it between the check above and the check below,
+                # is the slot claimed here the other one's. A slot carries
+                # no creator identity to tell the two cases apart.
                 try:
                     if not existed and self._slot_exists():
                         made.append(None)
@@ -626,7 +638,8 @@ class PostgresSource:
             # Exactly this database's control origins (pool and pre-pool).
             # Every pool origin must exist: a control write under a missing
             # one could not be filtered, and the worker would publish again
-            # for each of its own publications.
+            # for each of its own publications. Nothing is peeked with an
+            # incomplete set.
             origin = conn.execute(
                 "SELECT string_agg(roident::text, ',' ORDER BY roident),"
                 " count(*) FILTER (WHERE roname = ANY(%s))"
@@ -636,12 +649,21 @@ class PostgresSource:
                     self._control_origins,
                 ),
             ).fetchone()
-            require(
-                origin is not None
-                and origin[0] is not None
-                and origin[1] == CONTROL_ORIGIN_POOL,
-                "control_origin_required",
-            )
+            if origin is None or origin[0] is None or origin[1] != CONTROL_ORIGIN_POOL:
+                # A dropped origin that no running namespace writes under
+                # would otherwise stay missing until some authority starts.
+                try:
+                    ensure_control_origins(
+                        conn,
+                        self._control_origins[:CONTROL_ORIGIN_POOL],
+                        CONTROL_ORIGIN_HEAL_WAIT_MS,
+                    )
+                except Exception as exc:
+                    raise ProductionError("control_origin_required") from exc
+                # The pool is whole again, but this poll read its origin set
+                # before that. It ends here, transiently; the next one reads
+                # the complete set.
+                raise ProductionError("control_origin_recreated")
             frontier_lsn = parse_postgres_lsn(frontier)
             if frontier_lsn is None:
                 raise ProductionError("native_idle_lsn_required")
@@ -853,6 +875,7 @@ TRANSIENT_POLL_REASONS = frozenset(
         "heartbeat_generation_changed",
         "generation_conflict",
         "stale_or_expired_owner",
+        "control_origin_recreated",
     }
 )
 

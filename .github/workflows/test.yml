@@ -240,9 +240,12 @@ jobs:
         SMPL_PRODUCTION_DISRUPTIVE: "1"
         SMPL_TEST_PG_DSN: "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres"
         SMPL_TEST_REDIS_URL: "redis://127.0.0.1:6379/0"
-        # The disposable cluster started above: the live slot-migration test
-        # is skipped (and so proves nothing) without this.
+        # The disposable cluster started above: the live cluster tests are
+        # skipped (and so prove nothing) without this.
         SMPL_TEST_REDIS_CLUSTER_URL: "redis://127.0.0.1:7000"
+        # Its nodes are containers named by port: the node-loss tests freeze
+        # them with docker pause instead of SIGSTOP.
+        SMPL_TEST_REDIS_CLUSTER_CONTAINERS: "smpl-prod-redis-"
       run: |
         mkdir -p .review-results/production-native
         git rev-parse HEAD > .review-results/production-native/commit.txt
@@ -252,17 +255,22 @@ jobs:
         test "$(docker run --rm --entrypoint id smplcache-production:ci -u)" = "10001"
         docker run --rm --memory 512m --cpus 1 smplcache-production:ci --help
         python -m pytest tests/production_native.py tests/production_cluster_native.py -v -rs --junitxml=.review-results/production-native/junit.xml
-        # The migration test must have run and passed, not been skipped.
+        # The live cluster tests must have run and passed, not been skipped.
         python - <<'PY'
         import xml.etree.ElementTree as ET
 
+        required = {
+            "test_bounded_reads_survive_live_slot_migration",
+            "test_a_down_cluster_is_backend_unavailable_not_a_slot_migration",
+            "test_an_unreachable_slot_owner_is_waited_for_once_and_then_failed_over",
+        }
         cases = [
             case
             for case in ET.parse(".review-results/production-native/junit.xml").iter("testcase")
-            if case.get("name") == "test_bounded_reads_survive_live_slot_migration"
+            if case.get("name") in required
         ]
-        bad = [c.tag for case in cases for c in case if c.tag in ("skipped", "failure", "error")]
-        assert len(cases) == 1 and not bad, (len(cases), bad)
+        bad = [(case.get("name"), c.tag) for case in cases for c in case if c.tag in ("skipped", "failure", "error")]
+        assert sorted(case.get("name") for case in cases) == sorted(required) and not bad, (len(cases), bad)
         PY
 
     - name: Upload production release evidence

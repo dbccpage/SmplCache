@@ -7,14 +7,19 @@ at least two primaries, with or without replicas (CI:
 ``redis://127.0.0.1:7000``); skipped cleanly when unset. Every node is found
 through the cluster itself, never by a fixed port.
 
-The tests that freeze a node need to signal it, so they run only where the
-nodes are local processes and skip where they run in containers.
+The tests that freeze a node stop it with SIGSTOP where the nodes are local
+processes. Where they run in containers, set
+``SMPL_TEST_REDIS_CLUSTER_CONTAINERS`` to the container name prefix that the
+node's port completes (CI: ``smpl-prod-redis-``) and they are frozen with
+``docker pause`` (the cgroup freezer) instead; otherwise those tests skip.
 """
 
 from decimal import Decimal
 import os
 import signal
+import subprocess
 import time
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import pytest
@@ -36,6 +41,7 @@ from smplcache.production_heads import (
 )
 
 URL = os.environ.get("SMPL_TEST_REDIS_CLUSTER_URL")
+CONTAINERS = os.environ.get("SMPL_TEST_REDIS_CLUSTER_CONTAINERS")
 pytestmark = pytest.mark.skipif(not URL, reason="SMPL_TEST_REDIS_CLUSTER_URL unset")
 
 
@@ -82,6 +88,7 @@ def stack(tmp_path):
     cluster = redis.RedisCluster(host=u.hostname, port=u.port, socket_timeout=3)
     # An earlier test may have restarted or failed over a node.
     _await_state([_node(n.host, n.port) for n in cluster.get_nodes()], "ok")
+    _await_replicas(cluster)
     identity = Identity(
         "pg",
         "cluster:t:db",
@@ -224,12 +231,29 @@ def _local_pid(node):
     return pid
 
 
+def _docker(*args):
+    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=30)
+
+
+def _container(node):
+    """The container named for ``node``'s port, checked to be running it."""
+    name = f"{CONTAINERS}{node.port}"
+    checked = _docker("inspect", "--format", "{{.State.Running}}", name)
+    if checked.returncode != 0 or checked.stdout.strip() != "true":
+        pytest.fail(f"no running container {name}: {checked.stderr.strip()}")
+    return name
+
+
 class _Frozen:
-    """Freeze nodes with SIGSTOP; always thaw them and wait for the cluster."""
+    """Freeze nodes (SIGSTOP, or ``docker pause`` for containers); always thaw
+    them and wait for the cluster."""
 
     def __init__(self, cluster, nodes):
         self.cluster = cluster
-        self.pids = [_local_pid(node) for node in nodes]
+        if CONTAINERS:
+            self.names = [_container(node) for node in nodes]
+        else:
+            self.pids = [_local_pid(node) for node in nodes]
         frozen = {(n.host, n.port) for n in nodes}
         self.alive = [
             _node(n.host, n.port)
@@ -239,6 +263,12 @@ class _Frozen:
         self.everyone = [_node(n.host, n.port) for n in cluster.get_nodes()]
 
     def __enter__(self):
+        if CONTAINERS:
+            paused = _docker("pause", *self.names)
+            if paused.returncode != 0:
+                self._thaw()
+                pytest.fail(f"docker pause failed: {paused.stderr.strip()}")
+            return self
         try:
             for pid in self.pids:
                 os.kill(pid, signal.SIGSTOP)
@@ -248,6 +278,10 @@ class _Frozen:
         return self
 
     def _thaw(self):
+        if CONTAINERS:
+            for name in self.names:
+                _docker("unpause", name)  # one at a time: some may not be paused
+            return
         for pid in self.pids:
             try:
                 os.kill(pid, signal.SIGCONT)
@@ -260,20 +294,64 @@ class _Frozen:
         self.cluster.nodes_manager.initialize()
 
 
+_GONE = {"fail", "noaddr", "handshake"}
+
+
+def _replicas(primary):
+    """The replicas ``primary`` itself lists (CLUSTER REPLICAS).
+
+    Not the client's cached CLUSTER SLOTS, which can predate a replica's
+    link: a replica left unfrozen is promoted and heals the shard.
+    """
+    node = _node(primary.host, primary.port)
+    replicas = []
+    for line in node.execute_command("CLUSTER", "REPLICAS", node.cluster("myid")):
+        node_id, address, flags = line.split()[:3]
+        if _GONE & set(flags.split(",")):
+            continue
+        host, port = address.split("@")[0].rsplit(":", 1)
+        replicas.append(SimpleNamespace(host=host, port=int(port), node_id=node_id))
+    return replicas
+
+
+def _await_replicas(cluster):
+    """Wait until every node of the cluster is in CLUSTER SLOTS.
+
+    A replica is listed there under its primary once it is linked to it; only
+    then can it be promoted, and only then does the client's topology know
+    it. Right after a cluster is created its replicas are missing there (and
+    briefly even from CLUSTER NODES and CLUSTER REPLICAS) for seconds, so the
+    test would freeze a shard whose replica then heals it.
+    """
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            ready = True
+            for primary in cluster.get_primaries():
+                node = _node(primary.host, primary.port)
+                known = {
+                    line.split()[0]
+                    for line in node.execute_command("CLUSTER", "NODES").splitlines()
+                    if not _GONE & set(line.split()[2].split(","))
+                }
+                listed = {
+                    entry[2]
+                    for record in node.execute_command("CLUSTER", "SLOTS")
+                    for entry in record[2:]
+                }
+                ready = ready and known == listed
+        except Exception:
+            ready = False  # a node that was just thawed may still be catching up
+        if ready:
+            cluster.nodes_manager.initialize()
+            return
+        time.sleep(0.2)
+    pytest.fail("the cluster's nodes never all appeared in CLUSTER SLOTS")
+
+
 def _shard(cluster, primary):
     """``primary`` and its replicas."""
-    name = f"{primary.host}:{primary.port}"
-    ids = {
-        key: value["node_id"]
-        for key, value in _node(primary.host, primary.port).cluster("nodes").items()
-    }
-    replicas = [
-        n
-        for n in cluster.get_replicas()
-        if _node(n.host, n.port).cluster("nodes")[f"{n.host}:{n.port}"].get("master_id")
-        == ids[name]
-    ]
-    return [primary, *replicas]
+    return [primary, *_replicas(primary)]
 
 
 def test_a_down_cluster_is_backend_unavailable_not_a_slot_migration(stack):
@@ -317,9 +395,11 @@ def test_an_unreachable_slot_owner_is_waited_for_once_and_then_failed_over(stack
         result = read()
         elapsed = time.monotonic() - started
         assert not result.hit and result.reason == "backend_unavailable"
-        # One socket timeout (3 s) and one topology re-read. Waiting again
-        # through the cluster client added its own 12-18 s of rounds.
-        assert elapsed < 10.0
+        # One socket timeout (3 s) and one topology re-read that asks the
+        # frozen node last. Below two timeouts: an unordered re-read often
+        # asked the frozen node first (6 s), and waiting again through the
+        # cluster client added its own 12-18 s of rounds.
+        assert elapsed < 5.5
         if replicas:
             _await_state(frozen.alive, "ok")
             deadline = time.monotonic() + 30

@@ -187,7 +187,11 @@ CONTROL_LOCK_WAIT_MS = 5000
 # this release also has POOL_DOCUMENT_FIELDS: ``control_origins`` is the
 # marker that its worker filters the whole origin pool, and ``origin_ids``
 # binds each control origin's name to the numeric identifier the slot's
-# filter uses (``None`` until the namespace is bound).
+# filter uses (``None`` until the namespace is bound). ``origin_xmins``
+# (optional, so that a document written before it existed still parses)
+# binds each of those origins' ``pg_replication_origin`` catalog rows by
+# the row's ``xmin``: a dropped and recreated origin can be given the same
+# identifier again, but never the same row.
 DOCUMENT_FIELDS = frozenset(
     {
         "version",
@@ -205,6 +209,7 @@ DOCUMENT_FIELDS = frozenset(
     }
 )
 POOL_DOCUMENT_FIELDS = frozenset({"control_origins", "origin_ids"})
+ORIGIN_ROW_FIELD = "origin_xmins"
 CONTROL_ORIGINS_MARKER = "pool-v1"
 
 # Namespaces of this database, other than the given one, whose lease is live
@@ -308,6 +313,24 @@ def ensure_control_origins(conn: Any, pool: list[str], wait_ms: int) -> None:
         key = _origin_lock_key(index)
         if _lock_unless(conn, key, wait_ms, "control_origin_lock_timeout", exists):
             _under_lock(conn, key, create)
+
+
+def control_origin_rows(
+    conn: Any, names: list[str]
+) -> tuple[dict[str, int], dict[str, int]]:
+    """For each of ``names`` that exists now: its numeric identifier, and
+    the ``xmin`` of its ``pg_replication_origin`` row (raw, so a freeze
+    does not change it; an origin row is never updated, only inserted and
+    deleted)."""
+    rows = conn.execute(
+        "SELECT roname, roident, xmin::text FROM pg_replication_origin"
+        " WHERE roname = ANY(%s)",
+        (names,),
+    ).fetchall()
+    return (
+        {str(name): int(ident) for name, ident, _ in rows},
+        {str(name): int(xmin) for name, _, xmin in rows},
+    )
 
 
 def control_origin_name(database_oid: int | str, namespace: str) -> str:
@@ -808,21 +831,45 @@ class Authority:
             self._origin = control_origin_name(oid, self.namespace)
         return self._origin
 
-    def _origin_ids(self, conn: Any) -> dict[str, int]:
-        """The numeric identifier of each control origin of this database
-        that exists now: the whole pool (refused otherwise) and the pre-pool
-        origin if an older release left it."""
+    def _origin_rows(self, conn: Any) -> tuple[dict[str, int], dict[str, int]]:
+        """The numeric identifier and catalog-row ``xmin`` of each control
+        origin of this database that exists now: the whole pool (refused
+        otherwise) and the pre-pool origin if an older release left it."""
         self._origin_name(conn)
-        ids = {
-            str(name): int(ident)
-            for name, ident in conn.execute(
-                "SELECT roname, roident FROM pg_replication_origin"
-                " WHERE roname = ANY(%s)",
-                (self._names,),
-            ).fetchall()
-        }
+        ids, xmins = control_origin_rows(conn, self._names)
         require(all(name in ids for name in self._pool), "control_origin_required")
-        return ids
+        return ids, xmins
+
+    def _bind_origin_rows(self, conn: Any, doc: dict[str, Any]) -> None:
+        """Bind a namespace an older release bootstrapped (no identifiers
+        yet), in ``doc``: identifiers and rows as they are now. Never changes
+        an existing binding."""
+        if doc.get("origin_ids") is None:
+            doc["origin_ids"], doc[ORIGIN_ROW_FIELD] = self._origin_rows(conn)
+
+    def _bind_rows_at_acquisition(self, conn: Any, doc: dict[str, Any]) -> None:
+        """A document bound by identifier only (the previous release): bind
+        its rows as they are now if every bound identifier still matches,
+        otherwise block it, in this same write. Rows once bound are never
+        rebound; only a bootstrap rebinds.
+
+        Binding is trust on first use: an origin recreated under its old
+        identifier before this acquisition cannot be told apart in the
+        catalog. A mismatch is proof that the binding no longer holds, so it
+        is recorded here and then, as for a refused peek, only a new
+        snapshot recovers; it is never left for a later, matching look."""
+        if doc.get("origin_ids") is None or doc.get(ORIGIN_ROW_FIELD) is not None:
+            return
+        if (doc["status"], doc["reason"]) == ("blocked", "control_origin_replaced"):
+            # Already proven replaced: a later acquisition that finds the
+            # identifiers matching again (an origin recreated in the same
+            # slot) must not bind them; only a bootstrap recovers.
+            return
+        ids, xmins = control_origin_rows(conn, list(doc["origin_ids"]))
+        if ids == doc["origin_ids"]:
+            doc[ORIGIN_ROW_FIELD] = xmins
+        else:
+            doc.update(status="blocked", reason="control_origin_replaced")
 
     def _cutover_blockers(self, conn: Any, now: int) -> list[str]:
         if not self.postgres:
@@ -1014,7 +1061,11 @@ class Authority:
                 }
                 if self.postgres:
                     initial.update(
-                        control_origins=CONTROL_ORIGINS_MARKER, origin_ids=None
+                        {
+                            "control_origins": CONTROL_ORIGINS_MARKER,
+                            "origin_ids": None,
+                            ORIGIN_ROW_FIELD: None,
+                        }
                     )
                 conn.execute(
                     f"INSERT INTO smplcache_control(namespace, document) VALUES ({self.marker}, {self.marker}) ON CONFLICT(namespace) DO NOTHING",
@@ -1085,7 +1136,8 @@ class Authority:
                 fields == DOCUMENT_FIELDS
                 or (
                     self.postgres
-                    and fields == DOCUMENT_FIELDS | POOL_DOCUMENT_FIELDS
+                    and fields - {ORIGIN_ROW_FIELD}
+                    == DOCUMENT_FIELDS | POOL_DOCUMENT_FIELDS
                     and doc["control_origins"] == CONTROL_ORIGINS_MARKER
                     and (
                         doc["origin_ids"] is None
@@ -1094,6 +1146,20 @@ class Authority:
                             and all(
                                 type(k) is str and type(v) is int and v > 0
                                 for k, v in doc["origin_ids"].items()
+                            )
+                        )
+                    )
+                    # Optional: a document written before rows were bound.
+                    # Rows are bound for exactly the bound identifiers.
+                    and (
+                        doc.get(ORIGIN_ROW_FIELD) is None
+                        or (
+                            type(doc[ORIGIN_ROW_FIELD]) is dict
+                            and type(doc["origin_ids"]) is dict
+                            and set(doc[ORIGIN_ROW_FIELD]) == set(doc["origin_ids"])
+                            and all(
+                                type(k) is str and type(v) is int and 0 <= v < 2**32
+                                for k, v in doc[ORIGIN_ROW_FIELD].items()
                             )
                         )
                     )
@@ -1174,6 +1240,9 @@ class Authority:
                 )
                 doc["control_origins"] = CONTROL_ORIGINS_MARKER
                 doc.setdefault("origin_ids", None)
+                # A namespace bound by identifier only: bind its rows now,
+                # or block it if its identifiers no longer match.
+                self._bind_rows_at_acquisition(conn, doc)
             doc.update(owner=owner, fence=doc["fence"] + 1, expires=now + ttl_ms)
             # A recorded source backend belonged to the previous lease.
             doc.pop("holder", None)
@@ -1226,16 +1295,16 @@ class Authority:
             return doc, now
 
     def bind_control_origins(self, lease: Lease) -> dict[str, int]:
-        """Bind a namespace that has no origin binding yet (a document of an
-        older release, which used only the pre-pool origin) to the control
-        origins' current identifiers. Any existing binding is kept: only a
-        bootstrap, which starts a new slot, rebinds."""
+        """Complete a missing origin binding (``_bind_origin_rows``): a
+        document of an older release, which used only the pre-pool origin.
+        Any existing binding is kept, and rows of one bound by identifier
+        only are bound at lease acquisition, not here: only a bootstrap,
+        which starts a new slot, rebinds."""
         require(self.postgres, "control_origins_postgres_only")
         with self._locked_conn() as (conn, doc, now):
             self._owns(doc, lease, now)
             doc["control_origins"] = CONTROL_ORIGINS_MARKER
-            if doc.get("origin_ids") is None:
-                doc["origin_ids"] = self._origin_ids(conn)
+            self._bind_origin_rows(conn, doc)
             return dict(doc["origin_ids"])
 
     def view(self) -> tuple[dict[str, Any], int]:
@@ -1396,7 +1465,7 @@ class Authority:
                     # A new slot starts here: bind the numeric identifier of
                     # every control origin its filter will use.
                     doc["control_origins"] = CONTROL_ORIGINS_MARKER
-                    doc["origin_ids"] = self._origin_ids(conn)
+                    doc["origin_ids"], doc[ORIGIN_ROW_FIELD] = self._origin_rows(conn)
             if observed_at is not None:
                 require(observed_at <= now, "invalid_freshness_observation")
                 doc["updated"] = max(doc["updated"], observed_at)

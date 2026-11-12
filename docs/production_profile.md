@@ -5,6 +5,12 @@ in `smplcache.production`, `smplcache.production_runtime`, and
 `smplcache.production_postgres`. Release evidence must come from the **same
 commit** as the deployed package. The native gate is
 `pytest tests/production_native.py` with `REQUIRE_PRODUCTION_NATIVE=1`.
+A run killed before its teardown leaves its test stack (an `smplp_*` slot,
+schema, control row and mirror head). With `SMPL_TEST_SWEEP_ABANDONED=1` the
+first stack of a test process drops such stacks of its database, but only
+those no session still holds: each live stack keeps a session advisory lock
+on its own key until its teardown is over. Stacks of a checkout without that
+lock hold none and are swept. The default is no sweep.
 Until that gate and the full compatibility/mutation/browser suite pass, this
 document is an implementation contract, not a production certification.
 
@@ -28,21 +34,49 @@ origin. A start that cannot get the one lock it needs within five seconds
 refuses with `control_init_lock_timeout` or `control_origin_lock_timeout`.
 A control write recreates its own origin first if it was dropped, so no
 control write ever runs without one. The source filters by number, not by
-name: a bootstrap records in the control document (`origin_ids`) the numeric
-identifier of each of those four origins and of the per-database origin
-`smplcache_control_v1_<dboid>` of older releases if it exists, and every peek
-filters exactly those identifiers. A peek refuses with
+name: a bootstrap records in the control document, for each of those four
+origins and for the per-database origin `smplcache_control_v1_<dboid>` of
+older releases if it exists, the numeric identifier (`origin_ids`) and the
+`xmin` of its `pg_replication_origin` catalog row (`origin_xmins`), and every
+peek filters exactly those identifiers. A peek refuses with
 `control_origin_replaced`, before decoding and again after, unless the
 control origins that exist are exactly those names with exactly those
-identifiers; that blocks the namespace until a new snapshot binds again. A
-dropped origin may be recreated under another identifier, and its old one
-may be reused by an unrelated origin (a subscription, say): filtering by the
-current name would decode undecoded control writes under the old identifier
-as source transactions, and filtering the old identifier could drop real
-source changes. The source never recreates origins. So do not drop control
+identifiers and rows; so does a bootstrap whose origins changed while it
+took its snapshot, and a binding that no longer matches. That blocks the
+namespace until a new snapshot binds again. A dropped origin may be
+recreated under another identifier, and its old one may be reused by an
+unrelated origin (a subscription, say): filtering by the current name would
+decode undecoded control writes under the old identifier as source
+transactions, and filtering the old identifier could drop real source
+changes. PostgreSQL gives a new origin the lowest free identifier, so a
+drop and a recreate usually keep the number: only the row tells the two
+incarnations apart. PostgreSQL inserts that row at creation and deletes it
+at drop, never updating it (an origin's progress lives in shared memory
+and WAL), so its `xmin` is the creating transaction: a recreate always has
+another one (unless exactly a multiple of 2^32 transactions lie between),
+`VACUUM (FREEZE)` leaves it unchanged (freezing sets a flag, not the
+value), and the catalog is readable by every role, the worker's and the
+readers'. The source never recreates origins. So do not drop control
 origins while workers run. A namespace that an older release bootstrapped
 has no binding; this release binds it once, at its first poll (its slot can
 carry only the older per-database origin, whose identifier is unchanged).
+A document of the previous release of this protocol has identifiers but no
+rows. Only a lease acquisition of this release binds them: if every bound
+identifier still matches, it records the rows as they are then; if any does
+not, it blocks the namespace with `control_origin_replaced` in the same write
+(recovery: bootstrap it again), and a later matching look never binds it.
+A poll never binds rows, and a peek of a document with identifiers but no rows
+refuses with `control_origin_replaced`. Rows once bound are never rebound;
+only a bootstrap rebinds. The binding at acquisition is trust on first use,
+with the same standing as the identifier binding itself: an origin dropped
+and recreated under its old identifier before the upgrade cannot be told
+apart in the catalog, so check that no control origin was dropped since the
+namespace's bootstrap before upgrading, or bootstrap it again.
+The previous release refuses any document carrying `origin_xmins`, even
+`null` (`invalid_authority_schema`, so its readers fail closed). This release
+writes the key when it creates a namespace, at a bootstrap, at the first poll
+of a namespace with no identifiers, and when an acquisition binds rows; a
+namespace it has only read (or revoked) stays readable by the previous release.
 The cost is at most four state entries
 per database (five where the older origin was used) however many namespaces
 exist, and creating or deleting a namespace never creates or releases an
@@ -71,7 +105,16 @@ is not seen by that worker: stop every older worker and control writer of a
 database before starting the new release on it, and do not start older
 releases on it afterwards. A document of this release is refused by older
 releases (`invalid_authority_schema`), so a namespace cannot be rolled back
-in place.
+in place. A single start of an older release on the database afterwards (a
+reader, a worker or a CLI `check`) creates the older per-database origin
+again; it is not in the binding of any namespace bootstrapped without it,
+so from then on every worker of this release on that database refuses with
+`control_origin_replaced` and blocks. To recover, stop every process of the
+older release on the database and bootstrap each blocked namespace again
+(its new snapshot binds the origins that exist, the older one included).
+The fence reads every control document of the database at each lease
+acquisition (591 ms measured at 20,000 namespaces); acquisitions happen at
+worker start and after a lost lease, not per poll, so that cost stands.
 Control locks/statements
 time out after five seconds; timeouts force origin fallback or worker recovery.
 The fixed control table lives in `public`, independent of the role's search path.
@@ -126,6 +169,15 @@ connection error is ownership-unknown even if the slot exists afterwards
 (another creator may have made it, and the lost reply may have been the
 duplicate-object error), so that slot is kept (`slot_creation_unknown`), as
 is a created slot whose reply was not read (`slot_incarnation_unknown`).
+The incarnation check cannot see a slot copied away and back under its own
+name with `pg_copy_logical_replication_slot`: the copy keeps
+`confirmed_flush_lsn`, and PostgreSQL 16 has no slot creation identifier,
+so such a copy can be taken for the attempt's own slot and dropped. Do not
+copy or recreate a slot while a bootstrap of it may still be cleaning up.
+A bootstrap that finds a slot of its name already there, holding the slot
+lock described next and before it creates one, refuses with `bootstrap_slot_exists` and
+leaves that slot alone: it is not known to be this bootstrap's, so only the
+operator may drop it.
 Every bootstrap of a slot holds a session advisory lock on its name, key
 `SHA-256("smplcache.bootstrap.v1.slot-lock:<slot>")[:8]`, from before it looks
 for the slot until its cleanup is over, so two bootstraps of one slot never
@@ -133,7 +185,23 @@ interleave; one that cannot get it within five seconds refuses with
 `bootstrap_slot_lock_timeout`. Advisory locks are per database, so two
 databases must not bootstrap slots of the same name. If the outcome cannot be
 established, the drop fails, or the caller named no authority, the slot is
-kept and a `bootstrap_slot_leaked` warning names it for the operator. One case drops the slot of a generation that may be durable: when the
+kept and a `bootstrap_slot_leaked` warning names it for the operator, with
+one of these reasons; each slot it names pins WAL until it is dropped:
+
+- `slot_creation_unknown`, `slot_incarnation_unknown`, `slot_replaced` (and
+  the refusal `bootstrap_slot_exists`): confirm in `pg_stat_replication` and
+  your deployment that no other consumer uses the slot, then drop it with
+  `pg_drop_replication_slot` and bootstrap again.
+- `bootstrap_outcome_unknown`: read the namespace's control document; drop the
+  slot only if the document has no generation of this bootstrap's identity
+  (whose stream is the slot), otherwise keep it: that generation reads from
+  it.
+- `drop_failed`, `slot_still_active`: find the session using the slot
+  (`active_pid` in `pg_replication_slots`), stop it, then drop the slot.
+- `no_authority`: the caller bootstrapped without an authority, so nothing
+  could prove ownership; drop the slot once that caller is known to be gone.
+
+One case drops the slot of a generation that may be durable: when the
 control row and the live source disagree on the source incarnation (the
 timeline changes at the first checkpoint after a promotion, which can fall
 inside a bootstrap). That generation is refused by every read and write with
@@ -471,9 +539,13 @@ one signed head and one slot acknowledgement per committed transaction, so a
 reader can observe every committed state. With a larger value the worker folds
 up to that many already-committed transactions into one generation per poll.
 The final state is the same as publishing them one by one, but intermediate
-states are never published, so readers skip them. A coalesced peek decodes at
-most `max_bytes` of WAL past the durable offset, and each empty transaction
-still counts as one event. If a coalesced generation would exceed the limits,
+states are never published, so readers skip them. A coalesced peek decodes
+only commits whose commit record starts within `max_bytes` of WAL past the
+durable offset (PostgreSQL's `upto_lsn` stops after the first record that
+reaches that point, so a commit record crossing it is included, and the
+published offset, which is the end of that record, can pass the window by
+less than one commit record), and each empty transaction still counts as one
+event. If a coalesced generation would exceed the limits,
 the worker publishes the longest prefix that fits and acknowledges only that
 prefix.
 Redis retains one generation per namespace, with an expiry; configure a bounded

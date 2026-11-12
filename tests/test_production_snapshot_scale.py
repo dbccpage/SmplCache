@@ -1177,6 +1177,9 @@ def test_one_snapshot_fetch_outlasting_the_lease_refuses_the_bootstrap(
         def control_origin_ids(self):
             return {}
 
+        def control_origin_rows(self):
+            return {}
+
         @contextmanager
         def snapshot(self, identity, keepalive, *, authority=None):
             for row in range(3):

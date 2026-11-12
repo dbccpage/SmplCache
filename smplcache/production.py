@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import re
@@ -279,6 +280,14 @@ class Identity:
         return digest(asdict(self))
 
 
+class ControlDocumentError(ProductionError):
+    """The stored control document itself is missing, undecodable or malformed.
+
+    Every other refusal of a control read is about the environment (a replica,
+    a failover, a non-durable server), not about the document.
+    """
+
+
 @dataclass(frozen=True)
 class Lease:
     owner: str
@@ -500,14 +509,44 @@ class Authority:
                 f"SELECT document FROM smplcache_control WHERE namespace = {self.marker}{suffix}",
                 (self.namespace,),
             ).fetchone()
-            require(row is not None, "authority_uninitialized")
+            if row is None:
+                raise ControlDocumentError("authority_uninitialized")
             if self.postgres:
                 # A competing transaction may have held the row lock. Lease
                 # validation must use server time AFTER that wait, not before it.
                 now = _integer_ms(
                     conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
                 )
-            doc = decode(row[0], self.limits)
+            doc = self._parse_document(row[0])
+            if identity is not None:
+                require(
+                    doc["identity"] == asdict(identity),
+                    "identity_mismatch_requires_new_namespace",
+                )
+            if self.postgres:
+                require(
+                    postgres_incarnation(conn) == doc["identity"]["incarnation"],
+                    "source_failover_requires_new_snapshot",
+                )
+                require(
+                    conn.execute("SHOW fsync").fetchone()[0] == "on",
+                    "durable_authority_required",
+                )
+            before = encode(doc, self.limits)
+            yield doc, now
+            after = encode(doc, self.limits)
+            require(write or before == after, "read_only_authority_mutated")
+            if before != after:
+                conn.execute(
+                    f"UPDATE smplcache_control SET document = {self.marker} WHERE namespace = {self.marker}",
+                    (after, self.namespace),
+                )
+            conn.commit()
+
+    def _parse_document(self, raw: Any) -> dict[str, Any]:
+        """Decode and validate a stored control document."""
+        try:
+            doc = decode(raw, self.limits)
             require(
                 type(doc) is dict and doc.get("version") == 1, "incompatible_authority"
             )
@@ -527,6 +566,14 @@ class Authority:
                     "manifest",
                     "history",
                 },
+                "invalid_authority_schema",
+            )
+            require(
+                type(doc["identity"]) is dict
+                and type(doc["owner"]) is str
+                and type(doc["reason"]) is str
+                and len(doc["reason"]) <= 256
+                and type(doc["history"]) is list,
                 "invalid_authority_schema",
             )
             for field in ("fence", "expires", "generation", "policy_epoch", "updated"):
@@ -553,30 +600,9 @@ class Authority:
                     ).encode()
                 ).hexdigest()
                 require(manifest.get("digest") == expected_digest, "corrupt_generation")
-            if identity is not None:
-                require(
-                    doc["identity"] == asdict(identity),
-                    "identity_mismatch_requires_new_namespace",
-                )
-            if self.postgres:
-                require(
-                    postgres_incarnation(conn) == doc["identity"]["incarnation"],
-                    "source_failover_requires_new_snapshot",
-                )
-                require(
-                    conn.execute("SHOW fsync").fetchone()[0] == "on",
-                    "durable_authority_required",
-                )
-            before = encode(doc, self.limits)
-            yield doc, now
-            after = encode(doc, self.limits)
-            require(write or before == after, "read_only_authority_mutated")
-            if before != after:
-                conn.execute(
-                    f"UPDATE smplcache_control SET document = {self.marker} WHERE namespace = {self.marker}",
-                    (after, self.namespace),
-                )
-            conn.commit()
+        except ProductionError as exc:
+            raise ControlDocumentError(str(exc)) from exc
+        return cast(dict[str, Any], doc)
 
     @staticmethod
     def _owns(doc: dict[str, Any], lease: Lease, now: int) -> None:
@@ -825,18 +851,42 @@ class Authority:
         a fixed refusal reason or an exception class name. An exception message
         is never reported: a driver's decode error can quote the stored text.
         """
+        fault: Exception | None = None
         try:
             doc, now = self.view()
-            return self._incident_report(doc, now)
-        except ProductionError as exc:
-            if str(exc) == "authority_is_replica":
-                raise
+        except ControlDocumentError as exc:
             error = str(exc)
+        except ProductionError:
+            # A replica, a failover, a non-durable server: the document may be
+            # fine, so this is a refusal to report, not an unreadable document.
+            raise
         except Exception as exc:
-            error = type(exc).__name__
-        # Outside the handler, so a failure here (an unreachable authority)
+            error, fault = type(exc).__name__, exc
+        else:
+            return {
+                "version": 1,
+                "namespace_digest": digest(self.namespace),
+                "identity_digest": digest(doc["identity"]),
+                "generation": doc["generation"],
+                "fence": doc["fence"],
+                "status": doc["status"],
+                "reason": doc["reason"],
+                "lag_ms": max(0, now - doc["updated"]),
+                "lease_live": doc["expires"] > now,
+                "manifest_digest": (
+                    None if doc["manifest"] is None else doc["manifest"]["digest"]
+                ),
+                "retained_receipts": len(doc["history"]),
+                "encoded_bytes": len(encode(doc, self.limits).encode()),
+                "limits": asdict(self.limits),
+            }
+        # Outside the handlers, so a failure here (an unreachable authority)
         # does not carry the first exception and its message as context.
         raw = self._raw_document()
+        if fault is not None and self._document_parses(raw):
+            # The stored document is sound: the driver failed for another
+            # reason (a timeout, a lost connection), which is not corruption.
+            raise fault
         return {
             "version": 1,
             "namespace_digest": digest(self.namespace),
@@ -847,34 +897,14 @@ class Authority:
             "limits": asdict(self.limits),
         }
 
-    def _incident_report(self, doc: dict[str, Any], now: int) -> dict[str, Any]:
-        # ``view`` checks the counters, the status and the manifest. The other
-        # reported fields are checked here so a decodable but malformed document
-        # is an ``unreadable`` bundle, not a crash or a copy of what it holds.
-        require(
-            type(doc["identity"]) is dict
-            and type(doc["reason"]) is str
-            and len(doc["reason"]) <= 256
-            and type(doc["history"]) is list,
-            "invalid_authority_schema",
-        )
-        return {
-            "version": 1,
-            "namespace_digest": digest(self.namespace),
-            "identity_digest": digest(doc["identity"]),
-            "generation": doc["generation"],
-            "fence": doc["fence"],
-            "status": doc["status"],
-            "reason": doc["reason"],
-            "lag_ms": max(0, now - doc["updated"]),
-            "lease_live": doc["expires"] > now,
-            "manifest_digest": (
-                None if doc["manifest"] is None else doc["manifest"]["digest"]
-            ),
-            "retained_receipts": len(doc["history"]),
-            "encoded_bytes": len(encode(doc, self.limits).encode()),
-            "limits": asdict(self.limits),
-        }
+    def _document_parses(self, raw: bytes | None) -> bool:
+        if raw is None:
+            return False
+        try:
+            self._parse_document(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ProductionError):
+            return False
+        return True
 
 
 class RedisMirror:
@@ -1059,6 +1089,27 @@ class ReadResult:
     generation: int | None = None
 
 
+def _with_view(authorize: Callable[..., bool]) -> Callable[..., bool]:
+    """``authorize`` as ``(subject, context, view)``.
+
+    The authority view is part of the authorizer protocol. A callable that
+    takes only ``(subject, context)`` decides without the authority, so it is
+    adapted here, by its signature. An authorizer that needs the view declares
+    it as a required third parameter: a two-argument wrapper around it then
+    fails loudly instead of silently reading the authority a second time.
+    """
+    try:
+        parameters = list(inspect.signature(authorize).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    positional = sum(
+        p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters
+    )
+    if positional >= 3 or any(p.kind is p.VAR_POSITIONAL for p in parameters):
+        return authorize
+    return lambda subject, context, view: authorize(subject, context)
+
+
 class Reader:
     def __init__(
         self,
@@ -1066,7 +1117,7 @@ class Reader:
         identity: Identity,
         tokens: TokenAuthority,
         mirror: RedisMirror,
-        authorize: Callable[[str, str], bool],
+        authorize: Callable[..., bool],
         *,
         retry_races: bool = True,
     ) -> None:
@@ -1144,15 +1195,12 @@ class Reader:
             seen = self._position(doc)
             require(doc["identity"] == asdict(self.identity), "identity_mismatch")
             grant = self.tokens.verify(token, self.identity, doc["policy_epoch"])
-            # A snapshot-aware authorizer reuses this attempt's single authority
-            # view (its slot and lease checks must judge the same document this
-            # read is certified against) instead of re-reading the row.
-            if getattr(self.authorize, "takes_view", False):
-                authorized = cast(Any, self.authorize)(
-                    grant["subject"], grant["context"], (doc, now)
-                )
-            else:
-                authorized = self.authorize(grant["subject"], grant["context"])
+            # The authorizer is handed this attempt's single authority view: its
+            # slot and lease checks must judge the same document this read is
+            # certified against, never a second read of the row.
+            authorized = _with_view(self.authorize)(
+                grant["subject"], grant["context"], (doc, now)
+            )
             require(authorized, "authorization_denied")
             require(doc["status"] == "ready", "source_not_ready")
             require(doc["expires"] > now, "owner_offline")

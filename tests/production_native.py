@@ -1831,10 +1831,10 @@ def test_production_native_lease_owner_backend_is_not_a_competing_consumer():
             holder.close()
 
 
-def test_production_native_copied_owner_tag_does_not_exempt_a_foreign_consumer():
+def test_production_native_copied_session_name_does_not_exempt_a_foreign_consumer():
     """A REPLICATION role cannot pass as the lease owner by copying its tag."""
     import psycopg
-    from smplcache.production_postgres import owner_application_name, owner_lock_key
+    from smplcache.production_postgres import owner_lock_key
 
     with native() as s:
         conn = s["conn"]
@@ -1846,10 +1846,16 @@ def test_production_native_copied_owner_tag_does_not_exempt_a_foreign_consumer()
             lease = s["publisher"].lease
             offset = s["authority"].view()[0]["manifest"]["offset"]
             assert s["reader"].read("tenant-1", grant(s)).hit
-            # Everything the rival can copy: the tag and the (public) lock key.
+            # Everything the rival can copy: the worker's session name and
+            # the (public) lock key.
+            name = conn.execute(
+                "SELECT a.application_name FROM pg_locks l JOIN pg_stat_activity a USING (pid)"
+                " WHERE l.locktype='advisory' AND l.classid=%s::oid AND l.objid=%s::oid",
+                owner_lock_key(s["slot"], lease),
+            ).fetchone()[0]
             holder = _hold_slot(
                 s,
-                owner_application_name(lease.owner),
+                name,
                 dsn=psycopg.conninfo.make_conninfo(**info),
                 lock=owner_lock_key(s["slot"], lease),
             )
@@ -1901,8 +1907,10 @@ def test_production_native_reads_hit_while_the_owner_polls_continuously():
         reasons: dict = {}
         try:
             token = grant(s)
-            deadline = time.monotonic() + 4
-            while time.monotonic() < deadline:
+            started = time.monotonic()
+            # At least 4 s of contention; on a loaded host, up to 30 s for
+            # one read to fit between two publications.
+            while time.monotonic() - started < (30 if "hit" not in reasons else 4):
                 result = s["reader"].read("tenant-1", token)
                 reason = "hit" if result.hit else result.reason
                 reasons[reason] = reasons.get(reason, 0) + 1
@@ -1913,6 +1921,84 @@ def test_production_native_reads_hit_while_the_owner_polls_continuously():
         assert failures == []
         assert "source_slot_competing_consumer" not in reasons, reasons
         assert reasons.get("hit", 0) >= 1, reasons
+
+
+def test_production_native_worker_without_the_owner_lock_stops():
+    """A real lock_timeout maps to the named refusal; nothing runs unlocked."""
+    import psycopg
+    from smplcache.production import Lease
+    from smplcache.production_postgres import owner_lock_key
+
+    with native() as s:
+        lease = Lease("squatted-owner", 1)
+        source = PostgresSource(
+            s["dsn"], s["slot"], s["catalog"].relations, persistent=True
+        )
+        with psycopg.connect(s["dsn"], autocommit=True) as squatter:
+            squatter.execute(
+                "SELECT pg_advisory_lock(%s, %s)", owner_lock_key(s["slot"], lease)
+            )
+            source.bind_owner(lease)
+            started = time.monotonic()
+            with pytest.raises(
+                ProductionError, match="^source_owner_lock_unavailable$"
+            ):
+                source.inspect()
+            assert 1.5 < time.monotonic() - started < 10
+            assert source._session is None
+        try:
+            # Released: the next session takes the lock and restores the
+            # session's lock_timeout.
+            source.inspect()
+            assert source._session.execute("SHOW lock_timeout").fetchone()[0] == "0"
+        finally:
+            source.close()
+
+
+def test_production_native_worker_attestation_never_meets_its_own_peek():
+    """Worker-side health checks run between the worker's peeks, never during.
+
+    They pass no lease owner, so they would refuse an active slot. The worker
+    is single-threaded: its peek has returned (and released the slot) before
+    it attests or peeks again, so no publication withdraws a head for it.
+    """
+    with native() as s:
+        mirror, reader = bounded(s)
+        source, refusals, checks = s["source"], [], []
+        real = source.health
+
+        def recording(identity, offset, owner=None):
+            checks.append(owner)
+            try:
+                real(identity, offset, owner)
+            except ProductionError as exc:
+                refusals.append(str(exc))
+                raise
+
+        source.health = recording
+        worker_health = s["worker"].source.health
+
+        def worker_recording(identity, offset, owner=None):
+            checks.append(owner)
+            try:
+                worker_health(identity, offset, owner)
+            except ProductionError as exc:
+                refusals.append(str(exc))
+                raise
+
+        s["worker"].source.health = worker_recording
+        withdrawals = []
+        for n in range(60):
+            s["conn"].execute(
+                f'INSERT INTO "{s["schema"]}".items VALUES (%s,1,1)', (5000 + n,)
+            )
+            s["worker"].poll()
+            withdrawals.append(mirror.last_withdrawal)
+        catch_up(s)
+        assert len(checks) >= 60 and set(checks) == {None}
+        assert refusals == []
+        assert set(withdrawals) == {""}
+        assert reader.read("tenant-1", grant(s)).hit
 
 
 def test_production_native_strict_read_uses_one_authority_snapshot():

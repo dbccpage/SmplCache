@@ -2,6 +2,7 @@
 # Copyright: Copyright 2026 Jeremy Carroll
 """Strict reader snapshot reuse, privilege scope, and the incident bundle (RD-5, RD-8)."""
 
+from dataclasses import replace
 import hashlib
 import json
 import sqlite3
@@ -62,25 +63,108 @@ def test_reader_hands_its_single_snapshot_to_a_snapshot_aware_authorizer(tmp_pat
         seen.append(view)
         return True
 
-    authorize.takes_view = True
     authority, reader, grant = _spied_reader(tmp_path, authorize)
     assert reader.read("a", grant).hit
     assert authority.views == 1
     assert len(seen) == 1 and seen[0] is not None and seen[0][0]["status"] == "ready"
 
 
-def test_postgres_authorizer_does_not_reread_the_authority(tmp_path):
-    source = PostgresSource("dsn", "slot", {"s.a", "s.b"}, connect=lambda *a, **k: None)
+def _identity(catalog):
+    """An identity built from ``catalog``, as the production CLI builds it."""
+    return replace(IDENTITY, queries=catalog.fingerprint)
+
+
+def _scoped_source(catalog, readable=None):
+    source = PostgresSource(
+        "dsn", "slot", catalog.relations, connect=lambda *a, **k: None
+    )
     source.health = lambda *a, **k: None
-    source.connection = _recording_connection([])
+    calls: list = []
+    source.connection = (
+        _recording_connection(calls)
+        if readable is None
+        else _privilege_connection(readable)
+    )
+    return source, calls
+
+
+VIEW = ({"manifest": {"offset": 5}, "owner": "w", "fence": 3, "expires": 99}, 10)
+
+
+def test_postgres_authorizer_does_not_reread_the_authority():
+    catalog = _two_binding_catalog()
+    ctx_a = catalog.bindings[0].context.digest
+    source, _ = _scoped_source(catalog)
     authority = SimpleNamespace(
         view=lambda: pytest.fail("authority.view() re-read by the authorizer")
     )
     authorize = source.authorizer(
-        IDENTITY, {"bob": frozenset({"c"})}, authority, _two_binding_catalog()
+        _identity(catalog), {"bob": frozenset({ctx_a})}, authority, catalog
     )
-    view = ({"manifest": {"offset": 5}, "owner": "w", "fence": 3, "expires": 99}, 10)
-    assert authorize("bob", "c", view) is True
+    assert authorize("bob", ctx_a, VIEW) is True
+
+
+def test_a_two_argument_wrapper_cannot_silently_drop_the_snapshot(tmp_path):
+    """The view is a required argument, not an opt-in a wrapper can lose."""
+    catalog = _two_binding_catalog()
+    ctx_a = catalog.bindings[0].context.digest
+    source, _ = _scoped_source(catalog)
+    rereads: list = []
+    authority = SimpleNamespace(view=lambda: rereads.append(1) or VIEW)
+    inner = source.authorizer(
+        _identity(catalog), {"bob": frozenset({ctx_a})}, authority, catalog
+    )
+    with pytest.raises(TypeError):
+        inner("bob", ctx_a)
+
+    def wrapper(subject, context):
+        return inner(subject, context)
+
+    spied, reader, grant = _spied_reader(tmp_path, wrapper)
+    assert not reader.read("a", grant).hit
+    assert rereads == []
+
+
+@pytest.mark.parametrize("shape", ["positional", "defaulted", "varargs", "method"])
+def test_reader_passes_the_snapshot_to_every_three_argument_authorizer(tmp_path, shape):
+    seen: list = []
+
+    class Holder:
+        def method(self, subject, context, view):
+            seen.append(view)
+            return True
+
+    def positional(subject, context, view):
+        seen.append(view)
+        return True
+
+    def defaulted(subject, context, view=None):
+        seen.append(view)
+        return True
+
+    def varargs(*args):
+        seen.append(args[2])
+        return True
+
+    authorize = {
+        "positional": positional,
+        "defaulted": defaulted,
+        "varargs": varargs,
+        "method": Holder().method,
+    }[shape]
+    authority, reader, grant = _spied_reader(tmp_path, authorize)
+    assert reader.read("a", grant).hit
+    assert authority.views == 1
+    assert len(seen) == 1 and seen[0][0]["status"] == "ready"
+
+
+def test_reader_adapts_a_legacy_two_argument_authorizer(tmp_path):
+    calls: list = []
+    authority, reader, grant = _spied_reader(
+        tmp_path, lambda subject, context: calls.append((subject, context)) or True
+    )
+    assert reader.read("a", grant).hit
+    assert calls == [("alice", "c")] and authority.views == 1
 
 
 def _recording_connection(calls):
@@ -114,18 +198,11 @@ def _two_binding_catalog():
 def test_authorizer_checks_privileges_only_on_the_context_binding_relations():
     catalog = _two_binding_catalog()
     ctx_a = catalog.bindings[0].context.digest
-    source = PostgresSource(
-        "dsn", "slot", catalog.relations, connect=lambda *a, **k: None
-    )
-    source.health = lambda *a, **k: None
-    calls: list = []
-    source.connection = _recording_connection(calls)
-    authority = SimpleNamespace(view=lambda: None)
+    source, calls = _scoped_source(catalog)
     authorize = source.authorizer(
-        IDENTITY, {"bob": frozenset({ctx_a})}, authority, catalog=catalog
+        _identity(catalog), {"bob": frozenset({ctx_a})}, None, catalog
     )
-    view = ({"manifest": {"offset": 5}, "owner": "w", "fence": 3, "expires": 99}, 10)
-    assert authorize("bob", ctx_a, view) is True
+    assert authorize("bob", ctx_a, VIEW) is True
     checked = {params[1] for _, params in calls}
     assert checked == {"s.a"}
 
@@ -208,17 +285,11 @@ def test_authorizer_scope_is_the_union_of_every_binding_sharing_the_context():
     catalog = _shared_context_catalog()
     ctx = catalog.bindings[0].context.digest
     assert catalog.bindings[1].context.digest == ctx
-    source = PostgresSource(
-        "dsn", "slot", catalog.relations | {"s.unrelated"}, connect=lambda *a, **k: None
-    )
-    source.health = lambda *a, **k: None
-    calls: list = []
-    source.connection = _recording_connection(calls)
+    source, calls = _scoped_source(catalog)
     authorize = source.authorizer(
-        IDENTITY, {"bob": frozenset({ctx})}, SimpleNamespace(), catalog=catalog
+        _identity(catalog), {"bob": frozenset({ctx})}, None, catalog
     )
-    view = ({"manifest": {"offset": 5}, "owner": "w", "fence": 3, "expires": 99}, 10)
-    assert authorize("bob", ctx, view) is True
+    assert authorize("bob", ctx, VIEW) is True
     assert {params[1] for _, params in calls} == {"s.a", "s.b"}
 
 
@@ -226,30 +297,36 @@ def test_authorizer_scope_is_the_union_of_every_binding_sharing_the_context():
     ("expires", "owner"), [(99, Lease("w", 3)), (10, None), (3, None)]
 )
 def test_authorizer_exempts_only_a_live_lease_owner(expires, owner):
-    source = PostgresSource("dsn", "slot", {"s.a"}, connect=lambda *a, **k: None)
+    catalog = _two_binding_catalog()
+    ctx_a = catalog.bindings[0].context.digest
+    source, _ = _scoped_source(catalog)
     seen: list = []
     source.health = lambda identity, offset, holder=None: seen.append(holder)
-    source.connection = _recording_connection([])
     authorize = source.authorizer(
-        IDENTITY, {"bob": frozenset({"c"})}, None, _two_binding_catalog()
+        _identity(catalog), {"bob": frozenset({ctx_a})}, None, catalog
     )
     view = (
         {"manifest": {"offset": 5}, "owner": "w", "fence": 3, "expires": expires},
         10,
     )
-    assert authorize("bob", "c", view) is True
+    assert authorize("bob", ctx_a, view) is True
     assert seen == [owner]
 
 
-def _privilege_connection(readable_relations):
+def _privilege_connection(readable_relations, calls=None):
+    """A source on which a role can read exactly ``readable_relations``."""
     from contextlib import contextmanager
 
     class Conn:
         def execute(self, sql, params=()):
+            if calls is not None:
+                calls.append((sql, params))
             if "pg_roles" in sql:
                 return SimpleNamespace(fetchone=lambda: (1,))
-            relations = params[2]
-            ok = all(r in readable_relations for r in relations)
+            if "unnest" in sql:
+                rows = [(r,) for r in params[0] if r in readable_relations]
+                return SimpleNamespace(fetchall=lambda: rows)
+            ok = params[1] in readable_relations
             return SimpleNamespace(fetchone=lambda: (ok,))
 
     @contextmanager
@@ -262,20 +339,85 @@ def _privilege_connection(readable_relations):
 def test_attestation_keeps_only_contexts_whose_own_relations_are_readable():
     catalog = _two_binding_catalog()
     ctx_a, ctx_b = (b.context.digest for b in catalog.bindings)
-    source = PostgresSource(
-        "dsn", "slot", catalog.relations, connect=lambda *a, **k: None
-    )
-    source.health = lambda *a, **k: None
-    source.connection = _privilege_connection({"s.a"})
+    source, _ = _scoped_source(catalog, readable={"s.a"})
     attest = source.attestation(
-        IDENTITY, {"bob": frozenset({ctx_a, ctx_b})}, catalog=catalog
+        _identity(catalog), {"bob": frozenset({ctx_a, ctx_b})}, catalog
     )
     assert attest({"offset": 5}) == {"bob": frozenset({ctx_a})}
-    # A context no binding carries still needs every relation.
-    broad = source.attestation(IDENTITY, {"bob": frozenset({"unbound"})}, catalog)
-    assert broad({"offset": 5}) == {}
+    source.connection = _privilege_connection(set())
+    assert attest({"offset": 5}) == {}
+
+
+def test_attestation_asks_once_per_subject_whatever_the_number_of_contexts():
+    catalog = _two_binding_catalog()
+    contexts = frozenset(b.context.digest for b in catalog.bindings)
+    source, _ = _scoped_source(catalog)
+    calls: list = []
+    source.connection = _privilege_connection({"s.a", "s.b"}, calls)
+    attest = source.attestation(
+        _identity(catalog), {"bob": contexts, "eve": contexts}, catalog
+    )
+    assert attest({"offset": 5}) == {"bob": contexts, "eve": contexts}
+    privilege = [params for sql, params in calls if "has_table_privilege" in sql]
+    assert len(privilege) == 2
+    assert [p[0] for p in privilege] == [["s.a", "s.b"]] * 2
+
+
+# --- Review: the catalog is the identity's own; unknown contexts are denied -
+
+
+def _stale_catalog():
+    """The same context as ``_shared_context_catalog``, bound to ``s.a`` only."""
+    ctx = ReadContext({"app.tenant_id": 1}, source_id="shared")
+    parsed = parse_sql(
+        "SELECT SUM(amount) FROM s.a WHERE tenant_id = current_setting('app.tenant_id')::int",
+        dialect="postgres",
+    )
+    return RuntimeCatalog([Binding("a", parsed.shape, ctx)])
+
+
+@pytest.mark.parametrize("builder", ["authorizer", "attestation"])
+def test_a_catalog_other_than_the_identitys_cannot_narrow_the_scope(builder):
+    """Context C reads s.a and s.b; a stale catalog knows only s.a."""
+    current, stale = _shared_context_catalog(), _stale_catalog()
+    ctx = current.bindings[0].context.digest
+    assert stale.bindings[0].context.digest == ctx
+    source, _ = _scoped_source(current, readable={"s.a"})  # no SELECT on s.b
+    identity, grants = _identity(current), {"bob": frozenset({ctx})}
+
+    def build(catalog):
+        if builder == "authorizer":
+            return source.authorizer(identity, grants, None, catalog)
+        return source.attestation(identity, grants, catalog)
+
+    with pytest.raises(ProductionError, match="^authorization_catalog_mismatch$"):
+        build(stale)
+    # Same queries, but another relation set than this source replicates.
+    wider = PostgresSource(
+        "dsn", "slot", current.relations | {"s.c"}, connect=lambda *a, **k: None
+    )
+    with pytest.raises(ProductionError, match="^authorization_catalog_mismatch$"):
+        wider.authorizer(identity, grants, None, current)
+    with pytest.raises(ProductionError, match="^authorization_catalog_mismatch$"):
+        wider.attestation(identity, grants, current)
+    # With its own catalog the role is refused: it cannot read s.b.
+    if builder == "authorizer":
+        assert build(current)("bob", ctx, VIEW) is False
+    else:
+        assert build(current)({"offset": 5}) == {}
+
+
+def test_a_context_no_binding_carries_is_denied_and_never_attested():
+    catalog = _two_binding_catalog()
+    ctx_a = catalog.bindings[0].context.digest
+    source, calls = _scoped_source(catalog)
+    grants = {"bob": frozenset({ctx_a, "unbound"})}
+    authorize = source.authorizer(_identity(catalog), grants, None, catalog)
+    assert authorize("bob", "unbound", VIEW) is False
+    assert calls == []  # denied before any privilege is consulted
     source.connection = _privilege_connection({"s.a", "s.b"})
-    assert broad({"offset": 5}) == {"bob": frozenset({"unbound"})}
+    attest = source.attestation(_identity(catalog), grants, catalog)
+    assert attest({"offset": 5}) == {"bob": frozenset({ctx_a})}
 
 
 def test_incident_still_raises_on_a_replica_authority(tmp_path):
@@ -288,8 +430,12 @@ def test_incident_still_raises_on_a_replica_authority(tmp_path):
         authority.incident()
 
 
+class _LockTimeout(Exception):
+    sqlstate = "55P03"
+
+
 class _Session:
-    """A source session whose owner-lock attempts answer from ``grants``."""
+    """A source session; each owner-lock attempt answers from ``grants``."""
 
     def __init__(self, grants):
         self.sql: list = []
@@ -298,31 +444,33 @@ class _Session:
 
     def execute(self, sql, params=()):
         self.sql.append((sql, tuple(params)))
-        value = self.grants.pop(0) if "pg_try_advisory_lock" in sql else 1
-        return SimpleNamespace(fetchone=lambda: (value,))
+        if "pg_advisory_lock" in sql:
+            answer = self.grants.pop(0)
+            if answer is not True:
+                raise answer
+        return SimpleNamespace(fetchone=lambda: (1,))
 
     def close(self):
         self.closed = True
 
 
-def _session_source(monkeypatch, grants):
-    from smplcache import production_postgres
-
-    monkeypatch.setattr(production_postgres, "OWNER_LOCK_WAIT_SECONDS", 0.0)
+def _session_source(grants, *, persistent=True):
     sessions: list = []
 
     def connect(*args, **kwargs):
         sessions.append(_Session(grants))
         return sessions[-1]
 
-    source = PostgresSource("dsn", "slot", {"s.a"}, connect=connect, persistent=True)
+    source = PostgresSource(
+        "dsn", "slot", {"s.a"}, connect=connect, persistent=persistent
+    )
     return source, sessions
 
 
-def test_owner_lock_is_taken_by_every_new_persistent_session(monkeypatch):
-    from smplcache.production_postgres import owner_application_name, owner_lock_key
+def test_owner_lock_is_taken_by_every_new_persistent_session():
+    from smplcache.production_postgres import owner_lock_key
 
-    source, sessions = _session_source(monkeypatch, [True, True])
+    source, sessions = _session_source([True, True])
     lease = Lease("w", 7)
     source.bind_owner(lease)
     for _ in range(2):
@@ -330,19 +478,20 @@ def test_owner_lock_is_taken_by_every_new_persistent_session(monkeypatch):
             pass
         source.close()  # a reconnect (source restart) opens a fresh session
     assert len(sessions) == 2
-    lock = ("SELECT pg_try_advisory_lock(%s, %s)", owner_lock_key("slot", lease))
-    tag = (
-        "SELECT set_config('application_name', %s, false)",
-        (owner_application_name("w"),),
-    )
     for session in sessions:
-        assert session.sql.count(lock) == 1 and tag in session.sql
+        # A bounded blocking wait, restored afterwards; nothing else: no
+        # polling loop and no session tag.
+        assert session.sql == [
+            ("SET lock_timeout = '2000ms'", ()),
+            ("SELECT pg_advisory_lock(%s, %s)", owner_lock_key("slot", lease)),
+            ("RESET lock_timeout", ()),
+        ]
 
 
-def test_rebinding_the_owner_drops_the_session_holding_the_old_lock(monkeypatch):
+def test_rebinding_the_owner_drops_the_session_holding_the_old_lock():
     from smplcache.production_postgres import owner_lock_key
 
-    source, sessions = _session_source(monkeypatch, [True, True])
+    source, sessions = _session_source([True, True])
     source.bind_owner(Lease("w", 7))
     with source.connection(autocommit=True):
         pass
@@ -351,13 +500,13 @@ def test_rebinding_the_owner_drops_the_session_holding_the_old_lock(monkeypatch)
     with source.connection(autocommit=True):
         pass
     assert len(sessions) == 2
-    assert sessions[1].sql[-1][1] == owner_lock_key("slot", Lease("w", 8))
+    assert sessions[1].sql[1][1] == owner_lock_key("slot", Lease("w", 8))
 
 
-def test_a_session_that_cannot_take_the_owner_lock_is_never_used(monkeypatch):
+def test_a_session_that_cannot_take_the_owner_lock_is_never_used():
     from smplcache.production_postgres import TRANSIENT_POLL_REASONS
 
-    source, sessions = _session_source(monkeypatch, [False, True])
+    source, sessions = _session_source([_LockTimeout("canceling statement"), True])
     source.bind_owner(Lease("w", 7))
     with pytest.raises(ProductionError, match="^source_owner_lock_unavailable$"):
         with source.connection(autocommit=True):
@@ -369,27 +518,43 @@ def test_a_session_that_cannot_take_the_owner_lock_is_never_used(monkeypatch):
         assert conn is sessions[1]
 
 
-def test_owner_lock_waits_out_a_session_that_is_still_exiting(monkeypatch):
-    from smplcache import production_postgres
-
-    source, sessions = _session_source(monkeypatch, [False, False, True])
-    monkeypatch.setattr(production_postgres, "OWNER_LOCK_WAIT_SECONDS", 5.0)
+def test_another_failure_while_taking_the_owner_lock_is_not_renamed():
+    source, sessions = _session_source([RuntimeError("connection lost")])
     source.bind_owner(Lease("w", 7))
-    with source.connection(autocommit=True) as conn:
-        assert conn is sessions[0]
-    assert sum("pg_try_advisory_lock" in sql for sql, _ in sessions[0].sql) == 3
+    with pytest.raises(RuntimeError, match="connection lost"):
+        with source.connection(autocommit=True):
+            pytest.fail("ran without the owner lock")
+    assert sessions[0].closed and source._session is None
 
 
-def test_unbound_or_non_persistent_sources_take_no_owner_lock(monkeypatch):
-    source, sessions = _session_source(monkeypatch, [])
+def test_only_a_persistent_source_can_be_bound_to_an_owner():
+    source, sessions = _session_source([], persistent=False)
+    with pytest.raises(
+        ProductionError, match="^owner_lock_requires_persistent_source$"
+    ):
+        source.bind_owner(Lease("w", 7))
     with source.connection(autocommit=True):
         pass
-    source.persistent = False
-    source.bind_owner(Lease("w", 7))
-    with source.connection(autocommit=True):
+    unbound, more = _session_source([])
+    with unbound.connection(autocommit=True):
         pass
-    assert len(sessions) == 2
-    assert not any("advisory" in sql for s in sessions for sql, _ in s.sql)
+    assert not any("advisory" in sql for s in sessions + more for sql, _ in s.sql)
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_worker_binds_the_owner_only_on_a_persistent_source(persistent):
+    from smplcache.production_postgres import PostgresWorker
+
+    catalog = _two_binding_catalog()
+    source, _ = _session_source([True], persistent=persistent)
+    source.relations = frozenset(catalog.relations)
+    source.validate_catalog = lambda catalog: None
+    lease = Lease("w", 7)
+    publisher = SimpleNamespace(
+        lease=lease, authority=SimpleNamespace(limits=source.limits)
+    )
+    PostgresWorker(source, catalog, publisher)
+    assert source._lease == (lease if persistent else None)
 
 
 def test_owner_lock_key_is_bound_to_slot_owner_and_fence():
@@ -413,44 +578,60 @@ def test_owner_lock_key_is_bound_to_slot_owner_and_fence():
     assert base[1] == int.from_bytes(digest_[:4], "big") & 0x7FFFFFFF
 
 
-def _health_source(active_pid, lock_holders):
-    """A source whose slot is active under ``active_pid``.
+class _SlotServer:
+    """A source whose slot is held by ``holder`` and whose backends hold ``locks``.
 
-    ``lock_holders`` maps a pg_locks lookup ``(pid, classid, objid)`` to
-    whether that backend holds the lock.
+    ``after_statement`` runs after each statement returns, so a test can
+    change the server between two statements of one ``health`` call.
     """
-    from contextlib import contextmanager
 
-    calls: list = []
+    def __init__(self, holder, locks, after_statement=lambda server: None):
+        self.holder, self.locks = holder, set(locks)
+        self.after_statement, self.statements = after_statement, []
 
-    class Conn:
-        def execute(self, sql, params=()):
-            calls.append((sql, tuple(params)))
-            if "pg_replication_slots" in sql:
-                row = ("wal2json", "logical", "db", True, "0/1", "0/1", "reserved")
-                return SimpleNamespace(fetchone=lambda: row + (active_pid,))
-            if "current_database()" in sql and "pg_locks" not in sql:
-                return SimpleNamespace(fetchone=lambda: ("db",))
-            assert "pg_locks" in sql and "pg_stat_activity" not in sql
+    def source(self):
+        from contextlib import contextmanager
+
+        server = self
+
+        class Conn:
+            def execute(self, sql, params=()):
+                server.statements.append(sql)
+                value = server.answer(sql, tuple(params))
+                server.after_statement(server)
+                return SimpleNamespace(fetchone=lambda: value)
+
+        @contextmanager
+        def connection(**kwargs):
+            yield Conn()
+
+        source = PostgresSource("dsn", "slot", {"s.a"}, connect=lambda *a, **k: None)
+        source.assert_identity = lambda identity: None
+        source.connection = connection
+        return source
+
+    def answer(self, sql, params):
+        assert "pg_stat_activity" not in sql
+        slot = ("wal2json", "logical", "db", self.holder is not None, "0/1", "0/1")
+        if "pg_replication_slots" in sql and "pg_locks" in sql:
             for clause in (
-                "locktype = 'advisory'",
-                "granted",
-                "mode = 'ExclusiveLock'",
-                "objsubid = 2",
+                "l.pid = s.active_pid",
+                "l.locktype = 'advisory'",
+                "l.granted",
+                "l.mode = 'ExclusiveLock'",
+                "l.objsubid = 2",
                 "datname = current_database()",
             ):
                 assert clause in sql
-            held = lock_holders.get(tuple(params), False)
-            return SimpleNamespace(fetchone=lambda: (held,))
-
-    @contextmanager
-    def connection(**kwargs):
-        yield Conn()
-
-    source = PostgresSource("dsn", "slot", {"s.a"}, connect=lambda *a, **k: None)
-    source.assert_identity = lambda identity: None
-    source.connection = connection
-    return source, calls
+            classid, objid, name = params
+            assert name == "slot"
+            held = (self.holder, classid, objid) in self.locks
+            return slot + ("reserved", held)
+        if "pg_replication_slots" in sql:
+            return slot + ("reserved", self.holder)
+        if "pg_locks" in sql:
+            return (params in self.locks,)
+        return ("db",)
 
 
 def test_health_exempts_only_the_backend_holding_the_owner_lock():
@@ -458,31 +639,60 @@ def test_health_exempts_only_the_backend_holding_the_owner_lock():
 
     lease = Lease("w", 7)
     key = owner_lock_key("slot", lease)
-    source, calls = _health_source(41, {(41, *key): True})
-    source.health(IDENTITY, 5, lease)
-    assert not any("pg_stat_activity" in sql for sql, _ in calls)
+    held = _SlotServer(41, {(41, *key)})
+    held.source().health(IDENTITY, 5, lease)
+    _SlotServer(None, set()).source().health(IDENTITY, 5, None)
     # Another backend holding the lock, a stale fence, another owner, or no
     # live lease at all: the slot's holder is a competing consumer.
     refused = [
-        (_health_source(41, {(42, *key): True})[0], lease),
-        (source, Lease("w", 8)),
-        (source, Lease("x", 7)),
-        (source, None),
-        (_health_source(None, {(41, *key): True})[0], lease),
-        (_health_source(41, {})[0], lease),
+        (_SlotServer(41, {(42, *key)}), lease),
+        (held, Lease("w", 8)),
+        (held, Lease("x", 7)),
+        (held, None),
+        (_SlotServer(41, set()), lease),
     ]
-    for candidate, owner in refused:
+    for server, owner in refused:
         with pytest.raises(ProductionError, match="source_slot_competing_consumer"):
-            candidate.health(IDENTITY, 5, owner)
+            server.source().health(IDENTITY, 5, owner)
 
 
-def test_health_does_not_accept_a_non_boolean_lock_answer():
+def test_health_judges_the_slot_holder_and_its_lock_in_one_statement():
+    """The owner's peek ends and a foreign consumer takes the slot mid-check.
+
+    The owner's session still holds its lock, so a lock lookup made after the
+    slot row was read would vouch for a backend that no longer holds the slot.
+    """
     from smplcache.production_postgres import owner_lock_key
 
     lease = Lease("w", 7)
-    source, _ = _health_source(41, {(41, *owner_lock_key("slot", lease)): "t"})
+    key = owner_lock_key("slot", lease)
+    foreign = 99
+
+    def handover(server):
+        if any("pg_replication_slots" in sql for sql in server.statements):
+            server.holder = foreign
+
+    server = _SlotServer(41, {(41, *key)}, handover)
+    server.source().health(IDENTITY, 5, lease)
+    slot_reads = [sql for sql in server.statements if "pg_replication_slots" in sql]
+    assert len(slot_reads) == 1
+    assert sum("pg_locks" in sql for sql in server.statements) == 1
+    assert "pg_locks" in slot_reads[0]
+    # Once the foreign consumer holds the slot, the next check refuses it.
     with pytest.raises(ProductionError, match="source_slot_competing_consumer"):
-        source.health(IDENTITY, 5, lease)
+        server.source().health(IDENTITY, 5, lease)
+
+
+def test_health_does_not_accept_a_non_boolean_lock_answer():
+    lease = Lease("w", 7)
+    server = _SlotServer(41, set())
+    server.answer = lambda sql, params: (
+        ("wal2json", "logical", "db", True, "0/1", "0/1", "reserved", "t")
+        if "pg_replication_slots" in sql
+        else ("db",)
+    )
+    with pytest.raises(ProductionError, match="source_slot_competing_consumer"):
+        server.source().health(IDENTITY, 5, lease)
 
 
 # --- Review: the incident bundle never crashes or quotes the document ------
@@ -542,6 +752,74 @@ def test_incident_reports_an_undecodable_or_malformed_document_by_hash_only(
     assert bundle["document_sha256"] == hashlib.sha256(stored).hexdigest()
     assert bundle["document_bytes"] == len(stored)
     assert "SECRET" not in json.dumps(bundle)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "source_failover_requires_new_snapshot",
+        "durable_authority_required",
+        "authority_is_replica",
+    ],
+)
+def test_incident_does_not_report_an_environment_refusal_as_corruption(
+    tmp_path, monkeypatch, capsys, reason
+):
+    """A failover or a non-durable server says nothing about the document."""
+    authority = _incident_authority(tmp_path, "?", (_document(),))
+
+    def refuse():
+        raise ProductionError(reason)
+
+    authority.view = refuse
+    with pytest.raises(ProductionError, match=f"^{reason}$"):
+        authority.incident()
+    source = SimpleNamespace(close=lambda: None)
+    mirror = SimpleNamespace(client=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(production_cli, "configuration", lambda path: {})
+    monkeypatch.setattr(
+        production_cli,
+        "prepare",
+        lambda config: (source, None, IDENTITY, authority, mirror),
+    )
+    assert production_cli.main(["incident", "--config", "unused"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "origin_required",
+        "reason": reason,
+    }
+
+
+def test_incident_reraises_a_driver_failure_when_the_document_is_sound(tmp_path):
+    """A timeout or a lost connection is not an unreadable document."""
+    authority = _incident_authority(tmp_path, "?", (_document(),))
+
+    def fail():
+        raise TimeoutError("statement timeout")
+
+    authority.view = fail
+    with pytest.raises(TimeoutError):
+        authority.incident()
+
+
+def test_document_refusals_are_a_distinct_error_class(tmp_path):
+    from smplcache.production import ControlDocumentError
+
+    for stored, code in [
+        (None, "authority_uninitialized"),
+        ("{", "invalid_state_json"),
+        (_document(status="bogus"), "invalid_authority_status"),
+        (_document(owner=3), "invalid_authority_schema"),
+    ]:
+        directory = tmp_path / code
+        directory.mkdir()
+        authority = (
+            Authority.sqlite(str(directory / "c.db"), "ns")
+            if stored is None
+            else _incident_authority(directory, "?", (stored,))
+        )
+        with pytest.raises(ControlDocumentError, match=f"^{code}$"):
+            authority.view()
+        assert authority.incident()["error"] == code
 
 
 def test_incident_reports_a_wellformed_document(tmp_path):

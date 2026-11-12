@@ -100,14 +100,19 @@ Tokens are not arbitrary JWTs or caller-supplied `ReadContext` objects.
 
 `PostgresSource.authorizer()` additionally checks the current native SELECT
 privileges, source/slot health and catalog on **every read**. Privileges are
-checked on the relations of the catalog bindings that carry the grant's context.
+checked on the relations of the catalog bindings that carry the grant's context;
+a context no binding carries is denied. The catalog passed to `authorizer()` or
+`attestation()` must be the one the identity was built from, or construction is
+refused with `authorization_catalog_mismatch`. The reader passes the authorizer
+the one authority view it is certifying against, as a required third argument.
 An active slot refuses the read unless its backend is the live lease owner's:
 the worker's persistent source session holds an exclusive session advisory lock,
 `pg_advisory_lock(OWNER_LOCK_CLASS, hash(slot, owner, fence))`, and the reader
-requires the slot's `active_pid` to hold it in `pg_locks`. The two-`int4` form
-(`objsubid = 2`) cannot collide with the `bigint` control locks. Session names
-in `pg_stat_activity` are not trusted. A worker that cannot take the lock stops
-with `source_owner_lock_unavailable`. Its role-to-context
+requires, in the same statement that reads the slot, that the slot's
+`active_pid` holds it in `pg_locks`. The two-`int4` form (`objsubid = 2`) cannot
+collide with the `bigint` control locks. Session names in `pg_stat_activity` are
+not trusted. A worker that cannot take the lock within two seconds stops with
+`source_owner_lock_unavailable`. Its role-to-context
 grant map is trusted server configuration. Native privilege revocation, an
 explicit durable policy revocation, foreign context, or expired grant prevents a
 cache hit. A read-your-writes offset beyond the published source offset causes an

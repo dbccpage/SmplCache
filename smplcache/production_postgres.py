@@ -40,14 +40,101 @@ SNAPSHOT_ITERSIZE = 2000
 # row_to_json spells a non-finite numeric as these strings.
 NONFINITE_JSON = ("NaN", "Infinity", "-Infinity")
 
+# A decoded commit not yet visible to new snapshots (see ``peek_many``).
+COMMIT_NOT_VISIBLE = "source_commit_not_visible"
+COMMIT_VISIBILITY_WAIT_SECONDS = 1.0
+
+
+# A finite numeric below this magnitude is the one value whose exact wire
+# encoding (Python's ``str(Decimal)``, exponent form) can be shorter than
+# PostgreSQL's positional text; see ``snapshot_rows_sql``.
+_EXPONENT_FORM_BELOW = "0.000001"
+
+
+def snapshot_rows_sql(relation: str, numeric: list[str]) -> Any:
+    """The snapshot query for ``relation``: one row per table row, with
+    ``(payload, row_too_big, over_budget)``. The server keeps a running
+    byte count and stops returning payloads once it exceeds ``budget``, so a
+    fetch never carries more than the remaining snapshot budget.
+
+    The running count is a lower bound of the exact accounting the client
+    applies (``len(encode(row))``), so it never refuses a snapshot that
+    accounting, and main's, accept. Proof, field by field: the typed codec
+    writes ``[["str","k"],["<type>",v]]`` for PostgreSQL's ``"k":v`` (24 or
+    more bytes longer), with the same digits for integers and for a numeric
+    of magnitude 1e-6 or more, an ASCII-escaped string at least as long as
+    PostgreSQL's UTF-8 one, and ``["NoneType",null]`` for NULL and for the
+    non-finite ``"NaN"``/``"Infinity"`` (read as NULL). Only a numeric below
+    1e-6 (``Decimal`` then prints the exponent form, at least 4 bytes) can be
+    shorter, by at most its text length minus 28, which the count subtracts.
+
+    Envelope: the payload bytes one relation's query returns are at most the
+    remaining budget plus, for each numeric below 1e-6 they hold, its text
+    beyond 28 bytes; each row is at most ``row_max``. The window frame is
+    ``ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`` with no ``ORDER BY``
+    or ``PARTITION BY``: a running sum over a scan, with no sort."""
+    from psycopg import sql
+
+    table = sql.SQL("{}.{}").format(*(sql.Identifier(p) for p in relation.split(".")))
+    saved = sql.SQL(" + ").join(
+        [sql.Literal(0)]
+        + [
+            sql.SQL(
+                "CASE WHEN abs(t.{c}) < {below} THEN"
+                " greatest(0, octet_length(t.{c}::text) - 28) ELSE 0 END"
+            ).format(
+                c=sql.Identifier(c), below=sql.Literal(Decimal(_EXPONENT_FORM_BELOW))
+            )
+            for c in numeric
+        ]
+    )
+    return sql.SQL(
+        "SELECT CASE WHEN NOT big AND running <= %(budget)s THEN j END,"
+        " big, running > %(budget)s FROM ("
+        "SELECT j, octet_length(j) > %(row_max)s AS big,"
+        " sum(octet_length(j) - saved) OVER"
+        " (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running"
+        " FROM (SELECT row_to_json(t)::text AS j, {saved} AS saved FROM {table} t) s"
+        ") w"
+    ).format(saved=saved, table=table)
+
+
+def _fetch_batches(cursor: Any) -> Iterator[Any]:
+    """Rows of a server-side cursor, ``SNAPSHOT_ITERSIZE`` per round trip."""
+    while True:
+        batch = cursor.fetchmany(SNAPSHOT_ITERSIZE)
+        if not batch:
+            return
+        yield from batch
+
+
+def xid_completed(xid: int, snapshot: str) -> bool:
+    """Whether the 32-bit transaction id ``xid`` (wal2json's ``xid``) is
+    complete in ``snapshot``, a ``pg_current_snapshot()::text`` value
+    ``xmin:xmax:xip,...`` of 64-bit ids.
+
+    ``xmax`` is one past the highest *completed* id, so an id at or above
+    it is still in progress (it is not listed in ``xip``), and so is every
+    id in ``xip``. The 32-bit id is widened by modular distance to the low
+    32 bits of ``xmax`` (PostgreSQL keeps live ids within 2**31 of it)."""
+    xmin_text, xmax_text, xip_text = snapshot.split(":")
+    xmin, xmax = int(xmin_text), int(xmax_text)
+    require(0 <= xmin <= xmax, "source_snapshot_unverified")
+    ahead = (xid - xmax) % (1 << 32)
+    if ahead < 1 << 31:
+        return False  # xmax + ahead: at or after xmax, not completed
+    full = xmax - ((1 << 32) - ahead)
+    in_progress = {int(x) for x in xip_text.split(",")} if xip_text else set()
+    return full < xmin or full not in in_progress
+
 
 class SnapshotTables(dict[str, list[dict[str, Any]]]):
     """Snapshot rows by relation; ``poisoned`` maps a relation that held a
-    NaN/Infinity numeric to the column (the value is read as NULL)."""
+    NaN/Infinity numeric to those columns (the values are read as NULL)."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.poisoned: dict[str, str] = {}
+        self.poisoned: dict[str, set[str]] = {}
 
 
 @dataclass(frozen=True)
@@ -241,16 +328,19 @@ class PostgresSource:
                     typ not in ("text", "varchar") or binary_collation,
                     "source_collation_unverified",
                 )
+            # The constraint oid makes a dropped and re-added constraint a
+            # different schema for good, even with identical text: rows
+            # written while it was gone were never checked by it.
             constraints = conn.execute(
-                "SELECT contype, pg_get_constraintdef(oid), condeferrable FROM pg_constraint WHERE conrelid=%s ORDER BY contype, oid",
+                "SELECT contype, pg_get_constraintdef(oid), condeferrable, oid::bigint, convalidated FROM pg_constraint WHERE conrelid=%s ORDER BY contype, oid",
                 (row[0],),
             ).fetchall()
             require(
-                any(kind == "p" for kind, _, _ in constraints),
+                any(c[0] == "p" for c in constraints),
                 "source_primary_key_required",
             )
             require(
-                all(not deferred for kind, _, deferred in constraints if kind == "p"),
+                all(not c[2] for c in constraints if c[0] == "p"),
                 "deferred_primary_key_origin_required",
             )
             primary_key = conn.execute(
@@ -300,10 +390,21 @@ class PostgresSource:
         finished. A failed bootstrap leaves its slot for explicit recovery/cleanup;
         this method never drops a possibly used slot or silently reseeds one.
 
-        ``keepalive`` is called between rows (the caller throttles it) so a
-        snapshot longer than the authority lease TTL can renew the lease.
-        A NaN/Infinity numeric does not fail the snapshot: its relation is
-        recorded in ``tables.poisoned`` and the value is read as NULL.
+        ``keepalive`` is called between returned rows (the caller throttles
+        it), so a snapshot made of many fetches can outlast one lease TTL.
+        It is not called during one server fetch, nor while the slot is
+        being created (PostgreSQL waits there for every open write
+        transaction): an operation that outlasts the remaining lease is not
+        renewed during it. Safety does not depend on it: the next renewal or
+        the publish then fails by name (``stale_or_expired_owner``) and
+        nothing is published. A NaN/Infinity numeric does not fail the
+        snapshot: its relation and column are recorded in
+        ``tables.poisoned`` and the value is read as NULL.
+
+        Rows are fetched ``SNAPSHOT_ITERSIZE`` per round trip, and the server
+        stops returning payloads once its running byte count passes what
+        the snapshot may still accept (see :func:`snapshot_rows_sql` for the
+        envelope), so one fetch never brings more than that to the client.
         """
         from psycopg import ClientCursor, sql
 
@@ -343,32 +444,42 @@ class PostgresSource:
                 count = 0
                 total_bytes = 0
                 for relation in sorted(self.relations):
+                    numeric = [
+                        name
+                        for name, typ, *_ in metadata[relation]["columns"]
+                        if typ == "numeric"
+                    ]
                     with conn.cursor(name="smpl_seed") as cursor:
-                        cursor.itersize = SNAPSHOT_ITERSIZE
                         cursor.execute(
-                            sql.SQL(
-                                "SELECT CASE WHEN octet_length(row_to_json(t)::text) <= %s THEN row_to_json(t)::text ELSE NULL END FROM {}.{} t"
-                            ).format(
-                                *(sql.Identifier(part) for part in relation.split("."))
-                            ),
-                            (self.limits.max_bytes,),
+                            snapshot_rows_sql(relation, numeric),
+                            {
+                                "row_max": self.limits.max_bytes,
+                                # What this snapshot may still accept.
+                                "budget": self.limits.max_bytes - total_bytes,
+                            },
                         )
                         rows = []
-                        for row in cursor:
+                        for row in _fetch_batches(cursor):
                             if keepalive is not None:
                                 keepalive()
                             count += 1
                             require(
                                 count <= self.limits.max_nodes, "snapshot_row_limit"
                             )
-                            require(row[0] is not None, "snapshot_row_bytes_limit")
+                            require(not row[1], "snapshot_row_bytes_limit")
+                            # The server stopped sending rows: what it has
+                            # counted already exceeds what the exact
+                            # accounting below could accept.
+                            require(not row[2], "snapshot_bytes_limit")
                             value = json.loads(
                                 row[0], parse_float=Decimal, object_pairs_hook=_unique
                             )
                             for name, typ, *_ in metadata[relation]["columns"]:
                                 scalar = value[name]
                                 if typ == "numeric" and scalar in NONFINITE_JSON:
-                                    tables.poisoned.setdefault(relation, name)
+                                    tables.poisoned.setdefault(relation, set()).add(
+                                        name
+                                    )
                                     value[name] = scalar = None
                                 require(
                                     scalar is None
@@ -513,7 +624,59 @@ class PostgresSource:
             exhausted = (
                 upto == frontier_lsn and len(batch) == rows[0][3] < max_transactions
             )
+            # Schema-generation witness (no lock is taken on a user table: an
+            # ACCESS SHARE held across a peek would queue DDL, and every query
+            # behind it). ``health`` above is only an early exit; this check,
+            # made after the rows are in hand and before anything is applied,
+            # published or acknowledged, is the proof. Why it is sound:
+            #
+            # * Every transaction in the batch committed at or before the
+            #   frontier F read above (the decode is bounded by it).
+            # * A NaN/Infinity can only enter a column covered by a validated
+            #   finite CHECK after a transaction drops that CHECK, and the
+            #   write can only rely on the drop once it is visible to the
+            #   writer: the drop committed no later than the write, so at or
+            #   before F. PostgreSQL 16 has no way to disable or un-validate a
+            #   CHECK without dropping it (ALTER CONSTRAINT applies only to
+            #   foreign keys; NOT VALID exists only at ADD; a column type
+            #   change re-creates its constraints). Partitions, inheritance
+            #   (so NO INHERIT, ATTACH/DETACH PARTITION) and domain types are
+            #   refused by ``_catalog`` at every check.
+            # * The fingerprint holds every constraint's oid and validation
+            #   state, the relation oid and each column's attnum, type,
+            #   typmod and NOT NULL. A drop therefore changes it for good,
+            #   even if an identical CHECK is re-added later (new oid); a
+            #   table swap changes the relation oid.
+            # * The catalog read below must see every batched transaction:
+            #   PostgreSQL flushes a commit record (and logical decoding
+            #   returns it) before the transaction becomes visible, for as
+            #   long as a synchronous-replication wait lasts. ``_await_visible``
+            #   waits for that; a drop the batch relied on was visible to its
+            #   writer, so it is visible here too.
+            #
+            # So an unchanged fingerprint now proves each recognised CHECK
+            # existed without a break for every transaction in the batch.
+            # A change refuses the batch (``source_schema_changed``) with
+            # nothing published or acknowledged.
+            self._await_visible(conn, [payload["xid"] for payload, _ in batch])
+            self.assert_identity(identity)
             return PeekedBatch(batch, exhausted)
+
+    def _await_visible(self, conn: Any, xids: list[Any]) -> None:
+        """Wait, up to ``COMMIT_VISIBILITY_WAIT_SECONDS``, until every
+        decoded transaction is visible to new snapshots; otherwise refuse
+        (transient: nothing is published or acknowledged)."""
+        require(
+            all(type(xid) is int and 0 <= xid < 1 << 32 for xid in xids),
+            "incomplete_native_transaction",
+        )
+        deadline = time.monotonic() + COMMIT_VISIBILITY_WAIT_SECONDS
+        while True:
+            snapshot = conn.execute("SELECT pg_current_snapshot()::text").fetchone()[0]
+            if all(xid_completed(xid, snapshot) for xid in xids):
+                return
+            require(time.monotonic() < deadline, COMMIT_NOT_VISIBLE)
+            time.sleep(0.01)
 
     def _peek_rows(
         self, conn: Any, upto: int, max_transactions: int, origin: str
@@ -668,6 +831,7 @@ TRANSIENT_POLL_REASONS = frozenset(
         "heartbeat_generation_changed",
         "generation_conflict",
         "stale_or_expired_owner",
+        COMMIT_NOT_VISIBLE,
     }
 )
 
@@ -684,8 +848,9 @@ class PostgresWorker:
     ) -> None:
         """``max_coalesce`` caps how many committed transactions one generation
         may carry. 1 publishes every transaction as its own generation.
-        ``lease_ttl_ms`` is the TTL ``bootstrap`` renews the lease to while a
-        long snapshot runs (the default is ``Authority.renew``'s)."""
+        ``lease_ttl_ms`` is the TTL the lease is renewed to, by ``bootstrap``
+        while a long snapshot runs and by ``run`` (the default is
+        ``Authority.renew``'s)."""
         require(
             type(max_coalesce) is int and 1 <= max_coalesce <= 1024,
             "invalid_coalesce_limit",
@@ -839,7 +1004,8 @@ class PostgresWorker:
         renew_at = 0.0
         while not stop():
             if time.monotonic() >= renew_at:
-                self.publisher.authority.renew(self.publisher.lease)
-                renew_at = time.monotonic() + 10
+                self.publisher.authority.renew(self.publisher.lease, self.lease_ttl_ms)
+                # A third of the configured TTL, as before for the default.
+                renew_at = time.monotonic() + self.lease_ttl_ms / 3000
             if not self.poll():
                 time.sleep(poll_seconds)

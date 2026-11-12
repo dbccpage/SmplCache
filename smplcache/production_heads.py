@@ -125,17 +125,18 @@ class _Keys:
 
 def _record_blob(manifest: dict[str, Any], key: str, limits: Limits) -> str:
     entry = manifest["outputs"][key]
-    return encode(
-        {
-            "v": HEAD_VERSION,
-            "generation": manifest["generation"],
-            "key": key,
-            "context": entry["context"],
-            "valid": entry["valid"],
-            "value": entry["value"],
-        },
-        limits,
-    )
+    record = {
+        "v": HEAD_VERSION,
+        "generation": manifest["generation"],
+        "key": key,
+        "context": entry["context"],
+        "valid": entry["valid"],
+        "value": entry["value"],
+    }
+    if "refusal" in entry:
+        # Why the output is invalid; bounded readers report it as ``detail``.
+        record["refusal"] = entry["refusal"]
+    return encode(record, limits)
 
 
 def _blob_digest(blob: str) -> str:
@@ -411,7 +412,13 @@ class BoundedReader:
                 "record_generation_mismatch",
             )
             require(record.get("context") == grant["context"], "context_miss")
-            require(record.get("valid") is True, "output_invalidated")
+            if record.get("valid") is not True:
+                refusal = record.get("refusal")
+                return ReadResult(
+                    False,
+                    reason="output_invalidated",
+                    detail=refusal if type(refusal) is dict else None,
+                )
             # Monotonic reads per reader instance: a replayed, still-signed
             # older head cannot move this reader backwards (G2 -> G1).
             with self._floor_guard:

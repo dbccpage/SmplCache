@@ -39,7 +39,12 @@ from smplcache.production_heads import (
     SignedMirror,
 )
 from smplcache.production_postgres import PostgresSource, PostgresWorker
-from smplcache.production_runtime import Binding, RuntimeCatalog
+from smplcache.production_runtime import (
+    NULL_AMBIGUOUS_WARNING,
+    OLD_IMAGE_NULL_WARNING,
+    Binding,
+    RuntimeCatalog,
+)
 
 
 def nonfinite_capable(*tables):
@@ -1915,17 +1920,25 @@ def test_production_native_nullable_numeric_without_proof_never_certifies_a_nan(
         s["worker"].poll()
         mid = _nan_read(s, "tenant-1")
         manifest = s["authority"].view()[0]["manifest"]
-        assert manifest["outputs"]["tenant-1"] == {
-            "context": manifest["outputs"]["tenant-1"]["context"],
-            "valid": False,
-            "value": None,
-        }
-        assert {
-            "key": "tenant-1",
-            "kind": "unsupported",
+        # The refusal carries its own clock: the commit offset of the
+        # generation that refused the binding (this poll's one generation).
+        refusal = {
             "reason": "source_numeric_null_ambiguous",
             "relation": f'{s["schema"]}.items',
             "column": "amount",
+            "offset": manifest["offset"],
+        }
+        refused = {
+            "context": manifest["outputs"]["tenant-1"]["context"],
+            "valid": False,
+            "value": None,
+            "refusal": refusal,
+        }
+        assert manifest["outputs"]["tenant-1"] == refused
+        assert {
+            "key": "tenant-1",
+            "kind": "unsupported",
+            **refusal,
         } in manifest["receipts"]
         s["conn"].execute(f"DELETE FROM {items} WHERE id=5")
         s["conn"].execute(f"INSERT INTO {items} VALUES (6, 1, 100)")
@@ -1934,8 +1947,29 @@ def test_production_native_nullable_numeric_without_proof_never_certifies_a_nan(
         for result in (mid, _nan_read(s, "tenant-1")):
             assert not result.hit and result.reason == "output_invalidated"
             assert result.value is None
-        assert s["authority"].view()[0]["status"] == "ready"
+            # PR #61 review: the reader names the durable cause.
+            assert result.detail == refusal
+        doc = s["authority"].view()[0]
+        assert doc["status"] == "ready"
         assert _nan_read(s, "other").value == {(): 12}
+        # Generations later the cause is still with the output, in the
+        # history entry of the generation that refused it, and in incident().
+        assert doc["manifest"]["outputs"]["tenant-1"] == refused
+        assert not [
+            r for r in doc["manifest"]["receipts"] if r.get("kind") == "unsupported"
+        ]
+        cause = [*refusal.values(), 2]  # tenant-1 and tenant-2 read amount
+        assert [h["refusals"] for h in doc["history"] if "refusals" in h] == [[cause]]
+        assert [h["offset"] for h in doc["history"] if "refusals" in h] == [
+            refusal["offset"]
+        ]
+        assert s["authority"].incident()["refused_outputs"] == [cause]
+        # Bounded readers get it from the signed record.
+        _, bounded_reader = bounded(s)
+        result = bounded_reader.read("tenant-1", grant(s, 1, ttl_seconds=300))
+        assert (result.hit, result.reason) == (False, "output_invalidated")
+        assert result.detail == refusal
+        assert bounded_reader.read("other", grant(s, 1, ttl_seconds=300)).hit
 
 
 def test_production_native_ambiguous_sql_null_refuses_until_rebootstrap():
@@ -2057,3 +2091,524 @@ def test_production_native_worker_refuses_a_schema_other_than_its_identity():
         )
         with pytest.raises(ProductionError, match="source_schema_changed"):
             PostgresWorker(s["worker"].source, s["catalog"], s["publisher"])
+
+
+FINITE_CHECK_SQL = "CHECK (amount > '-Infinity' AND amount < 'Infinity')"
+
+
+def _finite_checked(conn, schema):
+    conn.execute(
+        f'ALTER TABLE "{schema}".items ADD CONSTRAINT amount_ok {FINITE_CHECK_SQL}'
+    )
+
+
+def _check_dropped_nan_and_50(s):
+    """T1: the finite CHECK is dropped and a NaN committed with a 50."""
+    import psycopg
+
+    items = f'"{s["schema"]}".items'
+    with psycopg.connect(s["dsn"]) as writer:
+        writer.execute(f"ALTER TABLE {items} DROP CONSTRAINT amount_ok")
+        writer.execute(f"INSERT INTO {items} VALUES (5, 1, 'NaN'), (7, 1, 50)")
+        writer.commit()
+
+
+def _nan_removed_check_readded(s):
+    """T2: the NaN is replaced by 100 and the identical CHECK re-added."""
+    import psycopg
+
+    items = f'"{s["schema"]}".items'
+    with psycopg.connect(s["dsn"]) as writer:
+        writer.execute(f"DELETE FROM {items} WHERE id=5")
+        writer.execute(f"INSERT INTO {items} VALUES (6, 1, 100)")
+        writer.execute(
+            f"ALTER TABLE {items} ADD CONSTRAINT amount_ok {FINITE_CHECK_SQL}"
+        )
+        writer.commit()
+
+
+def _refused_at(s):
+    """Commit offsets of the retained generations that refused an output."""
+    return [h["offset"] for h in s["authority"].view()[0]["history"] if "refusals" in h]
+
+
+def _never_sixty(s, generation):
+    """The database held 10 -> NaN -> 160. Nothing but 10 was ever
+    published, and no read is served a value it never held."""
+    doc = s["authority"].view()[0]
+    assert doc["generation"] == generation
+    assert doc["manifest"]["outputs"]["tenant-1"]["value"] == {(): Decimal(10)}
+    result = _nan_read(s, "tenant-1")
+    assert not result.hit and result.value is None, result
+
+
+def test_production_native_finite_check_dropped_and_readded_in_the_backlog():
+    """PR #61 review (HIGH): a finite CHECK dropped and re-added with the
+    same text used to give back the same schema digest, so the WAL written
+    while it was gone (a NaN, printed as null) was applied as SQL NULL and
+    60, a value the database never held, was certified. The constraint oid
+    is now part of the fingerprint: the schema has changed for good."""
+    with native(prepare=_finite_checked) as s:
+        worker = PostgresWorker(
+            s["worker"].source, s["catalog"], s["publisher"], max_coalesce=1
+        )
+        generation = s["authority"].view()[0]["generation"]
+        _check_dropped_nan_and_50(s)
+        _nan_removed_check_readded(s)
+        assert s["source"].inspect()[1] != s["identity"].schema
+        with pytest.raises(ProductionError, match="^source_schema_changed$") as raised:
+            worker.poll()
+        assert not isinstance(raised.value, PostCommitError)
+        _never_sixty(s, generation)
+        doc = s["authority"].view()[0]
+        assert (doc["status"], doc["reason"]) == ("blocked", "source_schema_changed")
+
+
+def _check_dropped_and_updated_to_nan(s):
+    """The owner's form: DROP CONSTRAINT and an UPDATE to NaN, one commit."""
+    import psycopg
+
+    items = f'"{s["schema"]}".items'
+    with psycopg.connect(s["dsn"]) as writer:
+        writer.execute(f"ALTER TABLE {items} DROP CONSTRAINT amount_ok")
+        writer.execute(f"UPDATE {items} SET amount = 'NaN' WHERE id = 1")
+        writer.commit()
+
+
+def _nan_updated_check_readded(s):
+    """The NaN is updated to a number and the identical CHECK re-added."""
+    import psycopg
+
+    items = f'"{s["schema"]}".items'
+    with psycopg.connect(s["dsn"]) as writer:
+        writer.execute(f"UPDATE {items} SET amount = 160 WHERE id = 1")
+        writer.execute(
+            f"ALTER TABLE {items} ADD CONSTRAINT amount_ok {FINITE_CHECK_SQL}"
+        )
+        writer.commit()
+
+
+@pytest.mark.parametrize("write", ["insert", "update"])
+def test_production_native_finite_check_dropped_while_a_peek_is_in_flight(write):
+    """PR #61 review (HIGH) and owner review (P1), race form: right after the
+    peek's ``health`` check, a concurrent backend drops the finite CHECK and
+    commits a NaN (by INSERT with a 50, or by UPDATE), before the frontier is
+    read. The identity is asserted again after the rows are read, so the
+    batch is refused before anything is published or acknowledged (it used
+    to commit a value the database never held and only then fail in
+    acknowledge), and no read is served a certified value."""
+    racing_write, restore = {
+        "insert": (_check_dropped_nan_and_50, _nan_removed_check_readded),
+        "update": (_check_dropped_and_updated_to_nan, _nan_updated_check_readded),
+    }[write]
+    with native(prepare=_finite_checked) as s:
+        worker = s["worker"]
+        generation = s["authority"].view()[0]["generation"]
+        confirmed = _confirmed_flush(s)
+        real = worker.source.health
+        fired = []
+
+        def racing_health(identity, durable_offset):
+            real(identity, durable_offset)
+            if not fired:
+                fired.append(True)
+                racing_write(s)
+
+        worker.source.health = racing_health
+        try:
+            with pytest.raises(
+                ProductionError, match="^source_schema_changed$"
+            ) as raised:
+                worker.poll()
+        finally:
+            worker.source.health = real
+        assert fired and not isinstance(raised.value, PostCommitError)
+        # Nothing was published or acknowledged for the racing batch.
+        _never_sixty(s, generation)
+        assert _confirmed_flush(s) == confirmed
+        restore(s)
+        _never_sixty(s, generation)
+        with pytest.raises(ProductionError):
+            worker.recover()
+            worker.poll()
+        _never_sixty(s, generation)
+
+
+def test_production_native_null_in_an_unread_numeric_column_keeps_the_binding():
+    """PR #61 review: SUM(amount) over a NOT NULL amount is not refused by a
+    NULL in ``note_qty``, a nullable numeric column it never reads; in the
+    new image or (REPLICA IDENTITY FULL) in the old image."""
+
+    def prepare(conn, schema):
+        conn.execute(f'ALTER TABLE "{schema}".items ALTER COLUMN amount SET NOT NULL')
+        conn.execute(f'ALTER TABLE "{schema}".items ADD COLUMN note_qty NUMERIC')
+
+    with native(prepare=prepare) as s:
+        conn, items = s["conn"], f'"{s["schema"]}".items'
+        relation = f'{s["schema"]}.items'
+        report = s["catalog"].numeric_report()
+        assert report["numeric_columns"] == {
+            relation: {
+                "not_null": ["amount"],
+                "finite_check": [],
+                "ambiguous": ["note_qty"],
+            }
+        }
+        assert [w["rule"] for w in report["warnings"]] == ["old_image_null"] * 2
+        # New image: a SQL NULL, then a NaN, in the unread column.
+        conn.execute(f"INSERT INTO {items} VALUES (3, 1, 5, NULL), (4, 1, 1, 2)")
+        conn.execute(f"UPDATE {items} SET note_qty = 'NaN' WHERE id = 4")
+        catch_up(s)
+        assert_oracle(s)
+        # Old image: wal2json prints the NaN row's note_qty as null.
+        conn.execute(f"UPDATE {items} SET amount = 3 WHERE id = 4")
+        conn.execute(f"DELETE FROM {items} WHERE id = 1")
+        catch_up(s)
+        assert_oracle(s)
+        manifest = s["authority"].view()[0]["manifest"]
+        assert all(o["valid"] for o in manifest["outputs"].values())
+        assert _nan_read(s, "tenant-1").value == {(): Decimal(8)}
+        # The column it reads is still guarded.
+        conn.execute(f"UPDATE {items} SET amount = 'NaN' WHERE id = 4")
+        catch_up(s)
+        result = _nan_read(s, "tenant-1")
+        assert result.reason == "output_invalidated"
+        [refused_at] = _refused_at(s)
+        assert result.detail == {
+            "reason": "source_numeric_nonfinite",
+            "relation": relation,
+            "column": "amount",
+            "offset": refused_at,
+        }
+
+
+def test_production_native_run_renews_to_the_configured_lease_ttl():
+    """PR #61 review: ``run`` renewed to Authority.renew's 30 s whatever
+    ``lease_ttl_ms`` said."""
+    with native() as s:
+        authority = s["publisher"].authority
+        worker = PostgresWorker(
+            s["worker"].source, s["catalog"], s["publisher"], lease_ttl_ms=120_000
+        )
+        authority.renew(s["publisher"].lease, 1000)
+        polls = []
+        worker.run(
+            lambda: bool(polls) or polls.append(1) is not None, poll_seconds=0.01
+        )
+        doc, now = authority.view()
+        assert 100_000 < doc["expires"] - now <= 120_000
+
+
+def test_production_native_cli_check_and_bootstrap_report_ambiguous_columns(
+    tmp_path, capsys
+):
+    """PR #61 review: operators see, before and at bootstrap, each binding a
+    NULL can refuse; and the documented recovery (drop the slot, bootstrap
+    again) works through the CLI."""
+    import psycopg
+
+    from smplcache import production_cli
+
+    with native(bootstrap=False) as s:
+        schema, namespace = s["schema"], s["namespace"] + "-cli"
+        relation = f"{schema}.items"
+        config = tmp_path / "worker.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "namespace": namespace,
+                    "source_id": "pg",
+                    "slot": s["slot"],
+                    "policy_version": "native-grants-v1",
+                    "postgres_dsn_env": "SMPL_TEST_PG_DSN",
+                    "redis_url_env": "SMPL_TEST_REDIS_URL",
+                    "redis_cluster": False,
+                    "limits": {},
+                    "bindings": [
+                        {
+                            "key": "tenant-1",
+                            "sql": f"SELECT SUM(amount) FROM {relation} WHERE tenant_id = current_setting('app.tenant_id')::int",
+                            "context": {"app.tenant_id": 1},
+                        },
+                        {
+                            "key": "rows",
+                            "sql": f"SELECT COUNT(*) FROM {relation} WHERE tenant_id = current_setting('app.tenant_id')::int",
+                            "context": {"app.tenant_id": 1},
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def cli(command):
+            code = production_cli.main([command, "--config", str(config)])
+            return code, json.loads(capsys.readouterr().out)
+
+        warning = {
+            "key": "tenant-1",
+            "relation": relation,
+            "column": "amount",
+            "rule": "source_numeric_null_ambiguous",
+            "warning": NULL_AMBIGUOUS_WARNING,
+        }
+        try:
+            code, checked = cli("check")
+            assert code == 0, checked
+            assert checked["numeric_columns"] == {
+                relation: {"not_null": [], "finite_check": [], "ambiguous": ["amount"]}
+            }
+            # COUNT(*) does not read ``amount``: only the SUM is warned
+            # about the numeric rule. Both get the old-image warning.
+            old_image = [
+                {
+                    "key": key,
+                    "relation": relation,
+                    "columns": ["amount"],
+                    "rule": "old_image_null",
+                    "warning": OLD_IMAGE_NULL_WARNING,
+                }
+                for key in ("rows", "tenant-1")
+            ]
+            assert checked["warnings"] == [warning, *old_image]
+            code, receipt = cli("bootstrap")
+            assert code == 0, receipt
+            assert receipt["generation"] == 1
+            assert receipt["warnings"] == [warning, *old_image]
+            # A second bootstrap of the same namespace needs the slot gone.
+            code, refused = cli("bootstrap")
+            assert code == 1 and refused["status"] == "origin_required", refused
+            s["conn"].execute("SELECT pg_drop_replication_slot(%s)", (s["slot"],))
+            code, receipt = cli("bootstrap")
+            assert code == 0 and receipt["generation"] == 2, receipt
+            code, incident = cli("incident")
+            assert code == 0 and incident["refused_outputs"] == []
+        finally:
+            with psycopg.connect(s["dsn"], autocommit=True) as cleanup:
+                cleanup.execute(
+                    "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
+                )
+            s["client"].delete(RedisMirror(s["client"], namespace).prefix + "current")
+
+
+def test_production_native_update_of_a_row_holding_null_is_refused_by_name():
+    """PR #61 review (d): with a finite CHECK a NULL insert is exact, but
+    wal2json omits a NULL column from the REPLICA IDENTITY FULL old image, so
+    the UPDATE of that row is refused by the runtime (as before this
+    change). The cause is now durable and reported, and ``check`` warns."""
+    with native(prepare=_finite_checked) as s:
+        conn, items = s["conn"], f'"{s["schema"]}".items'
+        assert [w["rule"] for w in s["catalog"].numeric_report()["warnings"]] == [
+            "old_image_null"
+        ] * 2
+        conn.execute(f"INSERT INTO {items} VALUES (3, 1, NULL), (4, 1, 5)")
+        catch_up(s)
+        assert_oracle(s)
+        conn.execute(f"UPDATE {items} SET amount = 7 WHERE id = 3")
+        catch_up(s)
+        conn.execute(f"INSERT INTO {items} VALUES (8, 2, 1)")
+        catch_up(s)
+        result = _nan_read(s, "tenant-1")
+        assert (result.hit, result.reason) == (False, "output_invalidated")
+        reason = result.detail["reason"]
+        [refused_at] = _refused_at(s)
+        assert result.detail == {"reason": reason, "offset": refused_at}
+        assert reason in ("context_column_changed", "schema_evolution")
+        assert reason in OLD_IMAGE_NULL_WARNING
+        assert s["authority"].incident()["refused_outputs"] == [
+            [reason, None, None, refused_at, 2]
+        ]
+
+
+def test_production_native_commit_visibility_wait_sees_an_open_transaction():
+    """A transaction still in progress is not complete in a new snapshot; the
+    wait refuses it by name once its bound passes, and admits it once it has
+    committed. (A decoded commit is invisible like this while it waits for a
+    synchronous standby.)"""
+    import psycopg
+
+    from smplcache.production_postgres import COMMIT_NOT_VISIBLE, xid_completed
+
+    with native() as s:
+        source = s["worker"].source
+        with psycopg.connect(s["dsn"]) as holder:
+            xid = holder.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+            xid32 = int(xid) & 0xFFFFFFFF
+            with source.connection(autocommit=True) as conn:
+                snapshot = conn.execute(
+                    "SELECT pg_current_snapshot()::text"
+                ).fetchone()[0]
+                assert not xid_completed(xid32, snapshot), (xid, snapshot)
+                started = time.monotonic()
+                with pytest.raises(ProductionError, match=f"^{COMMIT_NOT_VISIBLE}$"):
+                    source._await_visible(conn, [xid32])
+                assert time.monotonic() - started >= 0.9
+                holder.commit()
+                source._await_visible(conn, [xid32])
+
+
+def test_production_native_peek_publishes_nothing_before_its_commits_are_visible():
+    """The schema re-check after a peek only covers the decoded commits once
+    they are visible; until then the poll refuses transiently: no
+    publication, no acknowledgement, no block, and the next poll applies it."""
+    from smplcache.production_postgres import COMMIT_NOT_VISIBLE
+
+    with native() as s:
+        worker, items = s["worker"], f'"{s["schema"]}".items'
+        generation = s["authority"].view()[0]["generation"]
+        confirmed = _confirmed_flush(s)
+        s["conn"].execute(f"INSERT INTO {items} VALUES (3, 1, 5)")
+        seen = []
+
+        def invisible(conn, xids):
+            seen.append(list(xids))
+            raise ProductionError(COMMIT_NOT_VISIBLE)
+
+        worker.source._await_visible = invisible
+        try:
+            with pytest.raises(ProductionError, match=f"^{COMMIT_NOT_VISIBLE}$"):
+                worker.poll()
+        finally:
+            del worker.source._await_visible
+        assert len(seen) == 1 and len(seen[0]) == 1 and type(seen[0][0]) is int
+        doc = s["authority"].view()[0]
+        assert doc["generation"] == generation and doc["status"] == "ready"
+        assert _confirmed_flush(s) == confirmed
+        catch_up(s)
+        assert_oracle(s)
+        assert s["authority"].view()[0]["generation"] > generation
+
+
+def _count_fetches(monkeypatch):
+    """Record, per server-side cursor fetch, (rows, payload bytes received):
+    the payload is the first column, as the snapshot query returns it."""
+    import psycopg
+
+    real = psycopg.ServerCursor._fetch_gen
+    fetches = []
+
+    def counting(self, num):
+        recs = yield from real(self, num)
+        fetches.append(
+            (len(recs), sum(len(r[0].encode()) for r in recs if r and r[0] is not None))
+        )
+        return recs
+
+    monkeypatch.setattr(psycopg.ServerCursor, "_fetch_gen", counting)
+    return fetches
+
+
+def _with_note(conn, schema):
+    conn.execute(f'ALTER TABLE "{schema}".items ADD COLUMN note TEXT COLLATE "C"')
+
+
+def test_production_native_snapshot_fetch_never_exceeds_the_byte_budget(monkeypatch):
+    """PR #61 owner review (P1): a 2000-row fetch used to bring every row of
+    the batch to the client before the cumulative byte check ran. Rows each
+    far below ``max_bytes`` but together far above it are now cut by the
+    server: the client receives at most the remaining budget, then refuses."""
+    budget = 64 * 1024
+    with native(
+        prepare=_with_note, bootstrap=False, limits=Limits(max_bytes=budget)
+    ) as s:
+        s["conn"].execute(
+            f'INSERT INTO "{s["schema"]}".items'
+            " SELECT g, 1, g, repeat('x', 4000) FROM generate_series(3, 42) g"
+        )
+        fetches = _count_fetches(monkeypatch)
+        with pytest.raises(ProductionError, match="^snapshot_bytes_limit$"):
+            s["worker"].bootstrap()
+        received = sum(size for _, size in fetches)
+        # 40 rows of ~4 KB (160 KB) exist; no numeric below 1e-6, so the
+        # envelope is the budget itself.
+        assert 0 < received <= budget, fetches
+        assert s["authority"].view()[0]["manifest"] is None
+
+
+def test_production_native_small_snapshot_rows_come_in_few_round_trips(monkeypatch):
+    with native(bootstrap=False) as s:
+        s["conn"].execute(
+            f'INSERT INTO "{s["schema"]}".items'
+            " SELECT g, 1 + g % 2, g FROM generate_series(3, 4502) g"
+        )
+        fetches = _count_fetches(monkeypatch)
+        s["worker"].bootstrap()
+        # 4502 rows in batches of 2000 (2000 + 2000 + 502, and at most one
+        # empty fetch that ends it), not one round trip per row.
+        assert sum(rows for rows, _ in fetches) == 4502
+        assert [rows for rows, _ in fetches][:3] == [2000, 2000, 502]
+        assert len(fetches) <= 4
+        assert_oracle(s)
+
+
+def test_production_native_snapshot_byte_count_is_a_lower_bound_of_the_exact_one():
+    """The server's running count never exceeds the client's exact
+    accounting (``len(encode(row))``) at any prefix, so the server bound never
+    refuses a snapshot that accounting (and main) accepts. Covers the one
+    value whose exact encoding can be shorter than PostgreSQL's text: a
+    numeric below 1e-6, which Python prints in exponent form."""
+    import json as json_module
+
+    from smplcache.production import encode
+    from smplcache.production_postgres import snapshot_rows_sql
+
+    values = [
+        "10",
+        "-7",
+        "12.340",
+        "0.000001",
+        "0.0000001",
+        "-0.00000000000000000001",
+        "0.000000000000000000000000000001",
+        "0." + "0" * 60,
+        "0." + "0" * 80 + "1" + "0" * 40,
+        "1" + "0" * 60,
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        None,
+    ]
+    notes = ["plain", 'quote " and \\ backslash', "line\nbreak\ttab\x01", "é€😀", ""]
+
+    with native(prepare=_with_note, bootstrap=False) as s:
+        items = f'"{s["schema"]}".items'
+        for i, amount in enumerate(values):
+            s["conn"].execute(
+                f"INSERT INTO {items} VALUES (%s, 1, %s::numeric, %s)",
+                (100 + i, amount, notes[i % len(notes)] if i % 3 else None),
+            )
+        query = snapshot_rows_sql(f'{s["schema"]}.items', ["amount"])
+
+        def run(budget):
+            return (
+                s["conn"]
+                .execute(query, {"row_max": 1 << 20, "budget": budget})
+                .fetchall()
+            )
+
+        exact = []
+        for payload, big, over in run(1 << 40):
+            assert not big and not over
+            value = json_module.loads(payload, parse_float=Decimal)
+            if value["amount"] in ("NaN", "Infinity", "-Infinity"):
+                value["amount"] = None
+            exact.append(len(encode(value).encode()))
+        cumulative = [sum(exact[: i + 1]) for i in range(len(exact))]
+        for i, allowed in enumerate(cumulative):
+            # With the budget at exactly the exact total of the first i+1
+            # rows, the server cuts none of them.
+            assert not any(over for _, _, over in run(allowed)[: i + 1]), i
+        # The plan is a running sum over the scan: no sort.
+        plan = "\n".join(
+            r[0]
+            for r in s["conn"].execute(
+                sql_explain(query), {"row_max": 1 << 20, "budget": 1}
+            )
+        )
+        assert "WindowAgg" in plan and "Sort" not in plan, plan
+
+
+def sql_explain(query):
+    from psycopg import sql
+
+    return sql.SQL("EXPLAIN ") + query

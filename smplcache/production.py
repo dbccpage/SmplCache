@@ -23,7 +23,7 @@ import threading
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from smplcache.smplcache import NULL_GROUP_KEY
 
@@ -47,6 +47,33 @@ class PostCommitError(ProductionError):
 def require(condition: Any, reason: str) -> None:
     if not condition:
         raise ProductionError(reason)
+
+
+# An output refusal: ``reason`` and ``offset`` (the commit offset of the
+# generation that refused the output, as in that generation's receipts), and
+# ``relation`` and ``column`` when the refusal names them.
+REFUSAL_FIELDS = frozenset({"reason", "relation", "column", "offset"})
+REFUSAL_REQUIRED = frozenset({"reason", "offset"})
+
+
+def _refusal_counts(outputs: Iterable[Mapping[str, Any]]) -> list[list[Any]]:
+    """Sorted ``[reason, relation, column, offset, outputs]`` over refused
+    outputs (relation and column are ``None`` when the refusal names none)."""
+    counts: dict[tuple[str, str, str, int], int] = {}
+    for output in outputs:
+        refusal = output.get("refusal")
+        if type(refusal) is dict:
+            cause = (
+                refusal["reason"],
+                refusal.get("relation", ""),
+                refusal.get("column", ""),
+                refusal["offset"],
+            )
+            counts[cause] = counts.get(cause, 0) + 1
+    return [
+        [reason, relation or None, column or None, offset, count]
+        for (reason, relation, column, offset), count in sorted(counts.items())
+    ]
 
 
 @dataclass(frozen=True)
@@ -716,8 +743,30 @@ class Authority:
                 type(key) is str
                 and bool(key)
                 and type(output) is dict
-                and set(output) == {"context", "valid", "value"},
+                and set(output) - {"refusal"} == {"context", "valid", "value"},
                 "invalid_output_schema",
+            )
+            # Why an invalid output is refused: a reason, the offset of the
+            # generation that refused it and, when the refusal names them,
+            # the relation and column. It is part of the output, so it is
+            # carried by every later generation until a new snapshot
+            # replaces the output.
+            refusal = output.get("refusal")
+            require(
+                "refusal" not in output
+                or (
+                    output["valid"] is False
+                    and type(refusal) is dict
+                    and REFUSAL_REQUIRED <= set(refusal) <= REFUSAL_FIELDS
+                    and type(refusal["offset"]) is int
+                    and 0 <= refusal["offset"] <= offset
+                    and all(
+                        type(item) is str and 0 < len(item) <= 256
+                        for name, item in refusal.items()
+                        if name != "offset"
+                    )
+                ),
+                "invalid_output_refusal",
             )
             require(
                 type(output["context"]) is str
@@ -782,6 +831,16 @@ class Authority:
                 "payload_hash": payload_hash,
                 "digest": manifest["digest"],
             }
+            # The retained history names the generation in which an output
+            # was first refused, and why. Absent when nothing was.
+            earlier = {} if bootstrap or current is None else current["outputs"]
+            refused = _refusal_counts(
+                output
+                for key, output in candidate["outputs"].items()
+                if "refusal" not in earlier.get(key, {})
+            )
+            if refused:
+                receipt["refusals"] = refused
             doc.update(
                 generation=generation,
                 manifest=manifest,
@@ -811,6 +870,13 @@ class Authority:
                 None if doc["manifest"] is None else doc["manifest"]["digest"]
             ),
             "retained_receipts": len(doc["history"]),
+            # Outputs refused in the current generation, by cause: no keys,
+            # contexts or values, only schema names.
+            "refused_outputs": (
+                []
+                if doc["manifest"] is None
+                else _refusal_counts(doc["manifest"]["outputs"].values())
+            ),
             "encoded_bytes": len(encode(doc, self.limits).encode()),
             "limits": asdict(self.limits),
         }
@@ -996,6 +1062,9 @@ class ReadResult:
     value: Any = None
     reason: str = ""
     generation: int | None = None
+    # For ``output_invalidated``: the durable refusal (reason, offset,
+    # relation, column) recorded with the output, when one was.
+    detail: Mapping[str, Any] | None = None
 
 
 class Reader:
@@ -1107,7 +1176,19 @@ class Reader:
                 type(entry) is dict and entry.get("context") == grant["context"],
                 "context_miss",
             )
-            require(entry.get("valid") is True, "output_invalidated")
+            if entry.get("valid") is not True:
+                return (
+                    ReadResult(
+                        False,
+                        reason="output_invalidated",
+                        detail=(
+                            entry["refusal"]
+                            if type(entry.get("refusal")) is dict
+                            else None
+                        ),
+                    ),
+                    seen,
+                )
             return ReadResult(True, entry["value"], generation=doc["generation"]), seen
         except Exception as exc:
             # Never include an external driver's exception text (DSNs/secrets).

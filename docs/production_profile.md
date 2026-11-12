@@ -74,16 +74,19 @@ PostgreSQL `numeric` admits `NaN` and `Infinity`, which exact Decimal arithmetic
 does not model, and wal2json prints them as `null`, indistinguishable from SQL
 `NULL`. Live table state is never consulted to tell them apart (it has moved on
 from the commit being applied); the schema decides what a WAL `null` means, in
-the old or the new row image, for every numeric column of a bound relation:
+the old or the new row image, for every numeric column a binding reads (its
+select list, aggregate argument, `WHERE`/`FILTER`/membership predicates, group
+and order keys, join keys and row keys; a null in a column it never reads
+cannot change its value and is ignored for it):
 
 - `NOT NULL` column: it can only be a non-finite value. The bindings reading
-  that relation become invalid (`source_numeric_nonfinite`).
+  that column become invalid (`source_numeric_nonfinite`).
 - Nullable column with a validated constraint of exactly one of the forms
   below: it is SQL `NULL` and is applied exactly.
 - Any other nullable column: it could be either. Bootstrap is unaffected (the
   snapshot distinguishes `NaN` from `NULL`), and the bindings are served while
   every change is finite; the first WAL `null` in that column makes the
-  bindings reading that relation invalid (`source_numeric_null_ambiguous`).
+  bindings reading it invalid (`source_numeric_null_ambiguous`).
 
 ```sql
 CHECK (col > '-Infinity' AND col < 'Infinity')
@@ -91,12 +94,50 @@ CHECK (col < 'Infinity' AND col > '-Infinity')
 CHECK (col IS NULL OR (col <> 'NaN' AND col NOT IN ('Infinity','-Infinity')))
 ```
 
-A non-finite value found by the snapshot invalidates the bindings on that
-relation the same way. In every case other bindings and the namespace are
-unaffected, and recovery is a new snapshot (bootstrap). A table that stores
-`NULL` in a numeric column should therefore carry one of the constraints.
-Constraints are part of the schema fingerprint, so dropping one is a schema
-change. Relation names
+A non-finite value found by the snapshot invalidates the bindings reading that
+column the same way. In every case other bindings and the namespace are
+unaffected. A table that stores `NULL` in a numeric column should therefore
+carry one of the constraints, or declare the column `NOT NULL`.
+
+A constraint is trusted only if it held without a break from the snapshot to
+the last commit applied. Constraints are part of the schema fingerprint by
+oid and validation state, so dropping a constraint and re-adding the same text
+is a different schema for good (`source_schema_changed`), even when the
+re-add commits before the worker reads the WAL written while it was gone. The
+fingerprint is checked before every peek and again after its rows are read,
+once every decoded transaction is visible to new snapshots (a commit can be
+decoded before it is visible, for example while it waits for a synchronous
+standby; such a peek refuses transiently with `source_commit_not_visible`,
+publishing and acknowledging nothing). **Upgrade note:** adding the oid
+changes every existing schema fingerprint, so a namespace bootstrapped by an
+earlier version refuses with `source_schema_changed`; bootstrap a new
+namespace and slot (see the recovery procedure below).
+
+wal2json leaves a SQL `NULL` column out of the `REPLICA IDENTITY FULL` old
+image. An `UPDATE` or `DELETE` of a row holding `NULL` in a column a binding
+reads therefore arrives with an incomplete old image, and the runtime refuses
+that binding (`context_column_changed`, `missing_evidence_old` or
+`schema_evolution`), with or without a finite constraint. Only `NOT NULL`
+avoids this.
+
+`check` and `bootstrap` list, per relation, the numeric columns that are
+`NOT NULL`, proven finite by a constraint, or ambiguous (`numeric_columns`),
+and print one warning per binding for each ambiguous column it reads (rule
+`source_numeric_null_ambiguous`) and for each relation with nullable columns
+(rule `old_image_null`). The generation that refuses a binding carries the
+receipt `{key, kind: "unsupported", reason, relation, column, offset}`, where
+`offset` is the commit offset (the same integer LSN as the history entries'
+`offset`) of the transaction that refused it: the generation's own offset
+with `"max_coalesce": 1`, and the refusing transaction's within a coalesced
+generation, so that coalescing never changes a refused output. The receipt
+thus has its own source clock. A refused output
+keeps its cause (`reason`, `offset`, and the `relation` and `column` for a
+numeric refusal) in every later generation until a new snapshot replaces it.
+The history entry of the generation that first refused it lists it under
+`refusals` as `[reason, relation, column, offset, outputs]`, `incident()`
+counts the current ones the same way under `refused_outputs`, and `Reader`/`BoundedReader` return it as
+`ReadResult.detail` with `output_invalidated`. A refused binding is recovered
+by a new snapshot: see the recovery procedure below. Relation names
 must be explicitly schema-qualified. The existing SQL/operator refusal
 boundaries still apply. Context parameters are bound before any cache seed.
 
@@ -221,7 +262,9 @@ python -m smplcache.production_cli incident --config /etc/smplcache.json
 ```
 
 `check` inspects identity and initializes the control table/origin; it is not a
-read-only database command. Bootstrap runs once with a fresh slot. `run` restores
+read-only database command. It also reports the numeric classification and
+warnings described above. Bootstrap runs with a fresh slot: it creates the
+configured slot and refuses (`origin_required`) if it already exists. `run` restores
 that namespace and consumes new commits. Run exactly one active worker per
 namespace; competing owners are refused. The CLI admits the existing single-table
 aggregate extractor profile; the Python `RuntimeCatalog` also accepts admitted
@@ -283,8 +326,27 @@ peek, an idle generation can durably advance unchanged outputs and snapshots to
 that verified frontier before source acknowledgement. This prevents filtered
 control traffic from pinning a slot forever; transactions still open at the
 frontier remain eligible when they later commit. Idle publication/heartbeats are
-batched (at most five seconds apart by default), and lease renewal runs every ten
-seconds, avoiding a publication loop on the worker's own control writes.
+batched (at most five seconds apart by default), and the run loop renews the lease
+to `lease_ttl_ms` (`PostgresWorker` argument, default 30 seconds) every third of
+it, avoiding a publication loop on the worker's own control writes. Bootstrap
+renews the lease between fetched snapshot rows and between binding builds
+only. It is not renewed during one server fetch, one binding build, while
+`CREATE_REPLICATION_SLOT` waits for open write transactions, or while the final
+generation is encoded and published; one such operation that outlasts the
+remaining lease is not protected. Safety does not depend on renewal: the next
+renewal or the publish is then refused by name (`stale_or_expired_owner`),
+nothing is published or acknowledged, and the slot is left as for any failed
+bootstrap.
+
+The snapshot is fetched 2,000 rows per round trip, and the server keeps a
+running byte count and stops returning rows once it passes what the snapshot
+may still accept (`snapshot_bytes_limit`). The count is a proven lower bound of
+the exact per-row accounting, so it never refuses a snapshot that accounting
+accepts. Envelope: one relation's fetches bring at most the remaining
+`max_bytes` budget of row payload to the client, plus, for each numeric value
+of magnitude below 1e-6 among them, its text beyond 28 bytes (the exact
+encoding prints such a value in exponent form, which can be shorter than
+PostgreSQL's positional text); each row is at most `max_bytes`.
 
 `Authority.incident()` emits bounded identity hashes, counters, status, reason,
 lag, lease state and encoded size without source rows, user claims or credentials.
@@ -295,7 +357,14 @@ Recovery procedure: stop the old worker; acquire a new fence after release/expir
 validate source identity and slot retention; call `PostgresWorker.recover()`;
 then resume polling. For changed identity, missing WAL or incompatible/corrupt
 state, keep reads at origin and create a new namespace and replication slot for
-an exported-snapshot bootstrap. Do not reset counters, clear a blocked state or
+an exported-snapshot bootstrap. To recover bindings refused while the namespace
+stays ready (for example `source_numeric_null_ambiguous`), with an unchanged
+schema: fix the data or schema cause (add the constraint or `NOT NULL`, which
+changes the schema, so then use a new namespace and slot instead), stop the
+worker (`run`; reads fall back to origin while it is stopped), drop its slot
+with `SELECT pg_drop_replication_slot('<slot>')`, run `bootstrap` with the same
+configuration (it publishes the next generation of the same namespace from a
+new snapshot), then start `run` again. Do not reset counters, clear a blocked state or
 edit a manifest to make it readable. Drop obsolete slots only after their
 consumers are deliberately retired, because retained WAL consumes source disk.
 

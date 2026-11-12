@@ -171,7 +171,10 @@ def test_sql_join_group_state_refuses_a_real_sum():
 
 def test_numeric_text_sum_is_refused_not_parsed():
     sub = ColdRebuildSubstrate()
-    sub.conn.execute("CREATE TABLE amounts(amount TEXT)")
+    # Untyped, so the text is stored and known as written (in a TEXT column
+    # of a table the adapter did not seed, numeric text is refused earlier,
+    # as unknown_source_provenance).
+    sub.conn.execute("CREATE TABLE amounts(amount)")
     sub.conn.executemany("INSERT INTO amounts VALUES (?)", [("0.1",), ("0.2",)])
     native = sub.conn.execute("SELECT SUM(amount) FROM amounts").fetchone()[0]
     assert native == 0.1 + 0.2  # SQLite parses the text into a binary sum

@@ -17,6 +17,7 @@ import bisect
 import hashlib
 from collections.abc import Iterator
 import contextlib
+import functools
 from decimal import Decimal
 import importlib
 import re
@@ -93,27 +94,37 @@ def _db_bind_val(val: Any) -> Any:
     return val
 
 
-def _sqlite_coerces(declared: str) -> bool:
-    """Whether a SQLite column of this type turns written text into a number.
-
-    SQLite's affinity rules: INTEGER, REAL and NUMERIC affinity convert
-    numeric text (and REAL turns integers into floats). TEXT affinity turns
-    a number into numeric text, which every cold read refuses; a column with
-    no declared type, or a BLOB one, keeps values as written.
-    """
+def _sqlite_affinity(declared: str) -> str:
+    """SQLite's column affinity for a declared type (its documented rules)."""
     upper = declared.upper()
     if "INT" in upper:
+        return "integer"
+    if any(t in upper for t in ("CHAR", "CLOB", "TEXT")):
+        return "text"
+    if "BLOB" in upper or not upper.strip():
+        return "none"
+    if any(t in upper for t in ("REAL", "FLOA", "DOUB")):
+        return "real"
+    return "numeric"
+
+
+def _numeric_looking(text: str) -> bool:
+    """Whether SQLite could have produced ``text`` from a number.
+
+    Generous on purpose: anything Decimal or float parses (``'1'``,
+    ``'1.0'``, ``'1e5'``, ``'Inf'``, ``' 2 '``) counts.
+    """
+    candidate = text.strip()
+    try:
+        Decimal(candidate)
         return True
-    if any(t in upper for t in ("CHAR", "CLOB", "TEXT", "BLOB")):
+    except Exception:
+        pass
+    try:
+        float(candidate)
+        return True
+    except ValueError:
         return False
-    return bool(upper.strip())
-
-
-def _duckdb_numeric_type(data_type: str) -> bool:
-    upper = data_type.upper()
-    return any(
-        t in upper for t in ("INT", "DECIMAL", "NUMERIC", "DOUBLE", "FLOAT", "REAL")
-    )
 
 
 def _sqlite_extremum_cmp(s1: str, s2: str) -> int:
@@ -143,7 +154,23 @@ _FINGERPRINT_MODULUS = 1 << 128
 # SQLite: the adapter's per-table write counters. Triggers on each table the
 # adapter seeds count every row inserted, updated or deleted, by anyone.
 _AUDIT_TABLE = "_smpl_write_audit"
+_AUDIT_COLUMNS = "(tbl TEXT PRIMARY KEY, n INTEGER NOT NULL)"
 _AUDIT_OPS = ("insert", "update", "delete")
+
+
+@functools.lru_cache(maxsize=1)
+def _audit_ddl_stored() -> str:
+    """The audit table's DDL as this SQLite library records it."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute(
+            f"CREATE TABLE IF NOT EXISTS main.{_quote_ident(_AUDIT_TABLE)} "
+            f"{_AUDIT_COLUMNS}"
+        )
+        return str(conn.execute("SELECT sql FROM sqlite_master").fetchone()[0])
+    finally:
+        conn.close()
+
 
 # Per-table adapter bookkeeping. It describes what the database holds, so it
 # is restored whenever the database work it was changed for is rolled back.
@@ -273,15 +300,36 @@ class ColdRebuildSubstrate:
       ``_smpl_write_audit``. A count the adapter did not make refuses the
       table, even when the stored rows are unchanged (``SET amount = 1.0``
       over integer 1). The definition (DDL, columns, the table's triggers)
-      and a content fingerprint are compared too. Not detected: a writer
-      that also rewrites ``_smpl_write_audit``, or edits the file below SQL.
+      and a content fingerprint are compared too. The counter is always
+      read from ``main``; a trigger on the audit table, a different audit
+      table definition, or a temporary object named like the audit table
+      or an audit trigger refuses every seeded table.
     - DuckDB: no triggers and no change counter. Drift in stored content or
       DDL is detected; a foreign write whose stored result is identical is
       not. The adapter must be the only writer of its DuckDB tables.
-    - A table the adapter did not seed is never adopted: in every column
-      whose type converts what is written (SQLite INTEGER, REAL and NUMERIC
-      affinity; DuckDB numeric types) its source types are unknown, and
-      typed cold reads of it refuse (``unknown_source_provenance``).
+    - A table the adapter did not seed is never adopted. Typed cold reads
+      of it refuse (``unknown_source_provenance``) when a column they read
+      may not hold what was written: every DuckDB column; on SQLite, a view,
+      a generated column, INTEGER, REAL or NUMERIC affinity, and TEXT
+      affinity holding numeric-looking text. Untyped, BLOB and STRICT
+      ``ANY`` SQLite columns keep values as written and are checked value
+      by value. A bare ``COUNT(*)`` is answered.
+
+    Known limits:
+
+    - A writer that deliberately manipulates the adapter's audit objects
+      is not detected: one that rewinds a counter after its write, or drops
+      an audit trigger, writes and recreates the identical trigger. Nor is
+      a write below SQL: editing the file, or ``Connection.blobopen`` on
+      the adapter's own connection (it fires no trigger; another
+      connection's is seen through ``data_version``).
+    - Provenance does not survive a restart: a new substrate on a database
+      file seeded earlier has seeded no table, so typed reads refuse until
+      each table is reseeded. Until then the leftover audit triggers make
+      every adapter write to such a table look foreign to the change
+      token, costing one rescan of each table read after it.
+    - DuckDB cold reads inside a transaction the caller opened with BEGIN
+      fail (DuckDB aborts the transaction on the adapter's own BEGIN).
 
     The adapter certifies what its unqualified SQL resolves to on this
     connection, and detects a table, view or temporary object put in a
@@ -380,7 +428,9 @@ class ColdRebuildSubstrate:
         # Tables a cold read changed (added a column) inside a transaction
         # the caller owns and may still roll back: what the adapter knew
         # before, and the definition after.
-        self._pending_reads: dict[str, tuple[tuple[dict[str, Any], bool], Any]] = {}
+        self._pending_reads: dict[
+            str, list[tuple[tuple[dict[str, Any], bool], tuple[Any, Any]]]
+        ] = {}
         self._snapshot_depth: int = 0
         self._snapshot_checked: set[str] = set()
         # Tables whose bookkeeping a cold read changed (it may add a column),
@@ -519,10 +569,14 @@ class ColdRebuildSubstrate:
         )
 
     def _audit_count(self, rel: str) -> int | None:
-        """The write counter of ``rel`` as stored now (None: no counter)."""
+        """The write counter of ``rel`` as stored now (None: no counter).
+
+        Always main's: a temporary object of that name must not stand in.
+        """
         try:
             row = self.conn.execute(
-                f"SELECT n FROM {_quote_ident(_AUDIT_TABLE)} WHERE tbl = ?", (rel,)
+                f"SELECT n FROM main.{_quote_ident(_AUDIT_TABLE)} WHERE tbl = ?",
+                (rel,),
             ).fetchone()
         except Exception:
             return None
@@ -534,30 +588,63 @@ class ColdRebuildSubstrate:
         Called after the seed rows are stored, in the seeding transaction:
         they are the baseline, not writes to count.
         """
-        audit = _quote_ident(_AUDIT_TABLE)
-        self._own_ddl(
-            f"CREATE TABLE IF NOT EXISTS {audit} "
-            "(tbl TEXT PRIMARY KEY, n INTEGER NOT NULL)"
-        )
+        audit = f"main.{_quote_ident(_AUDIT_TABLE)}"
+        self._own_ddl(f"CREATE TABLE IF NOT EXISTS {audit} {_AUDIT_COLUMNS}")
         key = _format_sql_literal(rel)
         self._own_ddl(
             f"INSERT INTO {audit} (tbl, n) VALUES ({key}, 0) "
             "ON CONFLICT (tbl) DO UPDATE SET n = 0"
         )
         for op in _AUDIT_OPS:
+            # A trigger of main resolves the unqualified name in main.
             self._own_ddl(
-                f"CREATE TRIGGER {_quote_ident(f'_smpl_audit_{op}_{rel}')} "
-                f"AFTER {op.upper()} ON {_quote_ident(rel)} "
-                f"BEGIN UPDATE {audit} SET n = n + 1 WHERE tbl = {key}; END"
+                f"CREATE TRIGGER main.{_quote_ident(f'_smpl_audit_{op}_{rel}')} "
+                f"AFTER {op.upper()} ON {_quote_ident(rel)} BEGIN UPDATE "
+                f"{_quote_ident(_AUDIT_TABLE)} SET n = n + 1 WHERE tbl = {key}; END"
             )
         self._audit_expected[rel] = self._audit_count(rel)
 
-    def _audit_matches(self, rel: str) -> bool:
-        """No row of ``rel`` was written since the adapter last looked."""
+    def _audit_objects_intact(self) -> bool:
+        """The audit table is the adapter's own, and nothing works around it.
+
+        Its definition is the adapter's DDL, no trigger (in any schema) is
+        on it, and no temporary object is named like it or like an audit
+        trigger. Anything else may freeze or stand in for every counter.
+        """
+        try:
+            (stored,) = self.conn.execute(
+                "SELECT sql FROM main.sqlite_master "
+                "WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+                (_AUDIT_TABLE,),
+            ).fetchone() or (None,)
+            around = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
+                "AND tbl_name = ?1 COLLATE NOCASE "
+                "UNION ALL SELECT 1 FROM sqlite_temp_master WHERE "
+                "(type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE) "
+                "OR name = ?1 COLLATE NOCASE "
+                "OR name LIKE '\\_smpl\\_audit\\_%' ESCAPE '\\' LIMIT 1",
+                (_AUDIT_TABLE,),
+            ).fetchone()
+        except Exception:
+            return False
+        return stored == _audit_ddl_stored() and around is None
+
+    def _audit_matches(self, rel: str, *, objects: bool = True) -> bool:
+        """No row of ``rel`` was written since the adapter last looked.
+
+        ``objects=False`` (the adapter's own writes) skips the audit object
+        check: any DDL around them moves the change token, so the next read
+        compares them before anything is certified.
+        """
         if rel not in self._audit_expected:
             return True
         expected = self._audit_expected[rel]
-        return expected is not None and self._audit_count(rel) == expected
+        return (
+            expected is not None
+            and (not objects or self._audit_objects_intact())
+            and self._audit_count(rel) == expected
+        )
 
     def _scan_content(self, rel: str) -> tuple[int, int, int]:
         """``rel``'s row count, row-hash sum and row-hash xor.
@@ -715,7 +802,11 @@ class ColdRebuildSubstrate:
         savepoints: there a failure restores what the adapter knew and the
         tables are compared with the database again before they are trusted
         (a table left changed is refused until it is reseeded). On success
-        the adapter commits, which also commits the caller's transaction.
+        the adapter commits, which also commits the caller's transaction,
+        except on a Python 3.12+ ``autocommit=True`` connection, where
+        ``commit()`` does nothing: there the caller's transaction stays open,
+        and what the adapter knew before the write is kept until the next
+        operation finds the write committed or rolled back.
         """
         if self._write_depth:
             yield
@@ -773,8 +864,18 @@ class ColdRebuildSubstrate:
                     self.conn.execute("RELEASE smpl_write")
                 if hasattr(self.conn, "commit"):
                     self.conn.commit()
-            # Committed, with whatever the caller's transaction held.
-            self._pending_reads.clear()
+            if (
+                not started
+                and getattr(self.conn, "autocommit", None) is True
+                and getattr(self.conn, "in_transaction", False)
+            ):
+                # ``autocommit=True`` (Python 3.12+): ``commit()`` is a no-op
+                # and the caller's BEGIN is still open. The caller may roll
+                # this write back: keep what the adapter knew before it.
+                self._remember_pending(saved)
+            else:
+                # Committed, with whatever the caller's transaction held.
+                self._pending_reads.clear()
         except BaseException:
             undone = False
             try:
@@ -845,34 +946,29 @@ class ColdRebuildSubstrate:
         if rel in self._ddl_dirty:
             self._rebaseline(rel)
 
-    def _coercing_columns(self, rel: str) -> set[str] | None:
-        """Columns of ``rel`` whose stored type need not be the written one.
+    def _unknown_provenance(self, rel: str, used: set[str]) -> bool:
+        """Whether a column in ``used`` of an unseeded ``rel`` may not hold
+        the value that was written to it.
 
-        SQLite: a column with INTEGER, REAL or NUMERIC affinity. DuckDB:
-        every typed numeric column (an insert casts into it). None (every
-        column) when ``rel`` names a view, whose values come from tables of
-        any type, or when its columns cannot be read.
+        - DuckDB: always. Every column is typed and an insert casts into it
+          (a number into VARCHAR, ``'true'`` into BOOLEAN, text into DATE).
+        - SQLite, a view or a generated or hidden column: always. Its values
+          are computed from other columns, of any affinity.
+        - SQLite INTEGER, REAL or NUMERIC affinity: always. Numeric text is
+          stored as a number, and REAL stores integers as floats.
+        - SQLite TEXT affinity: when the column holds numeric-looking text,
+          which may have been written as a number. Plain text cannot have
+          been anything else.
+        - SQLite with no declared type, BLOB, or ANY in a STRICT table:
+          never. Values are stored as written, and the per-value checks
+          apply.
+
+        Unreadable column metadata counts as unknown.
         """
+        if self.backend == "duckdb":
+            return True
+        q_rel = _quote_ident(rel)
         try:
-            if self.backend == "duckdb":
-                scope = (
-                    "(temporary OR (database_name = current_database() "
-                    "AND schema_name = current_schema()))"
-                )
-                view = self.conn.execute(
-                    f"SELECT 1 FROM duckdb_views() WHERE view_name = ? AND {scope}",
-                    (rel,),
-                ).fetchone()
-                if view is not None:
-                    return None
-                described = self.conn.execute(
-                    f"DESCRIBE {_quote_ident(rel)}"
-                ).fetchall()
-                return {
-                    str(row[0]).lower()
-                    for row in described
-                    if _duckdb_numeric_type(str(row[1]))
-                }
             view = self.conn.execute(
                 "SELECT 1 FROM sqlite_temp_master WHERE name = ?1 COLLATE NOCASE "
                 "AND type = 'view' UNION ALL "
@@ -881,34 +977,62 @@ class ColdRebuildSubstrate:
                 (rel,),
             ).fetchone()
             if view is not None:
-                return None
-            info = self.conn.execute(
-                f"PRAGMA table_info({_quote_ident(rel)})"
-            ).fetchall()
+                return True
+            # table_xinfo also lists generated columns; table_info does not.
+            info = [tuple(r) for r in self.conn.execute(f"PRAGMA table_xinfo({q_rel})")]
+            if not info:
+                info = [
+                    (*tuple(r), 0)
+                    for r in self.conn.execute(f"PRAGMA table_info({q_rel})")
+                ]
+            listed = {
+                str(r[0]): bool(r[5])
+                for r in self.conn.execute(f"PRAGMA table_list({q_rel})")
+            }
         except Exception:
-            return None
-        return {str(row[1]).lower() for row in info if _sqlite_coerces(str(row[2]))}
+            return True
+        # An unknown pragma answers nothing: a table not listed is not STRICT.
+        strict = listed.get("temp", listed.get("main", False))
+        for row in info:
+            name, declared, hidden = str(row[1]).lower(), str(row[2] or ""), row[6]
+            if name not in used:
+                continue
+            if hidden:
+                return True
+            if strict and declared.strip().upper() == "ANY":
+                continue
+            affinity = _sqlite_affinity(declared)
+            if affinity in ("integer", "real", "numeric"):
+                return True
+            if affinity == "text" and self._has_numeric_text(rel, str(row[1])):
+                return True
+        return False
+
+    def _has_numeric_text(self, rel: str, column: str) -> bool:
+        try:
+            values = self.conn.execute(
+                f"SELECT DISTINCT {_quote_ident(column)} FROM {_quote_ident(rel)} "
+                f"WHERE typeof({_quote_ident(column)}) = 'text'"
+            )
+            return any(_numeric_looking(str(row[0])) for row in values)
+        except Exception:
+            return True
 
     def _require_verified_source(self, rel: str, columns: Iterable[str]) -> None:
         """Refuse to certify from columns whose written types are unknown.
 
         A table written behind the adapter is refused by name
         (``unobserved_write_unverified_source``). So is a column of a table
-        the adapter did not seed whose type affinity converts what is
-        written (``unknown_source_provenance``): its stored values are not
-        evidence of the values written, whoever wrote them. A bare
-        ``COUNT(*)`` reads no column and is answered.
+        the adapter did not seed whose stored values need not be the values
+        written (``unknown_source_provenance``, see _unknown_provenance),
+        whoever wrote them. A bare ``COUNT(*)`` reads no column and is
+        answered.
         """
         rel = normalize_relation(rel)
         used = {str(column).lower() for column in columns}
         if not used:
             return
-        if rel not in self._table_columns:
-            coercing = self._coercing_columns(rel)
-            unknown = coercing is None or bool(used & coercing)
-        else:
-            unknown = False
-        if unknown:
+        if rel not in self._table_columns and self._unknown_provenance(rel, used):
             raise SourceTypeRefused(
                 "Source types of a table the adapter did not seed are unknown "
                 "(unknown_source_provenance)",
@@ -1124,39 +1248,70 @@ class ColdRebuildSubstrate:
             self._snapshot_checked = set()
             self._snapshot_saved = {}
 
-    def _remember_pending_reads(self) -> None:
-        """Keep what the adapter knew before a read changed a table.
+    def _pending_signature(self, rel: str) -> tuple[Any, Any]:
+        """What tells the states of ``rel`` apart: its definition and counter."""
+        counter = self._audit_count(rel) if rel in self._audit_expected else None
+        return (self._table_definition(rel), counter)
 
-        Only for a read inside a transaction the caller owns: the caller may
-        roll back the column the read added, and the next operation then
-        restores what the adapter knew before (_reconcile_pending_reads).
+    @staticmethod
+    def _state_signature(state: tuple[dict[str, Any], bool]) -> tuple[Any, Any]:
+        """The signature a table would show in the state the adapter saved."""
+        fingerprint = state[0].get("_table_fingerprints")
+        return (
+            None if fingerprint is None else fingerprint[0],
+            state[0].get("_audit_expected"),
+        )
+
+    def _remember_pending(
+        self, states: Mapping[str, tuple[dict[str, Any], bool]]
+    ) -> None:
+        """Keep what the adapter knew before an operation the caller may undo.
+
+        For an operation inside a transaction the caller owns and the
+        adapter did not commit (a read, or a write when ``commit()`` is a
+        no-op): each one adds a link, the state before it and the signature
+        after it, so a rollback to any point between them is recognised
+        (_reconcile_pending_reads). Tables the adapter does not track have
+        nothing to restore.
         """
-        for rel, state in self._snapshot_saved.items():
-            before = self._pending_reads.get(rel, (state, None))[0]
-            self._pending_reads[rel] = (before, self._table_definition(rel))
+        for rel, state in states.items():
+            if rel not in self._table_fingerprints:
+                continue
+            chain = self._pending_reads.setdefault(rel, [])
+            chain.append((state, self._pending_signature(rel)))
+
+    def _remember_pending_reads(self) -> None:
+        self._remember_pending(self._snapshot_saved)
 
     def _reconcile_pending_reads(self, *, owned: bool) -> None:
-        """Match tables a read changed in the caller's transaction to the DB.
+        """Match tables changed in the caller's transaction to the database.
 
         ``owned``: the adapter has just begun its own transaction, so the
-        caller's has ended. A table defined as the read left it was kept
-        (committed, once ``owned``); one defined as before was rolled back,
-        and what the adapter knew before is restored; anything else is
-        refused until it is reseeded.
+        caller's has ended. A table as the last operation left it was kept
+        (committed, once ``owned``). One as it was before some operation in
+        the chain was rolled back to there, and what the adapter knew then
+        is restored. Anything else is refused until it is reseeded.
         """
-        for rel, (before, after) in list(self._pending_reads.items()):
-            now = self._table_definition(rel)
-            if now == after:
+        for rel, chain in list(self._pending_reads.items()):
+            now = self._pending_signature(rel)
+            if now == chain[-1][1]:
                 if owned:
                     del self._pending_reads[rel]
                 continue
             del self._pending_reads[rel]
-            self._restore_table_state(rel, before)
-            # The rolled-back DDL still counts in the adapter's own schema
-            # changes: no earlier token may vouch for any table.
+            # Rolled-back statements still count in the adapter's own
+            # change counters: no earlier token may vouch for any table.
             self._verified_tokens.clear()
-            fingerprint = before[0].get("_table_fingerprints")
-            if fingerprint is None or now != fingerprint[0]:
+            for index in range(len(chain) - 1, -1, -1):
+                before = chain[index][0]
+                if now == self._state_signature(before):
+                    self._restore_table_state(rel, before)
+                    if index and not owned:
+                        # The links before it may still be rolled back.
+                        self._pending_reads[rel] = chain[:index]
+                    break
+            else:
+                self._restore_table_state(rel, chain[0][0])
                 self._taint_table(rel)
 
     def _ensure_watermark_table(self) -> None:
@@ -1605,7 +1760,7 @@ class ColdRebuildSubstrate:
         # say nothing of the types they were written with, so it gains no
         # fingerprint or write counter here (see _require_verified_source).
         audited = rel in self._audit_expected
-        if audited and not self._audit_matches(rel):
+        if audited and not self._audit_matches(rel, objects=False):
             # Written behind the adapter since it last looked.
             self._taint_table(rel)
         tracked = rel in self._table_fingerprints
@@ -2279,7 +2434,14 @@ class ColdRebuildSubstrate:
                         ),
                     )
                     if membership
-                    else self.fetch_table_rows(rel)
+                    # Only the columns the shape reads are evidence: an
+                    # unrelated column of the table refuses nothing.
+                    else self.fetch_table_rows(
+                        rel,
+                        typed_columns=set().union(
+                            *manager.shape.table_dependency_set(rel).values()
+                        ),
+                    )
                 )
                 for rel in manager.shape.relations()
             }
@@ -2360,14 +2522,19 @@ class ColdRebuildSubstrate:
     def _pool_tables(self, relations: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
         """Rows for a pool rebuild, inside the caller's snapshot.
 
-        A table written behind the adapter contributes no rows: every shape
-        that reads it is refused by ``_rebuild_pool_checked``, and the sibling
-        shapes still rebuild from the same snapshot.
+        A table written behind the adapter contributes no rows. Provenance
+        is checked per shape, on the columns each reads, by
+        ``_rebuild_pool_checked``: the shapes it refuses are emptied, and
+        the sibling shapes still rebuild from the same snapshot.
         """
         relations = [normalize_relation(rel) for rel in relations]
         self._audit_unobserved_writes(relations)
         return {
-            rel: [] if rel in self._unverified_tables else self.fetch_table_rows(rel)
+            rel: (
+                []
+                if rel in self._unverified_tables
+                else self.fetch_table_rows(rel, typed_columns=())
+            )
             for rel in relations
         }
 

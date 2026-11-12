@@ -14,6 +14,7 @@ row-local shapes and aggregate-local inputs.
 from __future__ import annotations
 
 import bisect
+import hashlib
 from collections.abc import Iterator
 import contextlib
 from decimal import Decimal
@@ -112,6 +113,20 @@ _FLOAT_SUM_REFUSED = "smplcache:float_not_exact"
 # numeric text into a binary float; the exact fold refuses non-numeric
 # evidence, so the cold path refuses it the same way.
 _TEXT_SUM_REFUSED = "smplcache:invalid_evidence_type"
+
+
+def _refuse_numeric_text(value: Any) -> None:
+    """Refuse numeric text as a MIN/MAX value of a table the adapter did not seed.
+
+    The exact fold reads ``'10'`` as the number 10 (decimals arrive as text
+    from CDC), but SQL compares the text column's values as text, where
+    ``'9' > '10'``. Without adapter-observed provenance the two answers
+    differ, so neither is certified.
+    """
+    if isinstance(value, str) and isinstance(_comparable_extremum_val(value), Decimal):
+        raise SourceTypeRefused(
+            "Numeric text MIN/MAX evidence is unsupported (invalid_evidence_type)"
+        )
 
 
 def _uncacheable(decision: Decision, refused: SourceTypeRefused) -> Decision:
@@ -239,17 +254,27 @@ class ColdRebuildSubstrate:
         # not make is detected, on this connection through ``total_changes``
         # and from any other connection through ``PRAGMA data_version``, and
         # revokes exact-decimal SUM eligibility everywhere, for good: the lost
-        # source types cannot be recovered, only refused. DuckDB has neither
-        # counter, so there the audit compares per-table row counts: direct
-        # inserts and deletes are caught, an in-place UPDATE of an existing
-        # row is not (document, do not rely on it).
+        # source types cannot be recovered, only refused. DDL behind the
+        # adapter (``PRAGMA schema_version``) is detected the same way.
+        # DuckDB has no such counter, so there the audit compares a content
+        # fingerprint of every known table (row count, hash sum, hash xor and
+        # the table's catalog identity): inserts, deletes, in-place updates
+        # and table swaps are all caught.
         self._observed_changes: int = 0
         self._observed_data_version: int | None = None
-        self._observed_row_counts: dict[str, int] = {}
-        # Integer-affinity columns whose source types an unobserved write may
-        # have rewritten (``1.0`` and ``'20'`` both become integers). Sticky
-        # until the table is reseeded; refused for SUM, group keys, MIN/MAX.
-        self._table_unverified_cols: dict[str, set[str]] = {}
+        self._observed_schema_version: int | None = None
+        # The content fingerprint of each known table as the adapter last
+        # observed it. On DuckDB it is the detector and always current. On
+        # SQLite it only scopes a detected write to the tables it changed: it
+        # is dropped by an adapter write and taken again by the next cold
+        # read, and a table without one is treated as changed.
+        self._table_fingerprints: dict[str, Any] = {}
+        # Tables changed by a write the adapter did not make. The stored
+        # values no longer prove their source types (INTEGER affinity turns
+        # ``1.0`` and ``'20'`` into integers, DECIMAL casts a DOUBLE), so no
+        # cold answer that reads a column of such a table is certified.
+        # Sticky until the table is reseeded.
+        self._unverified_tables: set[str] = set()
         self._table_untyped_null_cols: dict[str, set[str]] = {}
         self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
@@ -268,6 +293,15 @@ class ColdRebuildSubstrate:
             return None
         return int(row[0]) if row else None
 
+    def _schema_version(self) -> int | None:
+        if self.backend != "sqlite":
+            return None
+        try:
+            row = self.conn.execute("PRAGMA schema_version").fetchone()
+        except Exception:
+            return None
+        return int(row[0]) if row else None
+
     def _sync_observed_changes(self) -> None:
         """Record the adapter's own writes as observed.
 
@@ -276,65 +310,161 @@ class ColdRebuildSubstrate:
         """
         self._observed_changes = int(getattr(self.conn, "total_changes", 0) or 0)
         self._observed_data_version = self._data_version()
-        self._observed_row_counts = self._row_counts()
+        self._observed_schema_version = self._schema_version()
 
-    def _row_counts(self) -> dict[str, int]:
-        if self.backend != "duckdb":
-            return {}
-        counts: dict[str, int] = {}
-        for rel in self._table_columns:
-            try:
-                row = self.conn.execute(
-                    f"SELECT COUNT(*) FROM {_quote_ident(rel)}"
-                ).fetchone()
-            except Exception:
-                continue
-            counts[rel] = int(row[0]) if row else 0
-        return counts
+    def _adapter_ddl(self, sql: str) -> None:
+        """Run DDL the adapter owns without reporting it as an unobserved write."""
+        clean = self._schema_version() == self._observed_schema_version
+        self.conn.execute(sql)
+        if clean:
+            self._observed_schema_version = self._schema_version()
 
-    def _unobserved_write_detected(self) -> bool:
-        if self.backend == "duckdb":
-            return self._row_counts() != self._observed_row_counts
-        changes = getattr(self.conn, "total_changes", None)
-        if self.backend != "sqlite" or changes is None:
-            return False
-        version = self._data_version()
-        return int(changes) != self._observed_changes or (
-            self._observed_data_version is not None
-            and version != self._observed_data_version
+    def _known_tables(self) -> set[str]:
+        return (
+            set(self._table_columns)
+            | set(self._table_decimal_cols)
+            | set(self._table_col_types)
         )
 
-    def _audit_unobserved_writes(self) -> None:
-        """Revoke exactness if rows changed behind the adapter.
+    def _fingerprint(self, rel: str) -> Any:
+        """A fingerprint of the table's definition and typed content, or None.
 
-        Decimal columns become float-tainted (a REAL or DOUBLE may sit among
-        them), integer columns become unverified (INTEGER affinity or a
-        DECIMAL cast may have rewritten the source value).
+        Order-independent, so it is the same for the same multiset of rows.
         """
-        if not self._unobserved_write_detected():
+        q_table = _quote_ident(rel)
+        try:
+            if self.backend == "duckdb":
+                identity = self.conn.execute(
+                    "SELECT t.table_oid, list(c.data_type ORDER BY c.column_index) "
+                    "FROM duckdb_tables() t JOIN duckdb_columns() c "
+                    "ON c.table_oid = t.table_oid "
+                    "WHERE t.table_name = ? GROUP BY t.table_oid",
+                    (q_table[1:-1],),
+                ).fetchall()
+                content = self.conn.execute(
+                    "SELECT count(*), sum(hash(__smpl_row)::HUGEINT), "
+                    f"bit_xor(hash(__smpl_row)) FROM {q_table} __smpl_row"
+                ).fetchone()
+                return (tuple(map(tuple, identity)), tuple(content))
+            definition = tuple(
+                tuple(row)
+                for row in self.conn.execute(f"PRAGMA table_info({q_table})").fetchall()
+            )
+            count, total = 0, 0
+            # repr keeps the storage class apart: 1, 1.0, '1' and b'1' differ.
+            for row in self.conn.execute(f"SELECT * FROM {q_table}"):
+                count += 1
+                total += int.from_bytes(
+                    hashlib.blake2b(repr(row).encode(), digest_size=16).digest(),
+                    "big",
+                )
+            return (definition, count, total % (1 << 128))
+        except Exception:
+            return None
+
+    def _note_adapter_write(self, rel: str) -> None:
+        """The adapter changed ``rel``: its recorded fingerprint is stale."""
+        if self.backend == "duckdb":
+            self._table_fingerprints[rel] = self._fingerprint(rel)
+        else:
+            self._table_fingerprints.pop(rel, None)
+
+    def _unobserved_write_tables(self) -> set[str] | None:
+        """Known tables a write behind the adapter may have changed, or None."""
+        known = self._known_tables()
+        if self.backend == "duckdb":
+            changed = {
+                rel
+                for rel in known
+                if rel not in self._unverified_tables
+                and (
+                    self._table_fingerprints.get(rel) is None
+                    or self._fingerprint(rel) != self._table_fingerprints[rel]
+                )
+            }
+            return changed or None
+        changes = getattr(self.conn, "total_changes", None)
+        if self.backend != "sqlite" or changes is None:
+            return None
+        if self._schema_version() != self._observed_schema_version:
+            # DDL behind the adapter: a table may have been swapped, or a
+            # trigger may now rewrite the adapter's own writes. Nothing the
+            # adapter recorded about any table still holds.
+            return known
+        if int(changes) == self._observed_changes and (
+            self._observed_data_version is None
+            or self._data_version() == self._observed_data_version
+        ):
+            return None
+        # Rows changed somewhere. Only a table whose content provably equals
+        # what the adapter last observed keeps its provenance.
+        return {
+            rel
+            for rel in known
+            if self._table_fingerprints.get(rel) is None
+            or self._fingerprint(rel) != self._table_fingerprints[rel]
+        }
+
+    def _audit_unobserved_writes(self, reading: Iterable[str] = ()) -> None:
+        """Revoke exactness of the tables changed behind the adapter.
+
+        Their decimal columns become float-tainted (a REAL or DOUBLE may sit
+        among them) and the tables unverified (INTEGER affinity or a DECIMAL
+        cast may have rewritten a source value). ``reading`` names the tables
+        a cold read is about to scan: with nothing detected, their content is
+        what the adapter observed, so a missing fingerprint is taken now.
+        """
+        changed = self._unobserved_write_tables()
+        if changed is None:
+            if self.backend == "sqlite":
+                self._take_fingerprints(reading)
             return
-        for rel, dec_cols in self._table_decimal_cols.items():
+        for rel in changed:
+            self._table_fingerprints.pop(rel, None)
+            self._unverified_tables.add(rel)
+            dec_cols = self._table_decimal_cols.get(rel)
+            if not dec_cols:
+                continue
             self._table_float_cols.setdefault(rel, set()).update(dec_cols)
-            kinds = self._predicate_kinds.get(rel, {})
+            kinds = self._predicate_kinds.setdefault(rel, {})
             for column in dec_cols:
                 kinds.setdefault(column, set()).add("float")
             dec_cols.clear()
-        integer_types = ("INTEGER", "BIGINT")
-        for rel, col_types in self._table_col_types.items():
-            self._table_unverified_cols.setdefault(rel, set()).update(
-                c for c, t in col_types.items() if t in integer_types
-            )
         self._sync_observed_changes()
 
+    def _take_fingerprints(self, relations: Iterable[str]) -> None:
+        known = self._known_tables()
+        for raw in relations:
+            rel = normalize_relation(raw)
+            if (
+                rel not in known
+                or rel in self._unverified_tables
+                or self._table_fingerprints.get(rel) is not None
+            ):
+                continue
+            fingerprint = self._fingerprint(rel)
+            # Keep it only if nothing was written while it was computed.
+            if fingerprint is not None and self._unobserved_write_tables() is None:
+                self._table_fingerprints[rel] = fingerprint
+
     def _require_verified_source(self, rel: str, columns: Iterable[str]) -> None:
-        unverified = self._table_unverified_cols.get(normalize_relation(rel), set())
-        for column in columns:
-            if column.lower() in unverified:
-                raise SourceTypeRefused(
-                    "Integer column may have been rewritten by an unobserved "
-                    "write (unobserved_write_unverified_source)",
-                    reason="unobserved_write_unverified_source",
-                )
+        """Refuse to certify from columns of a table written behind the adapter."""
+        rel = normalize_relation(rel)
+        if rel not in self._unverified_tables:
+            return
+        used = {str(column).lower() for column in columns}
+        if not used:
+            return
+        if used & self._table_float_cols.get(rel, set()):
+            raise FloatNotExact(
+                "Float evidence is not exact after an unobserved write "
+                "(float_not_exact)"
+            )
+        raise SourceTypeRefused(
+            "Source types may have been rewritten by an unobserved write "
+            "(unobserved_write_unverified_source)",
+            reason="unobserved_write_unverified_source",
+        )
 
     def _observed_kinds(self, rel: str, column: str) -> set[str]:
         kinds = self._predicate_kinds.get(normalize_relation(rel), {})
@@ -407,6 +537,11 @@ class ColdRebuildSubstrate:
         """
         qual_to_rel = self._shape_relations(shape)
         base_rel = normalize_relation(shape.base_relation)
+        self._audit_unobserved_writes(shape.relations())
+        for rel in shape.relations():
+            self._require_verified_source(
+                rel, set().union(*shape.table_dependency_set(rel).values())
+            )
         for j in shape.joins:
             sides = (
                 (qual_to_rel.get(j.left_qualifier.lower(), base_rel), j.left_key),
@@ -475,7 +610,7 @@ class ColdRebuildSubstrate:
 
     def _ensure_watermark_table(self) -> None:
         if not self._watermarks_initialized:
-            self.conn.execute(
+            self._adapter_ddl(
                 'CREATE TABLE IF NOT EXISTS "_smpl_watermarks" ('
                 '"stream_id" TEXT PRIMARY KEY, "watermark_lsn" TEXT)'
             )
@@ -667,7 +802,7 @@ class ColdRebuildSubstrate:
         self._table_float_cols[rel] = float_cols
         self._table_untyped_null_cols[rel] = untyped_null_cols
         self._table_col_types[rel] = col_types
-        self._table_unverified_cols.pop(rel, None)
+        self._unverified_tables.discard(rel)
         self._table_pk_cols[rel] = pk_col.lower()
 
         self.conn.execute(f"DROP TABLE IF EXISTS {q_table}")
@@ -684,6 +819,7 @@ class ColdRebuildSubstrate:
 
         if hasattr(self.conn, "commit"):
             self.conn.commit()
+        self._table_fingerprints[rel] = self._fingerprint(rel)
         self._sync_observed_changes()
 
     def _ensure_table_columns(self, rel: str, cols: Iterable[str]) -> None:
@@ -697,7 +833,7 @@ class ColdRebuildSubstrate:
         for c_raw in cols:
             c = str(c_raw).lower()
             if c and c not in known_cols:
-                self.conn.execute(
+                self._adapter_ddl(
                     f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} TEXT"
                 )
                 known_cols.append(c)
@@ -706,6 +842,7 @@ class ColdRebuildSubstrate:
                 changed = True
         if changed:
             self._table_columns[rel] = tuple(known_cols)
+            self._note_adapter_write(rel)
 
     def _promote_column_types_for_row(self, rel: str, row: Mapping[str, Any]) -> None:
         self._check_decimal_storage((row,))
@@ -917,6 +1054,8 @@ class ColdRebuildSubstrate:
             self._sync_observed_changes()
             self._write_watermark(evt_lsn, eff_stream)
             self._current_batch_lsn = evt_lsn
+        if rel in self._known_tables():
+            self._note_adapter_write(rel)
         self._sync_observed_changes()
 
     def fetch_table_rows(
@@ -926,8 +1065,8 @@ class ColdRebuildSubstrate:
         preserve_types: bool = False,
         typed_columns: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
-        self._audit_unobserved_writes()
         rel = normalize_relation(table_name)
+        self._audit_unobserved_writes((rel,))
         q_table = _quote_ident(rel)
         cur = self.conn.execute(f"SELECT * FROM {q_table}")
         col_names = [str(desc[0]).lower() for desc in cur.description]
@@ -935,6 +1074,8 @@ class ColdRebuildSubstrate:
         relevant = set(col_names) if typed_columns is None else set(typed_columns)
         kinds = self._predicate_kinds.get(rel, {})
         if preserve_types:
+            # A typed read feeds an exact fold: it certifies these columns.
+            self._require_verified_source(rel, relevant)
             for column in relevant:
                 seen_kinds = kinds.get(column, set()) - {"null"}
                 if len(seen_kinds) > 1:
@@ -1204,17 +1345,20 @@ class ColdRebuildSubstrate:
     ) -> dict[Any, tuple[Decimal, int, int]]:
         if isinstance(shape, QueryShape):
             require_bound(shape)
-        self._audit_unobserved_writes()
+        self._audit_unobserved_writes(
+            (shape.relation,) if isinstance(shape, QueryShape) else shape.relations()
+        )
         if isinstance(shape, QueryShape):
             # Adapter-observed provenance, not storage affinity: SQLite stores
             # the string "2" in an INTEGER column as 2, which the exact fold
             # refuses as non-numeric evidence.
             s_rel = normalize_relation(shape.relation)
+            self._require_verified_source(
+                s_rel, shape.required_evidence() | shape.predicate_cols
+            )
             if shape.agg_fn in ("sum", "avg"):
-                self._require_verified_source(s_rel, shape.aggregate_cols)
                 for column in shape.aggregate_cols:
                     self._require_exact_aggregate(s_rel, column)
-            self._require_verified_source(s_rel, shape.group_cols)
             for column in shape.group_cols:
                 self._require_group_kinds(s_rel, column)
         else:
@@ -1640,6 +1784,12 @@ class ColdRebuildSubstrate:
                 if relations is not None
                 else sorted(self._table_columns.keys())
             )
+            self._audit_unobserved_writes(target_rels)
+            for rel in target_rels:
+                # The caller folds whole rows: every column must be verified.
+                self._require_verified_source(
+                    rel, self._table_columns.get(rel) or ("*",)
+                )
             with self.consistent_snapshot():
                 return {rel: self.fetch_table_rows(rel) for rel in target_rels}
 
@@ -1727,7 +1877,12 @@ class ColdRebuildSubstrate:
     ) -> SortedMultisetExtremumCache:
         shape = ext_cache.shape
         require_bound(shape)
-        self._audit_unobserved_writes()
+        rel = normalize_relation(shape.relation)
+        self._audit_unobserved_writes((rel,))
+        self._require_verified_source(
+            rel, shape.required_evidence() | shape.predicate_cols
+        )
+        external = rel not in self._table_columns
         agg_col = (shape.agg_col or "").lower()
         if (
             not agg_col
@@ -1739,11 +1894,12 @@ class ColdRebuildSubstrate:
                 preserve_types=True,
                 typed_columns=shape.required_evidence(),
             )
+            if external:
+                for row in rows:
+                    _refuse_numeric_text(row.get(agg_col))
             ext_cache.rebuild(rows)
             return ext_cache
 
-        rel = normalize_relation(shape.relation)
-        self._require_verified_source(rel, (agg_col, *shape.group_cols))
         dec_cols = self._table_decimal_cols.get(rel, set())
         float_cols = self._table_float_cols.get(rel, set())
         sql, group_col_keys = self.build_extremum_window_sql(ext_cache)
@@ -1776,6 +1932,8 @@ class ColdRebuildSubstrate:
             rn = int(raw[num_g + 1])
             grp_cnt = int(raw[num_g + 2])
 
+            if external:
+                _refuse_numeric_text(raw_agg)
             if raw_agg is not None and agg_col in float_cols:
                 # Sticky taint, as for SUM: an integral float may read back
                 # as an int, and the fold refuses float extremum values.

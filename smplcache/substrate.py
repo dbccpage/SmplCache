@@ -343,12 +343,26 @@ class ColdRebuildSubstrate:
     # DuckDB's binary float types as its catalog spells them (REAL and FLOAT4
     # are reported as FLOAT, FLOAT8 and DOUBLE PRECISION as DOUBLE).
     _DUCKDB_FLOAT_TYPES = frozenset({"DOUBLE", "FLOAT", "REAL", "FLOAT4", "FLOAT8"})
+    # DuckDB's exact numeric types; DECIMAL(p, s) is matched by its prefix.
+    _DUCKDB_EXACT_TYPES = frozenset(
+        {
+            "TINYINT",
+            "SMALLINT",
+            "INTEGER",
+            "BIGINT",
+            "HUGEINT",
+            "UTINYINT",
+            "USMALLINT",
+            "UINTEGER",
+            "UBIGINT",
+            "UHUGEINT",
+        }
+    )
 
-    def _declared_column_types(self, rel: str) -> dict[str, list[str]]:
+    def _declared_column_types(self, rel: str) -> dict[str, str]:
         """Declared types of the relation's columns, as the engine reports them.
 
-        Keyed by the lowercased stored column name; DuckDB tables of the same
-        name in several schemas each contribute. Read from the catalog on
+        Keyed by the lowercased stored column name. Read from the catalog on
         every call: a table re-created behind the adapter must not be judged
         by the types the adapter remembers. A catalog that cannot be read
         verifies nothing, so it is a refusal, never an empty answer.
@@ -363,53 +377,80 @@ class ColdRebuildSubstrate:
                     ).fetchall()
                 ]
             else:
-                rows = self.conn.execute(
-                    "SELECT column_name, data_type FROM information_schema.columns "
-                    "WHERE lower(table_name) = ?",
-                    [table[1:-1]],
-                ).fetchall()
+                # DESCRIBE resolves the bare name through the search path, as
+                # the query itself does: a same-named table elsewhere is not
+                # the one read, so it is not the one judged.
+                rows = [
+                    (row[0], row[1])
+                    for row in self.conn.execute(f"DESCRIBE {table}").fetchall()
+                ]
         except Exception as exc:
             raise SourceTypeRefused(
                 "Column types cannot be verified (unverified_column_type)",
                 reason="unverified_column_type",
             ) from exc
-        declared: dict[str, list[str]] = {}
-        for name, type_name in rows:
-            declared.setdefault(str(name).lower(), []).append(str(type_name or ""))
-        return declared
+        return {str(name).lower(): str(type_name or "") for name, type_name in rows}
 
-    def _declares_float_column(self, rel: str, column: str) -> bool:
-        """Whether the engine stores the column as a binary float.
+    def _require_exact_declared_type(self, rel: str, column: str) -> None:
+        """Refuse a SUM/AVG column whose declared type cannot hold exact sums.
 
         The column is resolved as the adapter's SQL resolves it: through
         ``_quote_ident``, which maps ``unit-price`` to ``unit_price``.
 
-        SQLite's affinity rules apply in order: a declared type containing INT
-        is INTEGER; CHAR, CLOB or TEXT is TEXT; BLOB (or no type) is BLOB; only
-        then REAL, FLOA or DOUB make it REAL. DuckDB reports DOUBLE (FLOAT8)
-        or FLOAT (REAL, FLOAT4).
+        A REAL-affinity (SQLite) or DOUBLE/FLOAT (DuckDB) column stores every
+        numeric value as a binary float, so it is never a verified decimal
+        column: no exact sum is certified over it, whatever it holds now (all
+        NULL, no rows under the shape's predicate, or values the adapter wrote
+        as Decimal). SQLite's affinity rules apply in order: a declared type
+        containing INT is INTEGER; CHAR, CLOB or TEXT is TEXT; BLOB is BLOB;
+        only then REAL, FLOA or DOUB make it REAL.
+
+        DuckDB is strictly typed, so any other non-exact type (VARCHAR, BLOB,
+        BOOLEAN, nested types) is refused by name here rather than left to
+        fail in the engine's binder.
+
+        A column that declares no type on a relation the adapter did not seed
+        (a view's expression column such as ``a + 0`` over a REAL column, or
+        an untyped external column) is verified by nothing and is refused.
         """
         stored = _quote_ident(column)[1:-1]
-        for declared in self._declared_column_types(rel).get(stored, ()):
-            declared = declared.upper()
-            if self.backend != "sqlite":
-                if declared in self._DUCKDB_FLOAT_TYPES:
-                    return True
-            elif not any(
+        declared = self._declared_column_types(rel).get(stored)
+        if declared is None:
+            return
+        declared = declared.strip().upper()
+        if self.backend != "sqlite":
+            if declared in self._DUCKDB_FLOAT_TYPES:
+                is_float = True
+            elif declared in self._DUCKDB_EXACT_TYPES or declared.startswith("DECIMAL"):
+                return
+            elif stored in self._table_untyped_null_cols.get(
+                normalize_relation(rel), set()
+            ):
+                # An adapter column that has only ever held NULL is kept as
+                # an untyped placeholder until a value gives it a type.
+                return
+            else:
+                raise SourceTypeRefused(
+                    "Non-numeric SUM/AVG evidence is unsupported "
+                    "(invalid_evidence_type)"
+                )
+        elif not declared:
+            if normalize_relation(rel) in self._table_columns:
+                return
+            raise SourceTypeRefused(
+                "Column types cannot be verified (unverified_column_type)",
+                reason="unverified_column_type",
+            )
+        else:
+            is_float = not any(
                 t in declared for t in ("INT", "CHAR", "CLOB", "TEXT", "BLOB")
-            ) and any(t in declared for t in ("REAL", "FLOA", "DOUB")):
-                return True
-        return False
+            ) and any(t in declared for t in ("REAL", "FLOA", "DOUB"))
+        if is_float:
+            raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
 
     def _require_exact_aggregate(self, rel: str, column: str) -> None:
         kinds = self._observed_kinds(rel, column)
-        if self._declares_float_column(rel, column):
-            # A REAL-affinity (SQLite) or DOUBLE/FLOAT (DuckDB) column stores
-            # every numeric value as a binary float, so it is never a verified
-            # decimal column: no exact sum is certified over it, whatever it
-            # holds now (all NULL, no rows under the shape's predicate, or
-            # values the adapter wrote as Decimal).
-            raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
+        self._require_exact_declared_type(rel, column)
         if "float" in kinds:
             raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
         if kinds - {"number"}:
@@ -1435,15 +1476,15 @@ class ColdRebuildSubstrate:
         If that rebuild refuses the source evidence (`SourceTypeRefused`, of which
         `FloatNotExact` covers a float SUM/AVG value, group key, predicate value,
         join key or extremum value), the query is not cacheable: the cache is
-        emptied and unseeded (an aggregate cache also gets
+        emptied and unseeded (aggregate and extremum caches also get
         `cache.uncacheable_reason` naming the refusal: `"float_not_exact"`,
-        `"invalid_evidence_type"`, `"incompatible_source_types"`, ...; extremum
-        and top-k caches are left invalidated), and `(UNSUPPORTED reason, cache,
+        `"invalid_evidence_type"`, `"incompatible_source_types"`, ...; a top-k
+        cache is left invalidated), and `(UNSUPPORTED reason, cache,
         False)` is returned, with reason `"uncacheable_float_aggregate"` for float
         evidence and `"uncacheable_source_type"` otherwise. The caller answers
         from the origin query and must not read the cache's values, which certify
-        nothing. Later events on a marked aggregate cache never PRESERVE or REPAIR
-        it; they rebuild, and a clean rebuild clears the mark.
+        nothing. Later events on a marked aggregate or extremum cache never
+        PRESERVE or REPAIR it; they rebuild, and a clean rebuild clears the mark.
         """
         if apply_to_substrate:
             self.apply_write_event(event, pk_col=pk_col)

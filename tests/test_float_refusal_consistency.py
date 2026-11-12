@@ -430,10 +430,15 @@ def test_set_refusal_between_shapes_leaves_the_registry_consistent():
         boundary_clock=lsn,
     )
     # The set shape lacks its key column in this event, so it invalidates and
-    # its rebuild meets the float key: the refusal still propagates...
-    with pytest.raises(SourceTypeRefused):
-        registry.process_write_event(event)
-    # ...but only after every shape processed the event exactly once.
+    # its rebuild meets the float key: the refusal is that shape's result, and
+    # every shape's result reaches the caller.
+    results = registry.process_write_event(event)
+    assert [r["shape"] for r in results] == [before.name, setop.name, after.name]
+    assert [r["decision"] for r in results] == ["repair", "invalidate", "repair"]
+    assert results[1]["rebuild_decision"] == "unsupported"
+    assert results[1]["rebuild_reason"] == "uncacheable_float_aggregate"
+    assert results[1]["uncacheable_reason"] == "float_not_exact"
+    assert "rebuild_decision" not in results[0] and "rebuild_decision" not in results[2]
     assert caches[before.name].values == {(): 3}
     assert caches[after.name].values == {(): 3}
     assert store.get(after.name) == {(): 3}
@@ -452,6 +457,40 @@ def test_set_refusal_between_shapes_leaves_the_registry_consistent():
     assert [r["reason"] for r in results] == ["duplicate_lsn_skipped"] * 3
     assert caches[before.name].values == {(): 3}
     assert caches[after.name].values == {(): 3}
+
+    # A stream loop keeps going: later events still return every result while
+    # the set source stays refused, and the other shapes keep repairing.
+    for n, lsn in enumerate(("0/16B3750", "0/16B3758"), start=4):
+        results = registry.process_write_event(
+            WriteEvent(
+                "orders", new={"id": n}, event_id=f"wal_{lsn}_0", boundary_clock=lsn
+            )
+        )
+        assert [r["decision"] for r in results] == ["repair", "invalidate", "repair"]
+        assert results[1]["rebuild_decision"] == "unsupported"
+        assert caches[after.name].values == {(): n}
+        assert store.get_watermark(registry.stream_id) == lsn
+
+
+def test_set_refusal_for_mixed_key_types_is_a_result_not_a_raise():
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table("orders", [{"id": 1, "k": 2}, {"id": 5, "k": "x"}])
+    sub.create_and_seed_table("witnesses", [{"id": 2, "k": 2}])
+    setop = parse_set_sql("SELECT k FROM orders EXCEPT SELECT k FROM witnesses").shape
+    cache = SetCache.from_tables(
+        setop, {"orders": [{"id": 1, "k": 2}], "witnesses": [{"id": 2, "k": 2}]}
+    )
+    registry = RegisteredShapesRegistry(InMemoryStoreAdapter())
+    registry.register_shape(setop, runtime_state=cache, substrate=sub)
+    (result,) = registry.process_write_event(
+        WriteEvent("orders", new={"id": 3}, event_id="e1")
+    )
+    assert result["decision"] == "invalidate"
+    assert result["rebuild_decision"] == "unsupported"
+    assert result["rebuild_reason"] == "uncacheable_source_type"
+    assert result["uncacheable_reason"] == "incompatible_source_types"
+    assert cache.is_invalidated and not cache.values
+    assert registry.store.get(setop.name) is None
 
 
 # --- 7. FloatKey: equality, hash and wire agree ---------------------------
@@ -519,15 +558,89 @@ def test_table_recreated_as_real_behind_the_adapter_is_refused():
 
 
 @duckdb_only
-def test_duckdb_same_named_float_table_in_another_schema_fails_closed():
-    sub = _duckdb("DECIMAL(38, 10)", [(1, 5)])
+def test_duckdb_declared_type_is_resolved_as_the_query_resolves_the_table():
+    sub = _duckdb("DECIMAL(10, 2)", [(1, Decimal("0.1"))])
     try:
-        assert sub.query_group_state(SUM) == {(): (Decimal(5), 1, 1)}
         sub.conn.execute("CREATE SCHEMA other")
         sub.conn.execute("CREATE TABLE other.amounts(id INTEGER, amount DOUBLE)")
-        # Which table a bare name reads depends on the search path, which the
-        # adapter does not control: any float declaration refuses.
+        sub.conn.execute("INSERT INTO other.amounts VALUES (1, 0.5)")
+        # The bare name reads main.amounts, an exact DECIMAL column.
+        assert sub.query_group_state(SUM) == {(): (Decimal("0.10"), 1, 1)}
+        # Once the search path makes the bare name read the DOUBLE table,
+        # that table's declaration is the one judged.
+        sub.conn.execute("SET search_path = 'other,main'")
         with pytest.raises(FloatNotExact):
             sub.query_group_state(SUM)
     finally:
         sub.close()
+
+
+@duckdb_only
+@pytest.mark.parametrize(
+    "declared, value",
+    [("VARCHAR", "'0.1'"), ("BLOB", "'\\x01'::BLOB"), ("BOOLEAN", "true")],
+)
+def test_duckdb_non_numeric_amount_is_refused_not_a_binder_error(declared, value):
+    sub = ColdRebuildSubstrate(backend="duckdb")
+    try:
+        sub.conn.execute(f"CREATE TABLE amounts(id INTEGER, amount {declared})")
+        sub.conn.execute(f"INSERT INTO amounts VALUES (1, {value})")
+        with pytest.raises(SourceTypeRefused) as raised:
+            sub.query_group_state(SUM)
+        assert not isinstance(raised.value, FloatNotExact)
+        assert raised.value.reason == "invalid_evidence_type"
+        cache = AggregateCache(SUM)
+        decision, cache, rebuilt = sub.process_or_rebuild(
+            SUM, cache, _amount_event("e1")
+        )
+        assert decision.reason == "uncacheable_source_type" and rebuilt is False
+        assert cache.uncacheable_reason == "invalid_evidence_type"
+        registry = RegisteredShapesRegistry(InMemoryStoreAdapter())
+        registry.register_shape(SUM, runtime_state=AggregateCache(SUM), substrate=sub)
+        (result,) = registry.process_write_event(_amount_event("e2"))
+        assert result["rebuild_reason"] == "uncacheable_source_type"
+        assert result["uncacheable_reason"] == "invalid_evidence_type"
+    finally:
+        sub.close()
+
+
+@duckdb_only
+@pytest.mark.parametrize(
+    "declared", ["TINYINT", "SMALLINT", "HUGEINT", "UBIGINT", "DECIMAL(10, 2)"]
+)
+def test_duckdb_every_exact_numeric_type_is_still_certified(declared):
+    sub = _duckdb(declared, [(1, None), (2, 5)])
+    try:
+        assert sub.query_group_state(SUM) == {(): (Decimal(5), 1, 2)}
+    finally:
+        sub.close()
+
+
+# --- a column with no declared type on an unseeded relation ---------------
+
+
+@pytest.mark.parametrize("expression", ["a + 0", "a", "CAST(a AS REAL)"])
+def test_sqlite_view_over_an_all_null_real_column_is_refused(expression):
+    sub = _sqlite(
+        "CREATE TABLE base(id INT, a REAL)",
+        "INSERT INTO base VALUES (1, NULL)",
+        f"CREATE VIEW amounts AS SELECT id, {expression} AS amount FROM base",
+    )
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.query_group_state(SUM)
+    # An expression column declares no type at all: nothing verifies it.
+    expected = "unverified_column_type" if "+" in expression else "float_not_exact"
+    assert raised.value.reason == expected
+    cache = AggregateCache(SUM)
+    decision, cache, rebuilt = sub.process_or_rebuild(SUM, cache, _amount_event("e1"))
+    assert decision.kind.value == "unsupported" and rebuilt is False
+    assert cache.uncacheable_reason == expected
+
+
+def test_sqlite_untyped_external_column_is_unverified():
+    sub = _sqlite(
+        "CREATE TABLE amounts(id, amount)", "INSERT INTO amounts VALUES (1, 5)"
+    )
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.query_group_state(SUM)
+    assert raised.value.reason == "unverified_column_type"

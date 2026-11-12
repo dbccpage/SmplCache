@@ -1059,7 +1059,8 @@ class RegisteredShapesRegistry:
         """Rebuild and publish the shape; return the refusal if it was refused.
 
         A refusal leaves the runtime state emptied and invalidated and nothing
-        published. A set rebuild's refusal is raised instead of returned.
+        published. A set rebuild's refusal is raised instead of returned;
+        ``process_write_event`` records it as that shape's result either way.
         """
         try:
             self._rebuild_runtime_state(shape, runtime_state, substrate)
@@ -1198,9 +1199,6 @@ class RegisteredShapesRegistry:
 
         matched_any = False
         skipped_any = False
-        # A set rebuild's refusal propagates, but only once every shape has
-        # processed the event and the registry's bookkeeping is complete.
-        deferred_refusal: SourceTypeRefused | None = None
         for shape in self.shapes.values():
             if self._shape_matches_event(shape, event):
                 matched_any = True
@@ -1305,9 +1303,11 @@ class RegisteredShapesRegistry:
                                     shape, runtime_state, substrate
                                 )
                             except SourceTypeRefused as set_refused:
+                                # A refused set rebuild is this shape's
+                                # outcome, like any other: raising here would
+                                # lose the other shapes' results and stall the
+                                # stream on every later event.
                                 refused = set_refused
-                                if deferred_refusal is None:
-                                    deferred_refusal = set_refused
                         else:
                             self._invalidate_runtime_state(
                                 runtime_state,
@@ -1363,8 +1363,6 @@ class RegisteredShapesRegistry:
         elif skipped_any:
             self._current_batch_lsn = None
 
-        if deferred_refusal is not None:
-            raise deferred_refusal
         return results
 
 

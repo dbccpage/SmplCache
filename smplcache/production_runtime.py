@@ -14,8 +14,9 @@ from smplcache.debezium import WalStreamProcessor
 from smplcache.join import JoinCacheManager, MultiTableJoinShape
 from smplcache.normal_forms import SortedMultisetExtremumCache
 from smplcache.predicates import compare
-from smplcache.stateful_spec import AGGREGATE_VALUE
+from smplcache.stateful_spec import AGGREGATE_VALUE, exact_value_key
 from smplcache.production import (
+    MAX_TRANSACTION_ID,
     Identity,
     ProductionError,
     PostCommitError,
@@ -31,6 +32,7 @@ from smplcache.smplcache import (
     AggregateCache,
     DecisionKind,
     QueryShape,
+    _checked_group_atom,
     normalize_relation,
 )
 from smplcache.store_adapter import _extract_runtime_values
@@ -508,6 +510,20 @@ class RuntimeCatalog:
                     >= set(metadata[relation]["primary_key"]),
                     "topk_key_not_source_unique",
                 )
+            # Key columns are checked from the declared column types alone. The
+            # sample build at the end only keys rows its predicate admits, so a
+            # filtered shape would otherwise pass here and fail at bootstrap.
+            for column in shape.group_cols:
+                _checked_group_atom(row[column])
+            if shape.count_distinct:
+                exact_value_key(row[shape.agg_col or ""], shape.distinct_text_profile)
+            if shape.topk is not None:
+                for column in {
+                    *shape.topk.columns,
+                    *shape.topk.unique_key,
+                    *(term.column for term in shape.topk.order),
+                }:
+                    exact_value_key(row[column], shape.topk.text_profile)
 
         try:
             for binding in self.bindings:
@@ -585,6 +601,14 @@ class RuntimeCatalog:
                             type(value) is int or isinstance(value, Decimal),
                             "aggregate_source_type_unverified",
                         )
+                    for qualifier, column in shape.group_cols:
+                        _checked_group_atom(
+                            samples[shape.qualifier_to_relation(qualifier)][column]
+                        )
+                # Last, so the named refusals above keep their names: build
+                # against one sample row, so shapes the runtime cannot hold
+                # fail before any slot exists.
+                binding.build({rel: [dict(samples[rel])] for rel in binding.relations})
         except (TypeError, KeyError, ValueError) as exc:
             raise ProductionError("query_source_type_or_column_mismatch") from exc
 
@@ -874,7 +898,9 @@ class RuntimeCatalog:
             payload_hash = digest(
                 ["coalesced", [[o, h] for (_, o), h in zip(transactions, hashes)]]
             )
-        require(len(transaction_id) <= 256, "invalid_transaction_identity")
+        require(
+            len(transaction_id) <= MAX_TRANSACTION_ID, "invalid_transaction_identity"
+        )
         doc, now = state if state is not None else publisher.authority.view()
         publisher.authority._owns(doc, publisher.lease, now)
         require(doc["identity"] == asdict(publisher.identity), "identity_mismatch")

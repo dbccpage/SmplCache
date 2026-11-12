@@ -17,7 +17,9 @@ import uuid
 import pytest
 
 from smplcache import ReadContext, parse_sql
+from smplcache.debezium import parse_postgres_lsn
 from smplcache.production import (
+    COMMIT_RECEIPT_FIELDS,
     POSTGRES_NOW_MS_SQL,
     Authority,
     Identity,
@@ -1403,6 +1405,39 @@ def test_production_native_external_slot_advance_gates_reads():
         assert s["authority"].view()[0]["status"] == "blocked"
 
 
+def poll_without_row_change(s):
+    """One poll over a slot that holds no change to a bound relation.
+
+    wal2json reports every committed transaction of the database, also one that
+    touched no bound relation (``"change": []``). The catalog writes of
+    autovacuum's analyze, which runs every ``autovacuum_naptime``, arrive that
+    way at any moment. Such a poll is not idle: it returns True and publishes
+    one generation for all of them, in which every decision must be
+    ``empty_transaction``.
+    """
+    from collections import Counter
+
+    applied = s["worker"].poll()
+    if applied:
+        manifest = s["authority"].view()[0]["manifest"]
+        receipts = manifest["receipts"]
+        # One decision per binding for every coalesced transaction: two
+        # background commits in one poll window make one generation, whose
+        # transaction id is "wal:<offset>:<first>..<last>:<count>".
+        transaction_id = manifest["transaction_id"]
+        assert transaction_id.startswith("wal:"), transaction_id
+        coalesced = (
+            int(transaction_id.rsplit(":", 1)[1]) if ".." in transaction_id else 1
+        )
+        per_key = Counter(r["key"] for r in receipts)
+        assert per_key == {b.key: coalesced for b in s["catalog"].bindings}, (
+            transaction_id,
+            per_key,
+        )
+        assert all(r["reason"] == "empty_transaction" for r in receipts), receipts
+    return applied
+
+
 def test_production_native_idle_wal_advances_without_losing_open_transaction():
     import psycopg
     from smplcache.debezium import parse_postgres_lsn
@@ -1413,11 +1448,20 @@ def test_production_native_idle_wal_advances_without_losing_open_transaction():
             pending.execute(f'UPDATE "{s["schema"]}".items SET amount=amount+29')
             # The row transaction is still uncommitted. Only control WAL and
             # earlier eligible commits may be acknowledged by these idle peeks.
-            for _ in range(2):
+            for unrelated_commit in (False, False, True):
                 before = s["authority"].view()[0]["manifest"]["offset"]
                 time.sleep(1.05)
                 s["authority"].renew(s["publisher"].lease)
-                assert not s["worker"].poll()
+                if unrelated_commit:
+                    # What autovacuum's analyze does every naptime: xid-bearing
+                    # commits that touch no bound relation. Two of them are
+                    # coalesced into one generation by the next poll.
+                    with psycopg.connect(s["dsn"], autocommit=True) as other:
+                        other.execute("ANALYZE pg_catalog.pg_class")
+                        other.execute("ANALYZE pg_catalog.pg_attribute")
+                # Without a commit of ours the poll is idle, unless a background
+                # commit landed in this second; with one it never is.
+                assert poll_without_row_change(s) or not unrelated_commit
                 current = s["authority"].view()[0]["manifest"]
                 assert current["offset"] > before
                 assert current["outputs"] == initial["outputs"]
@@ -1955,17 +1999,16 @@ def test_production_native_nullable_numeric_without_proof_never_certifies_a_nan(
         doc = s["authority"].view()[0]
         assert doc["status"] == "ready"
         assert _nan_read(s, "other").value == {(): 12}
-        # Generations later the cause is still with the output, in the
-        # history entry of the generation that refused it, and in incident().
+        # Generations later the cause is still with the output (at the
+        # refusing transaction's offset, a published generation's commit
+        # here) and in incident(). History entries stay commit receipts.
         assert doc["manifest"]["outputs"]["tenant-1"] == refused
         assert not [
             r for r in doc["manifest"]["receipts"] if r.get("kind") == "unsupported"
         ]
         cause = [*refusal.values(), 2]  # tenant-1 and tenant-2 read amount
-        assert [h["refusals"] for h in doc["history"] if "refusals" in h] == [[cause]]
-        assert [h["offset"] for h in doc["history"] if "refusals" in h] == [
-            refusal["offset"]
-        ]
+        assert all(set(h) == set(COMMIT_RECEIPT_FIELDS) for h in doc["history"])
+        assert refusal["offset"] in [h["offset"] for h in doc["history"]]
         assert s["authority"].incident()["refused_outputs"] == [cause]
         # Bounded readers get it from the signed record.
         _, bounded_reader = bounded(s)
@@ -2130,9 +2173,154 @@ def _nan_removed_check_readded(s):
         writer.commit()
 
 
+def _slot_lsns(s, xids):
+    """The commit LSN the slot itself reports for each transaction id, read
+    with a peek that consumes nothing (independent of the worker)."""
+    rows = (
+        s["conn"]
+        .execute(
+            "SELECT lsn::text, xid::text FROM pg_logical_slot_peek_changes("
+            "%s, NULL, NULL, 'format-version', '1')",
+            (s["slot"],),
+        )
+        .fetchall()
+    )
+    found = {int(xid): parse_postgres_lsn(lsn) for lsn, xid in rows}
+    return [found[xid] for xid in xids]
+
+
+def _committed_xid(conn, sql):
+    with conn.transaction():
+        conn.execute(sql)
+        xid8 = conn.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+    return int(xid8) % (1 << 32)
+
+
+@pytest.mark.parametrize("max_coalesce", [1, 64])
+@pytest.mark.parametrize(
+    "reason", ["source_numeric_nonfinite", "source_numeric_null_ambiguous"]
+)
+def test_production_native_real_refusal_receipt_exports_and_selects_by_offset(
+    reason, max_coalesce
+):
+    """#57 x #61: a real generation manifest holding a real refused binding
+    goes through ``audit.manifest_receipts`` -> export (JSONL and CSV) ->
+    verify. The refused-binding receipt keeps the refusing transaction's own
+    commit LSN, read independently from the slot, also when the generation
+    that publishes it coalesces later transactions, and ``--since`` on the
+    LSN axis selects it by exactly that offset."""
+    import csv
+    import io
+
+    from smplcache import audit
+
+    nonfinite = reason == "source_numeric_nonfinite"
+    prepare = nonfinite_capable("items") if nonfinite else None
+    with native(prepare=prepare, with_other=True) as s:
+        conn, schema = s["conn"], s["schema"]
+        items, other = f'"{schema}".items', f'"{schema}".other'
+        s["worker"].max_coalesce = max_coalesce
+        bad = "'NaN'" if nonfinite else "NULL"
+        xids = [
+            _committed_xid(conn, f"INSERT INTO {items} VALUES (51, 1, 3)"),
+            _committed_xid(conn, f"INSERT INTO {items} VALUES (52, 1, {bad})"),
+            _committed_xid(conn, f"INSERT INTO {other} VALUES (53, 2, 4)"),
+        ]
+        t1, t2, t3 = _slot_lsns(s, xids)
+        assert t1 < t2 < t3
+        start = s["authority"].view()[0]["generation"]
+        manifests = []
+        deadline = time.monotonic() + 30
+        while s["worker"].poll():
+            manifests.append(s["authority"].view()[0]["manifest"])
+            assert time.monotonic() < deadline
+        assert [m["generation"] for m in manifests] == list(
+            range(start + 1, start + 1 + len(manifests))
+        )
+        [refusing] = [
+            m
+            for m in manifests
+            if any(r.get("kind") == "unsupported" for r in m["receipts"])
+        ]
+        if max_coalesce == 1:
+            assert refusing["offset"] == t2
+        else:
+            # T2 and T3 committed before the poll: one coalesced generation
+            # publishes both, at T3's commit or later.
+            assert refusing["offset"] >= t3 > t2
+        relation = f"{schema}.items"
+        expected = {
+            (key, reason, relation, "amount", t2) for key in ("tenant-1", "tenant-2")
+        }
+        receipts = [r for m in manifests for r in audit.manifest_receipts(m)]
+        assert {
+            (r["key"], r["reason"], r["relation"], r["column"], r["offset"])
+            for r in receipts
+            if r.get("kind") == "unsupported"
+        } == expected
+
+        def unsupported(text, fmt):
+            if fmt == "jsonl":
+                blocks = [json.loads(line) for line in text.splitlines()]
+                production = [
+                    (b["receipt"]["cache_key"], b["receipt"]["production"])
+                    for b in blocks
+                    if b["type"] == "certificate" and "production" in b["receipt"]
+                ]
+            else:
+                production = [
+                    (json.loads(row["cache_key"]), json.loads(row["production"]))
+                    for row in csv.DictReader(io.StringIO(text))
+                    if row["type"] == '"certificate"' and row["production"]
+                ]
+            return {
+                (key, p["reason"], p["relation"], p["column"], p["offset"])
+                for key, p in production
+                if p["kind"] == "unsupported"
+            }
+
+        for fmt in ("jsonl", "csv"):
+            out = io.StringIO()
+            exported = audit.export_certificates(receipts, out, format=fmt)
+            assert exported["records"] == len(receipts)
+            verified = audit.verify_certificates(
+                io.StringIO(out.getvalue()), format=fmt
+            )
+            assert verified["head"] == exported["head"]
+            assert unsupported(out.getvalue(), fmt) == expected
+            for since, selected in ((t2, expected), (t2 + 1, set())):
+                out = io.StringIO()
+                exported = audit.export_certificates(
+                    receipts, out, since=f"lsn:{lsn_text(since)}", format=fmt
+                )
+                verified = audit.verify_certificates(
+                    io.StringIO(out.getvalue()), format=fmt
+                )
+                assert verified["head"] == exported["head"]
+                assert unsupported(out.getvalue(), fmt) == selected
+            # The retained history (commit receipts of the refusing
+            # generation and its neighbours) exports and verifies too.
+            history = s["authority"].view()[0]["history"]
+            out = io.StringIO()
+            exported = audit.export_certificates(history, out, format=fmt)
+            assert exported["records"] == len(history)
+            verified = audit.verify_certificates(
+                io.StringIO(out.getvalue()), format=fmt
+            )
+            assert verified["head"] == exported["head"]
+
+
 def _refused_at(s):
-    """Commit offsets of the retained generations that refused an output."""
-    return [h["offset"] for h in s["authority"].view()[0]["history"] if "refusals" in h]
+    """The distinct offsets at which the current generation's outputs were
+    refused (callers bracket them with ``_wal_lsn`` taken around the
+    refusing statement, an anchor independent of the producer)."""
+    return sorted({cause[3] for cause in s["authority"].incident()["refused_outputs"]})
+
+
+def _wal_lsn(conn):
+    return parse_postgres_lsn(
+        conn.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
+    )
 
 
 def _never_sixty(s, generation):
@@ -2278,11 +2466,14 @@ def test_production_native_null_in_an_unread_numeric_column_keeps_the_binding():
         assert all(o["valid"] for o in manifest["outputs"].values())
         assert _nan_read(s, "tenant-1").value == {(): Decimal(8)}
         # The column it reads is still guarded.
+        before = _wal_lsn(conn)
         conn.execute(f"UPDATE {items} SET amount = 'NaN' WHERE id = 4")
+        after = _wal_lsn(conn)
         catch_up(s)
         result = _nan_read(s, "tenant-1")
         assert result.reason == "output_invalidated"
         [refused_at] = _refused_at(s)
+        assert before < refused_at <= after
         assert result.detail == {
             "reason": "source_numeric_nonfinite",
             "relation": relation,
@@ -2413,7 +2604,9 @@ def test_production_native_update_of_a_row_holding_null_is_refused_by_name():
         conn.execute(f"INSERT INTO {items} VALUES (3, 1, NULL), (4, 1, 5)")
         catch_up(s)
         assert_oracle(s)
+        before = _wal_lsn(conn)
         conn.execute(f"UPDATE {items} SET amount = 7 WHERE id = 3")
+        after = _wal_lsn(conn)
         catch_up(s)
         conn.execute(f"INSERT INTO {items} VALUES (8, 2, 1)")
         catch_up(s)
@@ -2421,6 +2614,7 @@ def test_production_native_update_of_a_row_holding_null_is_refused_by_name():
         assert (result.hit, result.reason) == (False, "output_invalidated")
         reason = result.detail["reason"]
         [refused_at] = _refused_at(s)
+        assert before < refused_at <= after
         assert result.detail == {"reason": reason, "offset": refused_at}
         assert reason in ("context_column_changed", "schema_evolution")
         assert reason in OLD_IMAGE_NULL_WARNING
@@ -2682,6 +2876,325 @@ def sql_explain(query):
     from psycopg import sql
 
     return sql.SQL("EXPLAIN ") + query
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT flag, COUNT(*) FROM {items} GROUP BY flag",
+        # The preflight sample row (id=0, flag=false) fails these predicates,
+        # so only the declared column types can refuse the boolean key.
+        "SELECT flag, COUNT(*) FROM {items} WHERE flag = true GROUP BY flag",
+        "SELECT flag, COUNT(*) FROM {items} WHERE id > 0 GROUP BY flag",
+        "SELECT COUNT(DISTINCT flag) FROM {items} WHERE id > 0",
+    ],
+)
+def test_production_native_unsupported_shape_refused_before_slot_creation(query):
+    def prepare(conn, schema):
+        conn.execute(f'ALTER TABLE "{schema}".items ADD COLUMN flag BOOLEAN')
+        conn.execute(f'UPDATE "{schema}".items SET flag = (id = 1)')
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        parsed = parse_sql(
+            query.format(items=s["schema"] + ".items"),
+            dialect="postgres",
+        )
+        assert parsed.is_supported and parsed.shape is not None
+        catalog = RuntimeCatalog(
+            [Binding("flags", parsed.shape, ReadContext({}, source_id="pg"))]
+        )
+        slot = "smplp_pre_" + uuid.uuid4().hex[:12]
+        namespace = "production-" + slot
+        source = PostgresSource(s["dsn"], slot, catalog.relations)
+        incarnation, schema_hash = source.inspect()
+        identity = Identity(
+            "pg",
+            incarnation,
+            slot,
+            catalog.fingerprint,
+            schema_hash,
+            "native-grants-v1",
+            binary_fingerprint(),
+        )
+        authority = source.authority(namespace)
+        try:
+            lease = authority.acquire(identity, "preflight-owner", 300_000)
+            publisher = Publisher(
+                authority, identity, lease, RedisMirror(s["client"], namespace)
+            )
+            with pytest.raises(
+                ProductionError, match="query_source_type_or_column_mismatch"
+            ):
+                PostgresWorker(source, catalog, publisher).bootstrap()
+            assert authority.view()[0]["manifest"] is None
+            assert (
+                s["conn"]
+                .execute(
+                    "SELECT count(*) FROM pg_replication_slots WHERE slot_name=%s",
+                    (slot,),
+                )
+                .fetchone()[0]
+                == 0
+            )
+        finally:
+            authority.close()
+            source.close()
+            with __import__("psycopg").connect(s["dsn"], autocommit=True) as cleanup:
+                cleanup.execute(
+                    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name=%s",
+                    (slot,),
+                )
+                cleanup.execute(
+                    "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
+                )
+
+
+def test_production_native_c_collation_utf8_order_and_grouping_match_postgres():
+    from smplcache import AggregateCache, TopKCache
+
+    values = [
+        "",
+        " ",
+        "abc",
+        "abc ",
+        "abc  ",
+        "Abc",
+        "café",
+        "cafe",
+        "café",
+        "é",
+        "z",
+        "￿",
+        "\U0001f600",
+        "日本",
+    ]
+
+    def prepare(conn, schema):
+        conn.execute(
+            f'CREATE TABLE "{schema}".words (id INTEGER PRIMARY KEY, txt TEXT COLLATE "C")'
+        )
+        for index, value in enumerate(values + values[:5]):
+            conn.execute(
+                f'INSERT INTO "{schema}".words VALUES (%s, %s)', (index, value)
+            )
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        conn, schema = s["conn"], s["schema"]
+        assert conn.execute("SHOW server_encoding").fetchone()[0] == "UTF8"
+        rows = [
+            {"id": i, "txt": t}
+            for i, t in conn.execute(
+                f'SELECT id, txt FROM "{schema}".words ORDER BY id'
+            ).fetchall()
+        ]
+        for direction in ("ASC", "DESC"):
+            native_order = [
+                r[0]
+                for r in conn.execute(
+                    f'SELECT id FROM "{schema}".words ORDER BY txt COLLATE "C" {direction}, id ASC'
+                ).fetchall()
+            ]
+            parsed = parse_sql(
+                f"SELECT id, txt FROM {schema}.words ORDER BY txt {direction}, id ASC LIMIT {len(rows)}",
+                dialect="postgres",
+                unique_key=("id",),
+                text_profile="postgres_c",
+            )
+            assert parsed.is_supported, parsed.reason
+            cache = TopKCache.from_rows(parsed.shape, rows)
+            assert [cache.values[i][0] for i in sorted(cache.values)] == native_order
+        grouped = dict(
+            conn.execute(
+                f'SELECT txt, count(*) FROM "{schema}".words GROUP BY txt'
+            ).fetchall()
+        )
+        parsed = parse_sql(
+            f"SELECT txt, COUNT(*) FROM {schema}.words GROUP BY txt",
+            dialect="postgres",
+            text_profile="postgres_c",
+        )
+        assert parsed.is_supported, parsed.reason
+        assert dict(AggregateCache.from_rows(parsed.shape, rows).values) == grouped
+        assert grouped["abc"] == 2 and grouped["abc "] == 2 and grouped["café"] == 1
+        distinct = parse_sql(
+            f"SELECT COUNT(DISTINCT txt) FROM {schema}.words",
+            dialect="postgres",
+            text_profile="postgres_c",
+        )
+        assert AggregateCache.from_rows(distinct.shape, rows).values == {
+            (): conn.execute(
+                f'SELECT count(DISTINCT txt) FROM "{schema}".words'
+            ).fetchone()[0]
+        }
+
+
+def test_production_native_cli_binds_c_collation_text_end_to_end():
+    """The CLI path (config -> prepare -> worker) serves "C" text bindings."""
+    from smplcache import production_cli
+
+    values = ["café", "cafe", "café", "abc", "abc ", "abc  ", "", "é", "日本"]
+
+    def prepare(conn, schema):
+        conn.execute(
+            f'CREATE TABLE "{schema}".words (id INTEGER PRIMARY KEY, txt TEXT COLLATE "C")'
+        )
+        conn.execute(f'ALTER TABLE "{schema}".words REPLICA IDENTITY FULL')
+        for index, value in enumerate(values):
+            conn.execute(
+                f'INSERT INTO "{schema}".words VALUES (%s, %s)', (index, value)
+            )
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        conn, schema = s["conn"], s["schema"]
+        slot = "smplp_cli_" + uuid.uuid4().hex[:12]
+        namespace = "production-" + slot
+        config = {
+            "namespace": namespace,
+            "source_id": "pg",
+            "slot": slot,
+            "policy_version": "native-grants-v1",
+            "postgres_dsn_env": "SMPL_TEST_PG_DSN",
+            "redis_url_env": "SMPL_TEST_REDIS_URL",
+            "redis_cluster": False,
+            "limits": {},
+            "bindings": [
+                {
+                    "key": "distinct",
+                    "sql": f"SELECT COUNT(DISTINCT txt) FROM {schema}.words",
+                    "context": {},
+                },
+                {
+                    "key": "grouped",
+                    "sql": f"SELECT txt, COUNT(*) FROM {schema}.words GROUP BY txt",
+                    "context": {},
+                },
+            ],
+        }
+        source, catalog, identity, authority, mirror = production_cli.prepare(config)
+        try:
+            # Only the binding that keys text values needs the "C" profile;
+            # the grouped one keeps the shape (and fingerprint) it always had.
+            assert [b.shape.distinct_text_profile for b in catalog.bindings] == [
+                "postgres_c",
+                None,
+            ]
+            lease = authority.acquire(identity, "cli-owner", 300_000)
+            worker = PostgresWorker(
+                source, catalog, Publisher(authority, identity, lease, mirror)
+            )
+            worker.bootstrap()
+            context = catalog.bindings[0].context.digest
+            reader = Reader(
+                authority,
+                identity,
+                TokenAuthority(b"native-test-key-only" * 2, namespace),
+                mirror,
+                source.authorizer(
+                    identity, {s["subject"]: frozenset({context})}, authority
+                ),
+            )
+
+            def check():
+                token = reader.tokens.issue(
+                    identity,
+                    subject=s["subject"],
+                    context=context,
+                    policy_epoch=authority.view()[0]["policy_epoch"],
+                )
+                distinct = reader.read("distinct", token)
+                assert distinct.hit, distinct.reason
+                assert distinct.value == {
+                    (): conn.execute(
+                        f'SELECT count(DISTINCT txt) FROM "{schema}".words'
+                    ).fetchone()[0]
+                }
+                grouped = reader.read("grouped", token)
+                assert grouped.hit, grouped.reason
+                assert dict(grouped.value) == dict(
+                    conn.execute(
+                        f'SELECT txt, count(*) FROM "{schema}".words GROUP BY txt'
+                    ).fetchall()
+                )
+                return grouped.value
+
+            before = check()
+            assert before["café"] == 2 and before["abc"] == 1 and before["abc "] == 1
+            conn.execute(
+                f"INSERT INTO \"{schema}\".words VALUES (100, 'abc '), (101, 'café')"
+            )
+            conn.execute(f"UPDATE \"{schema}\".words SET txt = 'abc  ' WHERE id = 3")
+            conn.execute(f'DELETE FROM "{schema}".words WHERE id = 1')
+            deadline = time.monotonic() + 30
+            while worker.poll():
+                assert time.monotonic() < deadline
+            after = check()
+            assert after["café"] == 3 and after["abc "] == 2 and after["abc  "] == 2
+            assert "abc" not in after and "cafe" not in after
+        finally:
+            authority.close()
+            source.close()
+            mirror.client.delete(mirror.prefix + "current")
+            mirror.client.close()
+            with __import__("psycopg").connect(s["dsn"], autocommit=True) as cleanup:
+                cleanup.execute(
+                    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name=%s",
+                    (slot,),
+                )
+                cleanup.execute(
+                    "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
+                )
+
+
+def test_production_native_cli_identity_matches_bindings_bound_without_a_profile():
+    """The CLI worker must be able to take over a namespace bound elsewhere.
+
+    The worker container is started on a namespace this process bootstrapped
+    from the same SQL through ``parse_sql``; a different catalog fingerprint is
+    ``identity_mismatch_requires_new_namespace``.
+    """
+    from smplcache import production_cli
+
+    with native() as s:
+        config = {
+            "namespace": s["namespace"],
+            "source_id": "pg",
+            "slot": s["slot"],
+            "policy_version": "native-grants-v1",
+            "postgres_dsn_env": "SMPL_TEST_PG_DSN",
+            "redis_url_env": "SMPL_TEST_REDIS_URL",
+            "redis_cluster": False,
+            "bindings": [
+                {
+                    "key": f"tenant-{tenant}",
+                    "sql": f"SELECT SUM(amount) FROM {s['schema']}.items WHERE tenant_id = current_setting('app.tenant_id')::int",
+                    "context": {"app.tenant_id": tenant},
+                }
+                for tenant in (1, 2)
+            ],
+            "limits": {},
+        }
+        source, catalog, identity, authority, mirror = production_cli.prepare(config)
+        try:
+            assert catalog.fingerprint == s["catalog"].fingerprint
+            assert identity == s["identity"]
+            # The takeover the container performs: same namespace, new owner.
+            s["authority"].release(s["publisher"].lease)
+            lease = authority.acquire(identity, "cli-owner", 300_000)
+            worker = PostgresWorker(
+                source, catalog, Publisher(authority, identity, lease, mirror)
+            )
+            worker.recover()
+            s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+51')
+            deadline = time.monotonic() + 30
+            while authority.view()[0]["manifest"]["outputs"]["tenant-1"]["value"] != {
+                (): Decimal(61)
+            }:
+                worker.poll()
+                assert time.monotonic() < deadline
+        finally:
+            authority.close()
+            source.close()
+            mirror.client.close()
 
 
 def _slot_exists(stack):

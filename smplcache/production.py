@@ -49,8 +49,24 @@ def require(condition: Any, reason: str) -> None:
         raise ProductionError(reason)
 
 
+MAX_TRANSACTION_ID = 256
+# The receipt of one committed generation, as ``Authority.publish`` returns it
+# and keeps it in ``history``. The audit export validates exactly these fields.
+COMMIT_RECEIPT_FIELDS = (
+    "generation",
+    "offset",
+    "transaction_id",
+    "payload_hash",
+    "digest",
+)
+
+
+def valid_transaction_id(value: Any) -> bool:
+    return type(value) is str and 0 < len(value) <= MAX_TRANSACTION_ID
+
+
 # An output refusal: ``reason`` and ``offset`` (the commit offset of the
-# generation that refused the output, as in that generation's receipts), and
+# transaction that refused the output, as in its refused-binding receipt), and
 # ``relation`` and ``column`` when the refusal names them.
 REFUSAL_FIELDS = frozenset({"reason", "relation", "column", "offset"})
 REFUSAL_REQUIRED = frozenset({"reason", "offset"})
@@ -1112,10 +1128,7 @@ class Authority:
             type(expected_generation) is int and expected_generation >= 0,
             "invalid_generation",
         )
-        require(
-            type(transaction_id) is str and 0 < len(transaction_id) <= 256,
-            "invalid_transaction_identity",
-        )
+        require(valid_transaction_id(transaction_id), "invalid_transaction_identity")
         require(
             type(payload_hash) is str
             and bool(re.fullmatch(r"[a-f0-9]{64}", payload_hash)),
@@ -1237,16 +1250,10 @@ class Authority:
                 "payload_hash": payload_hash,
                 "digest": manifest["digest"],
             }
-            # The retained history names the generation in which an output
-            # was first refused, and why. Absent when nothing was.
-            earlier = {} if bootstrap or current is None else current["outputs"]
-            refused = _refusal_counts(
-                output
-                for key, output in candidate["outputs"].items()
-                if "refusal" not in earlier.get(key, {})
-            )
-            if refused:
-                receipt["refusals"] = refused
+            # Commit receipts keep exactly COMMIT_RECEIPT_FIELDS: the audit
+            # exporter accepts nothing else. A refusal is durable in the
+            # manifest (output["refusal"], with the refusing transaction's
+            # offset) and counted by incident()["refused_outputs"].
             doc.update(
                 generation=generation,
                 manifest=manifest,

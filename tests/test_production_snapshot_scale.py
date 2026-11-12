@@ -612,15 +612,17 @@ def test_an_unarmed_numeric_guard_refuses_every_apply_by_name(tmp_path):
 
 def test_refusal_cause_survives_later_generations_history_and_incident(tmp_path):
     """PR #61 review: the refusal receipt lives in one generation only. The
-    cause is also kept with the output, in the history entry of the
-    generation that refused it, in ``incident()`` and in the reader's result."""
+    cause is also kept with the output (with the refusing transaction's
+    offset), in ``incident()`` and in the reader's result. Commit receipts
+    and history entries keep exactly the audited commit fields (#57)."""
     cat, p = _unproven_catalog(tmp_path)
     assert p.authority.incident()["refused_outputs"] == []
     receipt = cat.apply(
         p, {"xid": 1, "change": [wal("items", [2, 1, None])]}, 20, 10, lambda _: None
     )
     cause = ["source_numeric_null_ambiguous", "public.items", "amount", 20, 1]
-    assert receipt["refusals"] == [cause]
+    assert set(receipt) == {"duplicate", *production.COMMIT_RECEIPT_FIELDS}
+    assert p.authority.incident()["refused_outputs"] == [cause]
     for xid, offset in ((2, 30), (3, 40)):
         later = cat.apply(
             p,
@@ -629,7 +631,7 @@ def test_refusal_cause_survives_later_generations_history_and_incident(tmp_path)
             offset - 10,
             lambda _: None,
         )
-        assert "refusals" not in later
+        assert set(later) == {"duplicate", *production.COMMIT_RECEIPT_FIELDS}
     cat.advance_idle(p, 50, 40, lambda _: None)
     doc = p.authority.view()[0]
     assert doc["manifest"]["receipts"] == [
@@ -637,13 +639,8 @@ def test_refusal_cause_survives_later_generations_history_and_incident(tmp_path)
     ]
     assert doc["manifest"]["outputs"]["a"]["refusal"] == at(20, REFUSAL)
     assert "refusal" not in doc["manifest"]["outputs"]["b"]
-    assert [h.get("refusals") for h in doc["history"]] == [
-        None,
-        [cause],
-        None,
-        None,
-        None,
-    ]
+    assert [h["offset"] for h in doc["history"]] == [10, 20, 30, 40, 50]
+    assert all(set(h) == set(production.COMMIT_RECEIPT_FIELDS) for h in doc["history"])
     assert p.authority.incident()["refused_outputs"] == [cause]
 
     tokens = production.TokenAuthority(b"unit-test-key-only" * 2, "scale")
@@ -661,7 +658,40 @@ def test_refusal_cause_survives_later_generations_history_and_incident(tmp_path)
     assert served.hit and served.detail is None
 
 
-def test_bootstrap_refusal_is_in_its_receipt_and_history(tmp_path):
+def test_refused_generation_receipts_pass_the_audit_exporter(tmp_path):
+    """#57 audits commit receipts by their exact fields. The publish result,
+    every retained history entry and the manifest's refused-binding receipt
+    of a generation that refused an output all export and verify."""
+    import io
+
+    from smplcache import audit
+
+    cat, p = _unproven_catalog(tmp_path)
+    published = cat.apply(
+        p, {"xid": 1, "change": [wal("items", [2, 1, None])]}, 20, 10, lambda _: None
+    )
+    doc = p.authority.view()[0]
+    unsupported = list(audit.manifest_receipts(doc["manifest"]))
+    assert {
+        "key": "a",
+        "kind": "unsupported",
+        "reason": "source_numeric_null_ambiguous",
+        "relation": "public.items",
+        "column": "amount",
+        "offset": 20,
+    } in [
+        {k: r.get(k) for k in ("key", "kind", "reason", "relation", "column", "offset")}
+        for r in unsupported
+    ]
+    for receipts in (unsupported, doc["history"], [published]):
+        out = io.StringIO()
+        exported = audit.export_certificates(receipts, out)
+        assert exported["records"] == len(receipts)
+        verified = audit.verify_certificates(io.StringIO(out.getvalue()))
+        assert verified["head"] == exported["head"]
+
+
+def test_bootstrap_refusal_is_in_the_manifest_and_incident(tmp_path):
     cat, p, _ = two_relation_catalog(tmp_path)
     receipt = cat.bootstrap(
         p,
@@ -671,8 +701,10 @@ def test_bootstrap_refusal_is_in_its_receipt_and_history(tmp_path):
         poisoned={"public.items": "amount"},
     )
     cause = ["source_numeric_nonfinite", "public.items", "amount", 10, 1]
-    assert receipt["refusals"] == [cause]
-    assert p.authority.view()[0]["history"][-1]["refusals"] == [cause]
+    doc = p.authority.view()[0]
+    assert set(receipt) == {"duplicate", *production.COMMIT_RECEIPT_FIELDS}
+    assert set(doc["history"][-1]) == set(production.COMMIT_RECEIPT_FIELDS)
+    assert doc["manifest"]["outputs"]["a"]["refusal"]["offset"] == 10
     assert p.authority.incident()["refused_outputs"] == [cause]
 
 
@@ -787,7 +819,7 @@ def test_runtime_invalidation_reason_is_kept_with_the_output(tmp_path):
     change = wal("items", [1, 1, 5], [1, 1])
     change["oldkeys"]["keynames"] = ["id", "tenant_id"]
     change["oldkeys"]["keytypes"] = ["integer", "integer"]
-    receipt = cat.apply(
+    cat.apply(
         p,
         {"xid": 1, "change": [wal("items", [2, 1, 4]), change]},
         20,
@@ -795,7 +827,7 @@ def test_runtime_invalidation_reason_is_kept_with_the_output(tmp_path):
         lambda _: None,
     )
     cause = ["context_column_changed", None, None, 20, 1]
-    assert receipt["refusals"] == [cause]
+    assert p.authority.incident()["refused_outputs"] == [cause]
     cat.apply(
         p, {"xid": 2, "change": [wal("other", [1, 1, 2])]}, 30, 20, lambda _: None
     )
@@ -997,7 +1029,7 @@ def test_a_wal_null_in_an_oldvalues_old_image_refuses_the_binding(
         for field in ("columnnames", "columntypes", "columnvalues"):
             del change[field]
     assert "oldkeys" not in change
-    receipt = cat.apply(p, {"xid": 1, "change": [change]}, 20, 10, lambda _: None)
+    cat.apply(p, {"xid": 1, "change": [change]}, 20, 10, lambda _: None)
     manifest = p.authority.view()[0]["manifest"]
     assert manifest["outputs"]["a"]["refusal"] == {
         "reason": reason,
@@ -1006,7 +1038,9 @@ def test_a_wal_null_in_an_oldvalues_old_image_refuses_the_binding(
         "offset": 20,
     }
     assert manifest["outputs"]["b"]["valid"] is True
-    assert receipt["refusals"] == [[reason, "public.items", "amount", 20, 1]]
+    assert p.authority.incident()["refused_outputs"] == [
+        [reason, "public.items", "amount", 20, 1]
+    ]
 
 
 def test_a_finite_oldvalues_old_image_is_applied(tmp_path):
@@ -1166,7 +1200,7 @@ def test_coalesced_refusals_match_per_transaction_publication(tmp_path, first):
         single_cat.apply(single, payload, offset, previous, lambda _: None)
         previous = offset
     batched_cat, batched = _guarded_pair(tmp_path / "batched")
-    receipt = batched_cat.apply_many(batched, txs, 10, lambda _: None)
+    batched_cat.apply_many(batched, txs, 10, lambda _: None)
     single_doc = single.authority.view()[0]
     batched_doc = batched.authority.view()[0]
     assert batched_doc["manifest"]["outputs"] == single_doc["manifest"]["outputs"]
@@ -1175,10 +1209,10 @@ def test_coalesced_refusals_match_per_transaction_publication(tmp_path, first):
     assert refusal["offset"] == (30 if "columnnames" in first["change"][0] else 20)
     if "columnnames" in first["change"][0]:
         assert batched_doc["manifest"]["outputs"]["b"]["value"] == {(): Decimal(6)}
-    # The generation's history entry names it at that offset too.
+    # incident() names it at that offset too.
     assert [
         refusal["reason"],
         refusal.get("relation"),
         refusal.get("column"),
         refusal["offset"],
-    ] in [cause[:4] for cause in receipt["refusals"]]
+    ] in [cause[:4] for cause in batched.authority.incident()["refused_outputs"]]

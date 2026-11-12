@@ -225,13 +225,15 @@ receipt `{key, kind: "unsupported", reason, relation, column, offset}`, where
 `offset`) of the transaction that refused it: the generation's own offset
 with `"max_coalesce": 1`, and the refusing transaction's within a coalesced
 generation, so that coalescing never changes a refused output. The receipt
-thus has its own source clock. A refused output
+thus has its own source clock: `audit.manifest_receipts` keeps it, and an
+export with `--since lsn:...` selects it by that offset. A refused output
 keeps its cause (`reason`, `offset`, and the `relation` and `column` for a
 numeric refusal) in every later generation until a new snapshot replaces it.
-The history entry of the generation that first refused it lists it under
-`refusals` as `[reason, relation, column, offset, outputs]`, `incident()`
-counts the current ones the same way under `refused_outputs`, and `Reader`/`BoundedReader` return it as
-`ReadResult.detail` with `output_invalidated`. A refused binding is recovered
+Commit receipts and history entries keep exactly the audited commit fields
+(`generation`, `offset`, `transaction_id`, `payload_hash`, `digest`);
+`incident()` counts the current refused outputs under `refused_outputs` as
+`[reason, relation, column, offset, outputs]`, and `Reader`/`BoundedReader`
+return the cause as `ReadResult.detail` with `output_invalidated`. A refused binding is recovered
 by a new snapshot: see the recovery procedure below. Relation names
 must be explicitly schema-qualified. The existing SQL/operator refusal
 boundaries still apply. Context parameters are bound before any cache seed.
@@ -357,7 +359,11 @@ python -m smplcache.production_cli incident --config /etc/smplcache.json
 ```
 
 `check` inspects identity and initializes the control table/origin; it is not a
-read-only database command. It also reports the numeric classification and
+read-only database command. Every command first runs the schema preflight on the
+bound catalog: a binding is kept in its plain shape unless only its `postgres_c`
+text-profile shape passes, and when neither passes the command refuses with the
+plain shape's reason (for example `query_source_type_or_column_mismatch` for
+`GROUP BY` on a boolean) and prints no identity. It also reports the numeric classification and
 warnings described above. Bootstrap runs with a fresh slot: it creates the
 configured slot and refuses (`origin_required`) if it already exists. `run` restores
 that namespace and consumes new commits. Run exactly one active worker per

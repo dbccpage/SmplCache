@@ -341,3 +341,86 @@ def test_commit_receipt_fields_are_the_production_ones(tmp_path):
     assert set(receipt) == {"duplicate", *production.COMMIT_RECEIPT_FIELDS}
     assert production.valid_transaction_id("x" * 256)
     assert normalize_receipt({**COMMIT, "transaction_id": "x" * 256})
+
+
+# Refused bindings: exactly the two reasons the runtime writes -----------------
+
+UNSUPPORTED_REASONS = ["source_numeric_nonfinite", "source_numeric_null_ambiguous"]
+
+
+@pytest.mark.parametrize("reason", UNSUPPORTED_REASONS)
+@pytest.mark.parametrize("format", ["jsonl", "csv"])
+def test_each_refused_binding_reason_exports_and_verifies(reason, format):
+    receipt = {**UNSUPPORTED, "reason": reason}
+    normalized = normalize_receipt(receipt)
+    assert normalized == normalize_receipt(normalized)
+    assert normalized["cache_key"] == "tenant-1"
+    assert normalized["production"] == {
+        "kind": "unsupported",
+        "reason": reason,
+        "relation": "public.items",
+        "column": "amount",
+    }
+    out = io.StringIO()
+    stream = [{"reason": "aligned_snapshot", "offset": 5}, receipt, COMMIT]
+    summary = export_certificates(stream, out, format=format)
+    verified = verify_certificates(
+        io.StringIO(out.getvalue()), format=format, expected_head=summary["head"]
+    )
+    assert verified["records"] == summary["records"] == 3
+    assert reason in out.getvalue()
+    # The reason is hashed: swapping one admitted reason for the other breaks it.
+    other = next(r for r in UNSUPPORTED_REASONS if r != reason)
+    with pytest.raises(AuditError, match="audit_hash_mismatch"):
+        verify_certificates(
+            io.StringIO(out.getvalue().replace(reason, other)), format=format
+        )
+
+
+def test_both_formats_agree_on_the_head_of_refused_binding_receipts():
+    stream = [{**UNSUPPORTED, "reason": r} for r in UNSUPPORTED_REASONS]
+    heads = set()
+    for format in ("jsonl", "csv"):
+        out = io.StringIO()
+        heads.add(export_certificates(stream, out, format=format)["head"])
+    assert len(heads) == 1
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "source_numeric_null",
+        "source_numeric_null_ambiguous ",
+        "SOURCE_NUMERIC_NULL_AMBIGUOUS",
+        "aligned_snapshot",
+        "value_change",
+        "",
+    ],
+)
+def test_no_other_refused_binding_reason_is_admitted(reason):
+    for receipt in (
+        {**UNSUPPORTED, "reason": reason},
+        {"production": {**UNSUPPORTED, "reason": reason}},
+    ):
+        receipt.get("production", {}).pop("key", None)
+        with pytest.raises(AuditError, match="audit_production_reason_unknown"):
+            normalize_receipt(receipt)
+
+
+@pytest.mark.parametrize("reason", UNSUPPORTED_REASONS)
+def test_refused_binding_reasons_stay_strict_on_every_other_field(reason):
+    receipt = {**UNSUPPORTED, "reason": reason}
+    for change in (
+        {"relation": "public.items;drop"},
+        {"column": "Amount"},
+        {"column": 5},
+        {"kind": "commit"},
+        {"key": ""},
+        {"offset": 1},
+        {"extra": 1},
+    ):
+        with pytest.raises(AuditError):
+            normalize_receipt({**receipt, **change})
+    for snapshot in ({"reason": reason, "offset": 5},):
+        with pytest.raises(AuditError, match="audit_production_reason_unknown"):
+            normalize_receipt(snapshot)

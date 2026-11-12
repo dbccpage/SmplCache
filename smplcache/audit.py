@@ -59,7 +59,9 @@ _PRODUCTION_SNAPSHOT_REASONS = {
 }
 _PRODUCTION_COMMIT_FIELDS = set(COMMIT_RECEIPT_FIELDS)
 # A binding the runtime refused by name (no decision was certified for it).
-_PRODUCTION_UNSUPPORTED_REASONS = frozenset({"source_numeric_nonfinite"})
+_PRODUCTION_UNSUPPORTED_REASONS = frozenset(
+    {"source_numeric_nonfinite", "source_numeric_null_ambiguous"}
+)
 _PRODUCTION_UNSUPPORTED_FIELDS = {"reason", "relation", "column"}
 _COLUMN = re.compile(r"[a-z_][a-z0-9_]*\Z")
 _RELATION = re.compile(r"[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?\Z")

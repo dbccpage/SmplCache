@@ -25,6 +25,7 @@ from smplcache.smplcache import (
     FloatNotExact,
     Predicate,
     QueryShape,
+    SourceTypeRefused,
     WriteEvent,
     _ambiguous_relation,
     _checked_group_atom,
@@ -1763,7 +1764,9 @@ def _comparable_extremum_val(raw_val: Any) -> Decimal | str | int:
         except InvalidOperation:
             pass
         return raw_val
-    raise TypeError(f"Unsupported extremum value type: {type(raw_val).__name__}")
+    raise SourceTypeRefused(
+        f"Unsupported extremum value type: {type(raw_val).__name__}"
+    )
 
 
 @dataclass

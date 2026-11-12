@@ -29,9 +29,8 @@ def exact_value_key(value: Any, text_profile: str | None = None) -> tuple[str, A
         return ("text", value)
     if isinstance(value, float):
         # A binary float is not an exact key; refuse it as a named outcome.
-        raise FloatNotExact(
-            "Float stateful key evidence is not exact (float_not_exact)"
-        )
+        # The message is the reason code: top-k and set handlers report it.
+        raise FloatNotExact("float_not_exact")
     raise SourceTypeRefused(
         "stateful_value_type_or_collation_unverified",
         reason="stateful_value_type_or_collation_unverified",

@@ -186,10 +186,8 @@ def encode(value: Any, limits: Limits = Limits()) -> str:
             # Exact: float.hex() is a lossless, canonical spelling of the
             # binary value (sign of zero included); no float arithmetic.
             # Non-finite values are never valid keys (JSON has no NaN/inf).
-            require(
-                type(item.value) is float and math.isfinite(item.value),
-                "nonfinite_float_key",
-            )
+            require(type(item.value) is float, "invalid_float_key")
+            require(math.isfinite(item.value), "nonfinite_float_key")
             return ["float_key", item.value.hex()]
         if isinstance(item, (tuple, list)):
             return [

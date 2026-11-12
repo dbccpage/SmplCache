@@ -862,7 +862,7 @@ InvalidateCallback = Callable[[], Any]
 
 def _checkpoint_uncacheable_reason(cache_state: Mapping[str, Any]) -> str | None:
     reason = cache_state.get("uncacheable_reason")
-    if reason is not None and type(reason) is not str:
+    if reason is not None and (type(reason) is not str or not reason):
         raise ValueError("checkpoint uncacheable reason invalid")
     return reason
 

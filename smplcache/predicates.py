@@ -77,7 +77,7 @@ def scalar(value: Any) -> Any:
         return value
     if isinstance(value, Decimal) and value.is_finite():
         return value
-    raise TypeError(
+    raise SourceTypeRefused(
         "Only finite Decimal/integer, boolean, text or NULL predicate evidence is supported"
     )
 
@@ -89,8 +89,9 @@ def compare(left: Any, op: str, right: Any) -> Truth:
         return None
     numeric = lambda x: type(x) is int or isinstance(x, Decimal)
     if not ((numeric(left) and numeric(right)) or type(left) is type(right)):
-        raise TypeError(
-            "Incompatible predicate types; implicit SQL coercion is not admitted"
+        raise SourceTypeRefused(
+            "Incompatible predicate types; implicit SQL coercion is not admitted",
+            reason="incompatible_source_types",
         )
     if op in ("=", "=="):
         return bool(left == right)

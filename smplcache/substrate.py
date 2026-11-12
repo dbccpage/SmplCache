@@ -316,13 +316,16 @@ class ColdRebuildSubstrate:
         return {names[str(r[0])] for r in rows if str(r[0]) in names}
 
     def _declares_real_affinity(self, rel: str, column: str) -> bool:
-        """Whether SQLite gives the column REAL affinity (REAL, FLOAT, DOUBLE)."""
+        """Whether SQLite gives the column REAL affinity.
+
+        SQLite's rules apply in order: a declared type containing INT is
+        INTEGER; CHAR, CLOB or TEXT is TEXT; BLOB (or no type) is BLOB; only
+        then REAL, FLOA or DOUB make it REAL.
+        """
         if self.backend != "sqlite":
             return False
         rel = normalize_relation(rel)
         column = column.lower()
-        if column in self._table_decimal_cols.get(rel, set()):
-            return False
         try:
             info = self.conn.execute(
                 f"PRAGMA table_info({_quote_ident(rel)})"
@@ -332,29 +335,18 @@ class ColdRebuildSubstrate:
         for row in info:
             if str(row[1]).lower() == column:
                 declared = str(row[2]).upper()
+                if any(t in declared for t in ("INT", "CHAR", "CLOB", "TEXT", "BLOB")):
+                    return False
                 return any(t in declared for t in ("REAL", "FLOA", "DOUB"))
         return False
 
-    def _has_stored_value(self, rel: str, column: str) -> bool:
-        try:
-            return (
-                self.conn.execute(
-                    f"SELECT 1 FROM {_quote_ident(normalize_relation(rel))} "
-                    f"WHERE {_quote_ident(column.lower())} IS NOT NULL LIMIT 1"
-                ).fetchone()
-                is not None
-            )
-        except Exception:
-            return True
-
     def _require_exact_aggregate(self, rel: str, column: str) -> None:
         kinds = self._observed_kinds(rel, column)
-        if self._declares_real_affinity(rel, column) and not self._has_stored_value(
-            rel, column
-        ):
-            # An all-NULL REAL column: SUM sees no float to refuse, but any
-            # value stored there is a binary float, so no exact sum is
-            # certified over it. (A non-NULL REAL value is refused by the sum.)
+        if self._declares_real_affinity(rel, column):
+            # REAL affinity stores every numeric value as a binary float, so a
+            # REAL column is never a verified decimal column: no exact sum is
+            # certified over it, whatever it holds now (all NULL, no rows under
+            # the shape's predicate, or values the adapter wrote as Decimal).
             raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
         if "float" in kinds:
             raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
@@ -1572,7 +1564,16 @@ class ColdRebuildSubstrate:
                 raise
             result = None
         if refused:
-            pool.refuse_shapes(sorted(refused), next(iter(refused.values())))
+            first = next(iter(refused.values()))
+            if isinstance(first, FloatNotExact):
+                # Name the refused shapes, as the pool's own float refusal does.
+                floats = sorted(
+                    n for n, e in refused.items() if isinstance(e, FloatNotExact)
+                )
+                first = FloatNotExact(
+                    f"Float evidence is not exact for {floats} (float_not_exact)"
+                )
+            pool.refuse_shapes(sorted(refused), first)
         return result
 
     def rebuild_pool_shape(

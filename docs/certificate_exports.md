@@ -59,16 +59,26 @@ not implicitly compared to PostgreSQL LSNs. Missing/incompatible clocks or missi
 legacy recording times refuse a filtered export; they are not silently excluded.
 
 Production runtime receipts follow the same rule: every receipt is placed by its
-own clock and never by a neighbouring receipt. On the LSN axis a bootstrap,
-idle-advance or commit receipt is placed by its offset. A refused-binding
-(`unsupported`) receipt is written by the runtime without one; it may carry the
-optional `offset` of the generation that refused it, and
+own clock and never by a neighbouring receipt, so the order in which an
+iterable, a file or `RedisStoreAdapter.iter_receipts()` yields the receipts
+never changes what a filtered export selects or refuses. On the LSN axis a
+bootstrap, idle-advance or commit receipt is placed by its offset. A
+refused-binding (`unsupported`) receipt carries an optional `offset`: the commit
+offset of the generation that refused the binding, validated like a commit
+offset (an unsigned 64-bit LSN position) and hashed with the receipt.
 `smplcache.audit.manifest_receipts(manifest)` yields a generation manifest's
 receipts with that offset filled in, followed by the generation's commit
-receipt. Without it an LSN-filtered export is refused (`audit_lsn_unavailable`).
+receipt. A refused-binding receipt without it has no clock on the LSN axis, and
+an LSN-filtered export that contains it is refused (`audit_lsn_unavailable`).
 On the time axis the runtime stamps nothing, so a time-filtered export of
 runtime receipts is refused (`audit_time_unavailable`) unless the exporter added
-`recorded_at` to each of them. The refusal comes at the first such receipt.
+`recorded_at` to each of them. The refusal comes at the first such receipt;
+no receipt is held back waiting for a clock.
+
+A refused-binding receipt always names its binding: the flat form by `key`, the
+wrapped (`{"production": ...}`) and canonical forms, and so also a CSV row, by a
+non-empty `cache_key`. Without one, export and verification refuse it
+(`audit_cache_key_invalid`).
 
 An export is written only after every source receipt was read and admitted: a
 refused export writes nothing to its output stream, and with `--output` never

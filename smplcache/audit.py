@@ -275,12 +275,16 @@ def normalize_receipt(raw: Any) -> dict[str, Any]:
     if production is not None or keyed:
         key = raw.pop("key", None)
         cache_key, recorded_at = _identity(cache_key, recorded_at, key, keyed=keyed)
+        if production is None:
+            production = _production_receipt(raw)
+        if production["kind"] == "unsupported" and cache_key is None:
+            # A refused binding names its binding in every form: flat (``key``),
+            # wrapped and canonical (``cache_key``), and so also as a CSV row.
+            raise AuditError("audit_cache_key_invalid")
         return {
             "cache_key": cache_key,
             "recorded_at": recorded_at,
-            "production": (
-                production if production is not None else _production_receipt(raw)
-            ),
+            "production": production,
         }
     if "certificate" in raw:
         if not isinstance(raw["certificate"], Mapping):

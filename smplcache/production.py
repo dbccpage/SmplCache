@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import re
@@ -826,12 +827,16 @@ _SLOT_MIGRATING: tuple[type[BaseException], ...] = ()
 _SLOT_MOVED: tuple[type[BaseException], ...] = ()
 _RETRIES_EXHAUSTED: type[BaseException] | None = None
 _NODE_UNREACHABLE: tuple[type[BaseException], ...] = ()
+_NODE_TIMED_OUT: tuple[type[BaseException], ...] = ()
+_NOT_A_NODE_FAILURE: tuple[type[BaseException], ...] = ()
 try:
     from redis.cluster import RedisCluster as _RedisCluster
     from redis.exceptions import (
         AskError as _AskError,
+        AuthenticationError as _AuthenticationError,
         ClusterError as _ClusterError,
         ConnectionError as _RedisConnectionError,
+        MaxConnectionsError as _MaxConnectionsError,
         MovedError as _MovedError,
         TimeoutError as _RedisTimeoutError,
         TryAgainError as _TryAgainError,
@@ -841,6 +846,11 @@ try:
     _SLOT_MOVED = (_MovedError,)
     _RETRIES_EXHAUSTED = _ClusterError
     _NODE_UNREACHABLE = (_RedisConnectionError, _RedisTimeoutError)
+    _NODE_TIMED_OUT = (_RedisTimeoutError,)
+    # ConnectionError subclasses raised on this side of the socket (an
+    # exhausted pool, refused credentials): redis-py re-raises them without a
+    # topology refresh, and so does this module.
+    _NOT_A_NODE_FAILURE = (_MaxConnectionsError, _AuthenticationError)
 except ImportError:  # pragma: no cover - redis is an optional driver
     pass
 
@@ -887,8 +897,8 @@ def redis_get_bounded(client: Any, key: str) -> Any:
     raise ProductionError("cluster_slot_migrating") from last
 
 
-def _slot_node(client: Any, key: str) -> Any:
-    """The primary's own connection for ``key``'s slot, or ``None``.
+def _slot_node(client: Any, key: str) -> tuple[Any, Any] | None:
+    """The primary for ``key``'s slot and its own connection, or ``None``.
 
     Only for a redis-py ``RedisCluster`` that routes reads to primaries. A
     client configured to read from replicas keeps its own routing. The two
@@ -907,9 +917,38 @@ def _slot_node(client: Any, key: str) -> Any:
     if locate is None or connection is None:
         return None
     try:
-        return connection(locate(key))
+        primary = locate(key)
+        return primary, connection(primary)
     except Exception:
         return None  # e.g. an uncovered slot: the cluster client reports it
+
+
+def _refresh_topology(client: Any, failed: Any) -> None:
+    """Re-read the topology after ``failed`` did not answer, asking it last.
+
+    This is what redis-py's own handler does: the failed node goes to the end
+    of the cached nodes and is named to ``initialize``, which otherwise
+    shuffles the startup nodes and often asks a frozen node first (a second
+    socket timeout). A driver without those (redis-py 5.0) gets a plain
+    refresh. A refresh that fails is left for the next read.
+    """
+    name = getattr(failed, "name", None)
+    try:
+        manager = client.nodes_manager
+        move = getattr(manager, "move_node_to_end_of_cached_nodes", None)
+        if name is not None and move is not None:
+            move(name)
+        initialize = manager.initialize
+        try:
+            parameters = inspect.signature(initialize).parameters
+        except (TypeError, ValueError):
+            parameters = None
+        if name is not None and parameters and "last_failed_node_name" in parameters:
+            initialize(last_failed_node_name=name)
+        else:
+            initialize()
+    except Exception:
+        pass  # still unreachable; the next read tries again
 
 
 def _mget_once(client: Any, keys: list[str]) -> list[Any]:
@@ -921,25 +960,29 @@ def _mget_once(client: Any, keys: list[str]) -> list[Any]:
     the slot's node directly returns the first TRYAGAIN/ASK at once, so the
     caller can go per key.
 
-    An unreachable node is not asked a second time through the cluster client
-    (that would wait out the same timeout again): the topology is re-read, so
-    the next read finds a promoted replica, and the error is raised. Any other
-    failure (MOVED, a down cluster) is left to the cluster client, which
-    follows redirections and re-reads the topology itself.
+    A node that timed out is not asked a second time through the cluster
+    client (that would wait out the same timeout again): the topology is
+    re-read with that node asked last, so the next read finds a promoted
+    replica, and the error is raised. A connection that failed at once (a
+    refused or reset connection, e.g. a dead old owner after a completed
+    failover) cost no timeout: after the same re-read the cluster client is
+    asked. A client-side connection error (an exhausted pool, refused
+    credentials) is raised without a re-read. Any other failure (MOVED, a down
+    cluster) is left to the cluster client, which follows redirections and
+    re-reads the topology itself.
     """
-    node = _slot_node(client, keys[0])
-    if node is not None:
+    slot = _slot_node(client, keys[0])
+    if slot is not None:
+        primary, node = slot
         try:
             return list(node.mget(keys))
         except Exception as exc:
-            if _is_cluster_move(exc):
+            if _is_cluster_move(exc) or isinstance(exc, _NOT_A_NODE_FAILURE):
                 raise
             if isinstance(exc, _NODE_UNREACHABLE):
-                try:
-                    client.nodes_manager.initialize()
-                except Exception:
-                    pass  # still unreachable; the next read tries again
-                raise
+                _refresh_topology(client, primary)
+                if isinstance(exc, _NODE_TIMED_OUT):
+                    raise
     return list(client.mget(keys))
 
 

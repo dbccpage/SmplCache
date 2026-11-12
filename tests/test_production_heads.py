@@ -653,6 +653,8 @@ def test_bounded_redis_helpers_work_without_the_redis_package(monkeypatch):
     monkeypatch.setattr(production, "_SLOT_MOVED", ())
     monkeypatch.setattr(production, "_RETRIES_EXHAUSTED", None)
     monkeypatch.setattr(production, "_NODE_UNREACHABLE", ())
+    monkeypatch.setattr(production, "_NODE_TIMED_OUT", ())
+    monkeypatch.setattr(production, "_NOT_A_NODE_FAILURE", ())
     assert not production._is_cluster_move(busy)
     assert not production._retries_exhausted(rexc.ClusterError("TTL exhausted."))
     client = fakeredis.FakeRedis()
@@ -673,6 +675,11 @@ def test_cluster_error_classes_are_resolved_once_at_import():
     assert production._SLOT_MOVED == (rexc.MovedError,)
     assert production._RETRIES_EXHAUSTED is rexc.ClusterError
     assert production._NODE_UNREACHABLE == (rexc.ConnectionError, rexc.TimeoutError)
+    assert production._NODE_TIMED_OUT == (rexc.TimeoutError,)
+    assert production._NOT_A_NODE_FAILURE == (
+        rexc.MaxConnectionsError,
+        rexc.AuthenticationError,
+    )
     source = inspect.getsource(production._is_cluster_move)
     assert "import" not in source.split('"""')[2]
 
@@ -805,6 +812,27 @@ def test_per_key_get_raises_an_exhausted_client_budget_unchanged(heads):
     assert client.get_calls == 1
 
 
+_SLOT_NODE = SimpleNamespace(name="127.0.0.1:7102")
+
+
+class _NodesManager:
+    """A redis-py 8 ``NodesManager``: records each topology refresh."""
+
+    def __init__(self):
+        self.calls = []
+
+    def move_node_to_end_of_cached_nodes(self, node_name):
+        self.calls.append(("move", node_name))
+
+    def initialize(
+        self,
+        additional_startup_nodes_info=None,
+        disconnect_startup_nodes_pools=True,
+        last_failed_node_name=None,
+    ):
+        self.calls.append(("initialize", last_failed_node_name))
+
+
 def _cluster_client(inner, node_error=None, locate_error=None, **attributes):
     """A redis-py ``RedisCluster`` (by type) over ``inner``, without a network.
 
@@ -817,8 +845,8 @@ def _cluster_client(inner, node_error=None, locate_error=None, **attributes):
         def __init__(self):
             self.inner, self.error = inner, _redis_error("ClusterError")
             self.node_calls = self.mget_calls = self.get_calls = 0
-            self.refreshes, self.located = 0, []
-            self.nodes_manager = SimpleNamespace(initialize=self._refresh)
+            self.located = []
+            self.nodes_manager = _NodesManager()
             self.read_from_replicas = False
             self.load_balancing_strategy = None
             for name, value in attributes.items():
@@ -827,17 +855,19 @@ def _cluster_client(inner, node_error=None, locate_error=None, **attributes):
         def __del__(self):
             pass
 
-        def _refresh(self):
-            self.refreshes += 1
+        @property
+        def refreshes(self):
+            calls = getattr(self.nodes_manager, "calls", [])
+            return sum(1 for call in calls if call[0] == "initialize")
 
         def get_node_from_key(self, key, replica=False):
             self.located.append(key)
             if locate_error is not None:
                 raise locate_error
-            return "node-1"
+            return _SLOT_NODE
 
         def get_redis_connection(self, node):
-            assert node == "node-1"
+            assert node is _SLOT_NODE
             outer = self
 
             class Node:
@@ -891,13 +921,71 @@ def test_cluster_mget_leaves_routing_failures_to_the_cluster_client(heads, name)
     assert _calls(client) == (1, 1, 0) and client.refreshes == 0
 
 
-@pytest.mark.parametrize("name", ["ConnectionError", "TimeoutError"])
-def test_an_unreachable_node_is_not_asked_twice(heads, name):
+def test_an_unreachable_node_is_not_asked_twice(heads):
     """Its timeout is paid once; the topology is re-read for the next read."""
-    client = _cluster_client(heads["client"], _redis_error(name)("timed out"))
+    client = _cluster_client(heads["client"], _redis_error("TimeoutError")("timed out"))
     result = _bounded(heads, client).read("a", token(heads))
     assert not result.hit and result.reason == "backend_unavailable"
     assert _calls(client) == (1, 0, 0) and client.refreshes == 1
+
+
+@pytest.mark.parametrize("name", ["ConnectionError", "TimeoutError"])
+def test_the_topology_refresh_asks_the_failed_node_last(heads, name):
+    """As redis-py's own handler does: the frozen node is not asked again first.
+
+    redis-py shuffles its startup nodes on a refresh; unnamed, the frozen
+    owner was often asked for CLUSTER SLOTS first and cost a second timeout.
+    """
+    client = _cluster_client(heads["client"], _redis_error(name)("timed out"))
+    _bounded(heads, client).read("a", token(heads))
+    assert client.nodes_manager.calls == [
+        ("move", "127.0.0.1:7102"),
+        ("initialize", "127.0.0.1:7102"),
+    ]
+
+
+def test_an_older_driver_refreshes_once_without_naming_the_failed_node(heads):
+    """redis-py 5.0's ``initialize()`` takes no arguments and cannot reorder."""
+
+    class Manager:
+        def __init__(self):
+            self.calls = []
+
+        def initialize(self):
+            self.calls.append(("initialize",))
+
+    client = _cluster_client(heads["client"], _redis_error("TimeoutError")("x"))
+    client.nodes_manager = Manager()
+    result = _bounded(heads, client).read("a", token(heads))
+    assert not result.hit and result.reason == "backend_unavailable"
+    assert client.nodes_manager.calls == [("initialize",)]
+
+
+def test_a_refused_connection_lets_the_cluster_client_answer(heads):
+    """A dead old owner refuses at once: no timeout was paid, so after the
+    refresh the cluster client is asked and a completed failover hits."""
+    refused = _redis_error("ConnectionError")("Error 111 connecting. Refused.")
+    client = _cluster_client(heads["client"], refused)
+
+    def promoted(keys):
+        client.mget_calls += 1
+        assert client.refreshes == 1  # the topology was re-read first
+        return client.inner.mget(keys)
+
+    client.mget = promoted
+    result = _bounded(heads, client).read("a", token(heads))
+    assert result.hit and result.value == {(): Decimal(1)}
+    assert _calls(client) == (1, 1, 0) and client.refreshes == 1
+
+
+@pytest.mark.parametrize("name", ["MaxConnectionsError", "AuthenticationError"])
+def test_client_side_connection_errors_do_not_refresh_the_topology(heads, name):
+    """Pool exhaustion or bad credentials are not a node failure (redis-py
+    re-raises them without a refresh); a refresh per read amplifies load."""
+    client = _cluster_client(heads["client"], _redis_error(name)("no"))
+    result = _bounded(heads, client).read("a", token(heads))
+    assert not result.hit and result.reason == "backend_unavailable"
+    assert _calls(client) == (1, 0, 0) and client.refreshes == 0
 
 
 def test_a_failed_topology_refresh_does_not_mask_the_unreachable_node(heads):

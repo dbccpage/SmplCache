@@ -7,9 +7,9 @@
 - Any trigger or view other than the adapter's own audit triggers that
   names the audit table refuses every seeded table, and the adapter's
   triggers must carry exactly the adapter's SQL.
-- An adapter write inside the caller's transaction advances an
-  adapter-owned sequence, so a rolled-back write replayed by someone else
-  is not taken for the adapter's.
+- Each adapter write records ``seen = n`` in its own transaction, so a
+  rolled-back write replayed by someone else is not taken for the
+  adapter's.
 - A non-BINARY collation on a table the adapter did not seed makes its
   text columns unknown provenance.
 - The chain of pending operations is bounded.
@@ -22,7 +22,7 @@ import sys
 import pytest
 
 from smplcache import QueryShape, SourceTypeRefused, WriteEvent
-from smplcache.substrate import HAS_DUCKDB, ColdRebuildSubstrate
+from smplcache.substrate import _AUDIT_COLUMNS, HAS_DUCKDB, ColdRebuildSubstrate
 
 REASON = "unobserved_write_unverified_source"
 UNKNOWN = "unknown_source_provenance"
@@ -250,10 +250,7 @@ def test_adapter_trigger_on_the_wrong_table_refuses_every_seeded_table():
     "statements",
     [
         # A temporary copy with the adapter's exact DDL is still not main's.
-        [
-            'CREATE TEMP TABLE "_smpl_write_audit" '
-            "(tbl TEXT PRIMARY KEY, n INTEGER NOT NULL)"
-        ],
+        [f'CREATE TEMP TABLE "_smpl_write_audit" {_AUDIT_COLUMNS}'],
         # Attached schemas are looked at too.
         [
             "ATTACH ':memory:' AS aux",
@@ -398,25 +395,49 @@ def test_legacy_caller_transaction_then_foreign_replay_is_refused(isolation_leve
     _refused(sub, SUM, REASON)
 
 
+def _audit_row(sub, rel="amounts"):
+    return sub.conn.execute(
+        "SELECT n, seen FROM _smpl_write_audit WHERE tbl = ?", (rel,)
+    ).fetchone()
+
+
 @py312
-def test_write_sequence_is_not_bumped_outside_a_caller_transaction():
-    # The adapter-owned commit path keeps main's statement count.
-    sub = _amounts(autocommit=True)
-    before = dict(sub._write_seq)
+@pytest.mark.parametrize("on_file", [True, False])
+def test_seen_follows_adapter_writes_in_their_transaction(tmp_path, on_file):
+    # On a file every adapter write records ``seen = n``. In memory only a
+    # write inside a transaction the caller owns does (nothing can reopen
+    # the database, and the adapter's own commit cannot be rolled back):
+    # the adapter-owned hot path keeps main's cost.
+    target = str(tmp_path / "db.sqlite") if on_file else ":memory:"
+    sub = ColdRebuildSubstrate(sqlite3.connect(target, autocommit=True))
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": 10}])
+    assert _audit_row(sub) == (0, 0)
     sub.apply_write_event(_insert(2, 5), pk_col="id")
-    assert sub._write_seq == before
+    assert _audit_row(sub) == ((1, 1) if on_file else (1, 0))
     sub.conn.execute("BEGIN")
     sub.apply_write_event(_insert(3, 7), pk_col="id")
-    assert sub._write_seq["amounts"] == before["amounts"] + 1
-    sub.conn.execute("COMMIT")
-    assert sub.query_group_state(SUM) == {(): (Decimal(22), 3, 3)}
+    assert _audit_row(sub) == (2, 2)
+    sub.conn.execute("ROLLBACK")
+    assert _audit_row(sub) == ((1, 1) if on_file else (1, 0))
+    assert sub.query_group_state(SUM) == {(): (Decimal(15), 2, 2)}
 
 
-def test_write_sequence_row_tampered_refuses():
+def test_seen_moved_behind_the_adapter_refuses():
     sub = _amounts()
-    sub.conn.execute("UPDATE _smpl_write_audit SET n = n + 1 WHERE tbl <> 'amounts'")
+    sub.conn.execute("UPDATE _smpl_write_audit SET seen = seen + 1")
     sub.conn.commit()
     _refused(sub, SUM, REASON)
+
+
+def test_write_found_behind_the_adapter_is_recorded_in_seen(tmp_path):
+    # The adapter's own next write does not launder a foreign one.
+    sub = ColdRebuildSubstrate(sqlite3.connect(str(tmp_path / "db.sqlite")))
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": 10}])
+    sub.conn.execute("UPDATE amounts SET amount = 10.0 WHERE id = 1")
+    sub.conn.commit()
+    sub.apply_write_event(_insert(2, 5), pk_col="id")
+    _refused(sub, SUM, REASON)
+    assert _audit_row(sub)[1] == -1
 
 
 # --- F4. Collations ---------------------------------------------------------
@@ -561,3 +582,63 @@ def test_duckdb_unseeded_integer_column_is_unknown_even_with_integer_values():
     sub.conn.execute("INSERT INTO t VALUES (1, 20), (2, 5)")
     _refused(sub, _sum())
     assert sub._unknown_provenance("t", {"v"})
+
+
+# --- PR #56 review 5, M3: a refused pool rebuild leaves nothing servable ---
+
+_POOL_A = (
+    "SELECT c.tier, SUM(o.amount) FROM orders o JOIN customers c "
+    "ON o.customer_id = c.id GROUP BY c.tier"
+)
+_POOL_B = (
+    "SELECT c.tier, COUNT(*) FROM orders o JOIN customers c "
+    "ON o.customer_id = c.id GROUP BY c.tier"
+)
+
+
+def _stale_pool():
+    from smplcache import SharedJoinAuxPool, parse_join_sql
+
+    tables = {
+        "orders": [{"id": 9, "customer_id": 10, "amount": Decimal(1)}],
+        "customers": [{"id": 10, "tier": "gold"}],
+    }
+    shapes = [
+        parse_join_sql(_POOL_A, name="a").shape,
+        parse_join_sql(_POOL_B, name="b").shape,
+    ]
+    pool = SharedJoinAuxPool(shapes, tables=tables)
+    assert pool.caches["a"].values == {"gold": Decimal(1)}
+    return pool
+
+
+def _unseeded_typed_join():
+    return _external(
+        [
+            "CREATE TABLE orders(id INTEGER, customer_id INTEGER, amount INTEGER)",
+            "CREATE TABLE customers(id INTEGER, tier TEXT)",
+            "INSERT INTO orders VALUES (1, 10, 5)",
+            "INSERT INTO customers VALUES (10, 'gold')",
+        ]
+    )
+
+
+def test_refused_pool_rebuild_invalidates_every_refused_shape_with_its_reason():
+    pool = _stale_pool()
+    sub = _unseeded_typed_join()
+    with pytest.raises(SourceTypeRefused, match=UNKNOWN):
+        sub.rebuild_shared_join_pool(pool)
+    for name in ("a", "b"):
+        assert pool.caches[name].values == {}
+        assert pool.caches[name].uncacheable_reason == UNKNOWN
+        assert name in pool.invalidated_queries
+
+
+def test_refused_pool_shape_rebuild_invalidates_that_shape():
+    pool = _stale_pool()
+    sub = _unseeded_typed_join()
+    with pytest.raises(SourceTypeRefused, match=UNKNOWN):
+        sub.rebuild_pool_shape(pool, "a")
+    assert pool.caches["a"].values == {}
+    assert pool.caches["a"].uncacheable_reason == UNKNOWN
+    assert "a" in pool.invalidated_queries

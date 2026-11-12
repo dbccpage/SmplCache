@@ -583,3 +583,26 @@ def test_a_refused_adoption_is_retried_once_the_row_changes(tmp_path):
     expected = other.query_group_state(SUM)
     other.close()
     assert _outcome(sub) == ("certified", expected)
+
+
+def test_own_trigger_filter_uses_no_function_newer_than_the_oldest_sqlite():
+    # format() exists only since SQLite 3.38; the adapter also runs on older
+    # libraries (it has fallbacks for 3.35 and 3.37), where a missing function
+    # would fail every audit object check and refuse every seeded table.
+    sql = substrate_module._OWN_TRIGGER_FILTER
+    assert "printf(" in sql
+    assert "format(" not in sql.replace("printf(", "")
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE t (x)")
+        conn.execute(
+            'CREATE TABLE "_smpl_write_audit" (tbl TEXT PRIMARY KEY, n INTEGER, '
+            "version INTEGER)"
+        )
+        conn.execute(substrate_module._audit_trigger_ddl("insert", "t"))
+        rows = conn.execute(
+            f"SELECT name, {sql} FROM sqlite_master WHERE type = 'trigger'"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [("_smpl_audit_insert_t", 1)]

@@ -300,7 +300,9 @@ def _own_trigger_filter() -> str:
         f"(type = 'trigger' AND substr(name, 1, {start}) = '{_AUDIT_TRIGGER_PREFIX}' "
         f"AND substr(name, {start + 7}, 1) = '_' "
         f"AND {rel} NOT GLOB '*[^a-z0-9_]*' "
-        f"AND sql = format('{text}', name, upper(substr(name, {start + 1}, 6)), "
+        # printf, not format: SQLite has printf() since 3.8.3 and format()
+        # only since 3.38, and this module also runs on older libraries.
+        f"AND sql = printf('{text}', name, upper(substr(name, {start + 1}, 6)), "
         f"{rel}, {rel}))"
     )
 

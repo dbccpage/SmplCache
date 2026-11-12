@@ -203,10 +203,16 @@ fingerprint is checked before every peek and again after its rows are read,
 once every decoded transaction is visible to new snapshots (a commit can be
 decoded before it is visible, for example while it waits for a synchronous
 standby; such a peek refuses transiently with `source_commit_not_visible`,
-publishing and acknowledging nothing). **Upgrade note:** adding the oid
-changes every existing schema fingerprint, so a namespace bootstrapped by an
-earlier version refuses with `source_schema_changed`; bootstrap a new
-namespace and slot (see the recovery procedure below).
+publishing and acknowledging nothing). **Upgrade note:** adding each
+constraint's oid and validation state changes every existing schema
+fingerprint, so a namespace bootstrapped by an earlier version is refused
+after the upgrade. Started through the CLI (`run`), which builds a new
+identity from the live schema, it refuses with
+`identity_mismatch_requires_new_namespace`; a library `PostgresWorker` built
+with the stored identity refuses with `source_schema_changed`. Recovery is
+the same either way: bootstrap a new namespace and slot (see the recovery procedure below). `check` does not compare its
+identity with the one stored in the namespace, so it can pass for a namespace
+that `run` then refuses.
 
 wal2json leaves a SQL `NULL` column out of the `REPLICA IDENTITY FULL` old
 image. An `UPDATE` or `DELETE` of a row holding `NULL` in a column a binding
@@ -215,11 +221,12 @@ that binding (`context_column_changed`, `missing_evidence_old` or
 `schema_evolution`), with or without a finite constraint. Only `NOT NULL`
 avoids this.
 
-`check` and `bootstrap` list, per relation, the numeric columns that are
-`NOT NULL`, proven finite by a constraint, or ambiguous (`numeric_columns`),
-and print one warning per binding for each ambiguous column it reads (rule
-`source_numeric_null_ambiguous`) and for each relation with nullable columns
-(rule `old_image_null`). The generation that refuses a binding carries the
+`check` prints, per relation, the numeric columns that are `NOT NULL`,
+proven finite by a constraint, or ambiguous (`numeric_columns`), and
+`warnings`: one per binding for each ambiguous column it reads (rule
+`source_numeric_null_ambiguous`) and one for each relation with nullable
+columns (rule `old_image_null`). `bootstrap` prints its receipt and the same
+`warnings`, not `numeric_columns`. The generation that refuses a binding carries the
 receipt `{key, kind: "unsupported", reason, relation, column, offset}`, where
 `offset` is the commit offset (the same integer LSN as the history entries'
 `offset`) of the transaction that refused it: the generation's own offset

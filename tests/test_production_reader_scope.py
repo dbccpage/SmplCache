@@ -1679,6 +1679,17 @@ def _pool_document(**changes):
         {"origin_ids": {"smplcache_pool_0": 1, "smplcache_pool_1": 7}},
         {"holder": HOLDER},
         {"origin_ids": {"smplcache_pool_0": 1}, "holder": HOLDER},
+        # Catalog rows bound next to the identifiers (``origin_xmins``).
+        {"origin_xmins": None},
+        {
+            "origin_ids": {"smplcache_pool_0": 1, "smplcache_pool_1": 7},
+            "origin_xmins": {"smplcache_pool_0": 0, "smplcache_pool_1": 4021},
+        },
+        {
+            "origin_ids": {"smplcache_pool_0": 1},
+            "origin_xmins": {"smplcache_pool_0": 2**32 - 1},
+            "holder": HOLDER,
+        },
     ],
 )
 def test_a_postgres_document_with_pool_fields_is_read(changes):
@@ -1704,6 +1715,32 @@ def test_a_postgres_document_with_pool_fields_is_read(changes):
         lambda d: d.update(origin_ids={"a": None}),
         lambda d: d.update(origin_ids={1: 5}),
         lambda d: d.update(extra="SECRET"),
+        # Catalog rows: only for exactly the bound identifiers, each a
+        # non-negative integer.
+        lambda d: d.update(origin_xmins={}),
+        lambda d: d.update(origin_xmins={"a": 1}),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins=[]),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins="SECRET"),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={}),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"b": 1}),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": 1, "b": 1}),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": -1}),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": "1"}),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": True}),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": Decimal("1")}),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": None}),
+        lambda d: d.update(origin_ids={1: 1}, origin_xmins={1: 1}),
+        # Not a dict, even one whose elements are the bound names (review 1
+        # of #63, V6): a named refusal, never an AttributeError.
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins=["a"]),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins=("a",)),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins="a"),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins=5),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins=True),
+        # An xid is 32 bits.
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": 2**32}),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": 2**64}),
+        lambda d: d.update(control_origins=None, origin_xmins=None),
     ],
 )
 def test_malformed_pool_fields_are_refused(mutate):
@@ -1725,6 +1762,13 @@ def test_pool_fields_are_postgres_only():
         for k, v in _pool_document().items()
         if k not in ("control_origins", "origin_ids")
     }
+    rows = _pool_document(
+        origin_ids={"smplcache_pool_0": 1}, origin_xmins={"smplcache_pool_0": 9}
+    )
+    with pytest.raises(ControlDocumentError, match="^invalid_authority_schema$"):
+        _parse(rows, postgres=False)
+    with pytest.raises(ControlDocumentError, match="^invalid_authority_schema$"):
+        _parse({**legacy, "origin_xmins": None}, postgres=True)
     # An older release's document, without pool fields, reads on both.
     assert _parse(legacy, postgres=True) == legacy
     assert _parse(legacy, postgres=False) == legacy
@@ -1735,7 +1779,11 @@ def test_pool_documents_survive_the_identity_manifest_and_receipt_fuzz(tmp_path)
     from smplcache.production import ControlDocumentError
 
     doc = _published_document(tmp_path)
-    doc.update(control_origins="pool-v1", origin_ids={"smplcache_pool_0": 3})
+    doc.update(
+        control_origins="pool-v1",
+        origin_ids={"smplcache_pool_0": 3},
+        origin_xmins={"smplcache_pool_0": 812},
+    )
     assert _parse(doc, postgres=True) == doc
     for name, mutated in _mutations(doc):
         with pytest.raises(ControlDocumentError):

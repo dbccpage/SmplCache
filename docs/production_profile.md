@@ -291,5 +291,13 @@ CI's cluster nodes are containers and those tests skip there. These tests
 change the cluster's data and topology. They run only when
 `SMPL_TEST_REDIS_CLUSTER_DISPOSABLE=1` is set as well as the URL, every node is
 on a loopback address and the cluster holds no keys but their own. Otherwise
-they fail with the reason before any topology command, write or signal. They are not an exhaustive schedule proof, general SQL support,
+they fail with the reason before any topology command, write or signal.
+Every member that CLUSTER NODES reports counts, linked or not and failed or
+not, with its announced hostname, and the check runs again after the
+topology refresh and before the first write and the first SETSLOT. The
+CLUSTER FAILOVER test in `tests/production_native.py` needs the same
+admission. With redis-py 8.0 and later, a bounded read whose slot owner
+stopped answering pays one socket timeout and asks that node last when it
+re-reads the topology; with redis-py 5.0.0 through 7.1.0 the re-read cannot
+reorder, so it can pay a second timeout. They are not an exhaustive schedule proof, general SQL support,
 a comparative performance result, or a deployment-specific capacity/SLO claim.

@@ -10,12 +10,15 @@ dedicated, disposable cluster.
 Opt in with ``SMPL_TEST_REDIS_CLUSTER_URL`` naming any node of a cluster with
 at least two primaries, with or without replicas (CI:
 ``redis://127.0.0.1:7000``); skipped cleanly when unset. The URL alone is not
-enough: ``SMPL_TEST_REDIS_CLUSTER_DISPOSABLE=1`` must also be set, every node
-must be on a loopback address (CI's cluster announces 127.0.0.1) and the
-cluster must hold no keys but this module's own. Otherwise every test fails
-with the reason, before any topology command, write or signal (see
-``_admit``). Every node is found through the cluster itself, never by a fixed
-port.
+enough: ``SMPL_TEST_REDIS_CLUSTER_DISPOSABLE=1`` must also be set, every
+member CLUSTER NODES reports (linked or not, failed or not, with its announced
+hostname) must be on a loopback address (CI's cluster announces 127.0.0.1)
+and the cluster must hold no keys but this module's own. Otherwise every test
+fails with the reason, before any topology command, write or signal (see
+``_admit`` and ``tests/redis_cluster_admission.py``). The check runs again
+after the topology refresh, before the first write and right before the
+first SETSLOT. Every node is found through the cluster itself, never by a
+fixed port.
 
 The tests that freeze a node run only where the nodes are local processes:
 the signalled pid must be the redis-server listening on that node's port.
@@ -25,7 +28,6 @@ not in CI. The slot-migration test runs in CI.
 """
 
 from decimal import Decimal
-import ipaddress
 from itertools import islice
 import os
 import signal
@@ -50,9 +52,10 @@ from smplcache.production_heads import (
     HeadVerifier,
     SignedMirror,
 )
+from tests import redis_cluster_admission as admission
 
 URL = os.environ.get("SMPL_TEST_REDIS_CLUSTER_URL")
-ADMISSION = "SMPL_TEST_REDIS_CLUSTER_DISPOSABLE"
+ADMISSION = admission.ADMISSION
 pytestmark = pytest.mark.skipif(not URL, reason="SMPL_TEST_REDIS_CLUSTER_URL unset")
 
 # A disposable test cluster holds at most this many keys per primary; more is
@@ -69,55 +72,42 @@ def _node(host, port):
     return redis.Redis(host=host, port=port, decode_responses=True, socket_timeout=3)
 
 
-def _is_loopback(host):
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def _refuse(reason):
-    """A failure, never a skip: a set URL is intent, and a refusal must not
-    read as coverage (the CI junit guard counts only a passed test)."""
-    pytest.fail(f"refusing to modify the Redis Cluster at {URL}: {reason}", False)
+def _connect(host, port):
+    return _node(host, port)  # looked up per call: unit tests replace _node
 
 
 def _admit(cluster=None):
     """The one admission guard, run before any topology command, write or signal.
 
     Without ``cluster`` it checks what needs no network: the explicit
-    admission variable and a loopback URL. With it, also that every node is
-    on a loopback address and that no primary holds a key this module did not
-    write (DBSIZE, then a bounded SCAN).
+    admission variable and a loopback URL. With it, also that every member of
+    the cluster (every CLUSTER NODES line each known node reports, linked or
+    not, failed or not; see ``tests/redis_cluster_admission.py``) is provably
+    on loopback, and that no primary holds a key this module did not write
+    (DBSIZE, then a bounded SCAN).
     """
-    if os.environ.get(ADMISSION) != "1":
-        _refuse(
-            f"set {ADMISSION}=1 only for a dedicated, disposable test cluster "
-            "(its data and topology may be discarded)"
-        )
+    admission.require_admission(URL)
     host = urlparse(URL).hostname if URL else None
-    if host is None or not _is_loopback(host):
-        _refuse(f"the URL host {host!r} is not a loopback address")
+    if host is None or not admission.is_loopback(host):
+        admission.refuse(URL, f"the URL host {host!r} is not a loopback address")
     if cluster is None:
         return
-    nodes = cluster.get_nodes()
-    if not nodes:
-        _refuse("the cluster lists no nodes")
-    for n in nodes:
-        if not _is_loopback(n.host):
-            _refuse(f"node {n.host}:{n.port} is not on a loopback address")
+    members = admission.admit_members(cluster, _connect, URL)
     own = tuple(_OWN_PREFIXES)
-    for n in cluster.get_primaries():
-        node = _node(n.host, n.port)
+    for m in members:
+        if "master" not in m.flags:
+            continue
+        node = _node(m.host, m.port)
         size = node.dbsize()
         if size > _MAX_KEYS:
-            _refuse(f"node {n.host}:{n.port} holds {size} keys")
+            admission.refuse(URL, f"node {m.host}:{m.port} holds {size} keys")
         keys = list(islice(node.scan_iter(count=_MAX_KEYS), _MAX_KEYS + 1))
         foreign = [key for key in keys if not key.startswith(own)] if own else keys
         if foreign:
-            _refuse(f"node {n.host}:{n.port} holds keys of others, e.g. {foreign[0]!r}")
+            admission.refuse(
+                URL,
+                f"node {m.host}:{m.port} holds keys of others, e.g. {foreign[0]!r}",
+            )
 
 
 def _open_cluster():
@@ -171,6 +161,52 @@ def _move_slot(cluster, slot, src, dst, prefixes):
     cluster.nodes_manager.initialize()
 
 
+def _restore_slot(cluster, slot, owner, target, prefixes):
+    """Give ``slot`` back to ``owner``, or leave it STABLE and say exactly how.
+
+    The move to ``target`` is finished first, then reversed. If either is
+    refused or fails, IMPORTING/MIGRATING is cleared on both nodes (SETSLOT
+    STABLE moves and deletes nothing) and the failure names the state left.
+    """
+    try:
+        try:
+            _move_slot(cluster, slot, owner, target, prefixes)
+        finally:
+            _move_slot(cluster, slot, target, owner, prefixes)
+    except BaseException as exc:
+        state = _stabilize(slot, owner, target)
+        pytest.fail(
+            f"slot {slot} was not given back to {owner.host}:{owner.port} "
+            f"({type(exc).__name__}: {exc}); {state}",
+            False,
+        )
+
+
+def _stabilize(slot, *nodes):
+    """SETSLOT STABLE on ``nodes``; a description of the slot's state after."""
+    report = []
+    for n in nodes:
+        name = f"{n.host}:{n.port}"
+        node = _node(n.host, n.port)
+        try:
+            node.execute_command("CLUSTER", "SETSLOT", slot, "STABLE")
+            done = "STABLE"
+        except Exception as exc:
+            done = f"STABLE failed ({exc!r})"
+        try:
+            keys = node.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot)
+            mine = next(
+                line
+                for line in node.execute_command("CLUSTER", "NODES").splitlines()
+                if "myself" in line.split()[2]
+            )
+            marks = [f for f in mine.split()[8:] if f.startswith(f"[{slot}-")]
+            report.append(f"{name}: {done}, {keys} keys in the slot, marks {marks}")
+        except Exception as exc:
+            report.append(f"{name}: {done}, state unreadable ({exc!r})")
+    return "; ".join(report)
+
+
 def _slot_is_stable(cluster, slot):
     """No primary still has ``slot`` IMPORTING or MIGRATING."""
     marks = (f"[{slot}->-", f"[{slot}-<-")
@@ -181,12 +217,28 @@ def _slot_is_stable(cluster, slot):
     )
 
 
+def _admitted_cluster():
+    """The client of a settled cluster, admitted before and after settling.
+
+    Admitted again once ``_await_replicas`` has refreshed the topology, which
+    may know members (a late-linking replica) the first admission could not
+    see; the fixture writes only after that.
+    """
+    cluster = _open_cluster()
+    try:
+        # An earlier test may have restarted or failed over a node.
+        _await_state([_node(n.host, n.port) for n in cluster.get_nodes()], "ok")
+        _await_replicas(cluster)
+        _admit(cluster)
+    except BaseException:
+        cluster.close()
+        raise
+    return cluster
+
+
 @pytest.fixture
 def stack(tmp_path):
-    cluster = _open_cluster()
-    # An earlier test may have restarted or failed over a node.
-    _await_state([_node(n.host, n.port) for n in cluster.get_nodes()], "ok")
-    _await_replicas(cluster)
+    cluster = _admitted_cluster()
     identity = Identity(
         "pg",
         "cluster:t:db",
@@ -265,6 +317,7 @@ def test_bounded_reads_survive_live_slot_migration(stack):
     import redis
 
     cluster, read, head_key, rec_key = stack
+    _admit(cluster)
     assert read().hit
     slot = cluster.cluster_keyslot(head_key)
     assert slot == cluster.cluster_keyslot(rec_key)
@@ -278,6 +331,9 @@ def test_bounded_reads_survive_live_slot_migration(stack):
     src, dst = _node(owner.host, owner.port), _node(target.host, target.port)
     src_id, dst_id = src.cluster("myid"), dst.cluster("myid")
     prefixes = _prefixes(head_key)
+    # Immediately before the first topology command: a refusal here leaves
+    # nothing to undo.
+    _admit(cluster)
     try:
         dst.execute_command("CLUSTER", "SETSLOT", slot, "IMPORTING", src_id)
         src.execute_command("CLUSTER", "SETSLOT", slot, "MIGRATING", dst_id)
@@ -303,10 +359,7 @@ def test_bounded_reads_survive_live_slot_migration(stack):
             assert result.hit or result.reason in {"head_miss", "record_miss"}
     finally:
         # Finish the move, then give the slot back to its original owner.
-        try:
-            _move_slot(cluster, slot, owner, target, prefixes)
-        finally:
-            _move_slot(cluster, slot, target, owner, prefixes)
+        _restore_slot(cluster, slot, owner, target, prefixes)
     restored = cluster.get_node_from_key(head_key)
     assert (restored.host, restored.port) == (owner.host, owner.port)
     assert _slot_is_stable(cluster, slot)
@@ -496,6 +549,7 @@ def test_a_down_cluster_is_backend_unavailable_not_a_slot_migration(stack):
     failed (its slots are uncovered and no replica is left to take over).
     """
     cluster, read, head_key, _ = stack
+    _admit(cluster)
     assert read().hit
     owner = cluster.get_node_from_key(head_key)
     peer = next(
@@ -522,6 +576,7 @@ def test_an_unreachable_slot_owner_is_waited_for_once_and_then_failed_over(stack
     the same reader serves from it; without replicas the cluster stays down.
     """
     cluster, read, head_key, _ = stack
+    _admit(cluster)
     assert read().hit
     owner = cluster.get_node_from_key(head_key)
     replicas = _shard(cluster, owner)[1:]

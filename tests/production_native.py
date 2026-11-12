@@ -40,6 +40,7 @@ from smplcache.production_heads import (
 )
 from smplcache.production_postgres import PostgresSource, PostgresWorker
 from smplcache.production_runtime import Binding, RuntimeCatalog
+from tests.redis_cluster_admission import admit_members
 
 
 @contextmanager
@@ -1519,9 +1520,24 @@ def test_production_native_numeric_sum_overflow_refuses_without_ack():
         assert not s["reader"].read("tenant-1", grant(s)).hit
 
 
+def _cluster_node(host, port):
+    import redis
+
+    return redis.Redis(host=host, port=port, decode_responses=True, socket_timeout=3)
+
+
 def test_production_redis_cluster_failover_and_stale_copy():
     import redis
 
+    # CLUSTER FAILOVER changes the cluster's topology: only on a disposable
+    # cluster whose every member is on loopback (refused, never skipped,
+    # otherwise). No foreign-key rule here: the failover moves no data, and
+    # this file's earlier cluster tests leave their own keys behind.
+    if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
+        pytest.skip("Explicit production native services are not enabled")
+    target = "redis://127.0.0.1:7000"
+    with redis.RedisCluster(host="127.0.0.1", port=7000, socket_timeout=3) as probe:
+        admit_members(probe, _cluster_node, target)
     with native(cluster=True) as s:
         assert_oracle(s)
         mirror = s["publisher"].mirror
@@ -1540,6 +1556,8 @@ def test_production_redis_cluster_failover_and_stale_copy():
                 break
         assert port is not None
         replica = redis.Redis(host="127.0.0.1", port=port, socket_timeout=3)
+        # Again just before the topology change, on the client's view now.
+        admit_members(s["client"], _cluster_node, target)
         replica.execute_command("CLUSTER", "FAILOVER")
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:

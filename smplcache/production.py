@@ -936,11 +936,13 @@ def _slot_node(client: Any, key: str) -> tuple[Any, Any] | None:
 def _refresh_topology(client: Any, failed: Any) -> None:
     """Re-read the topology after ``failed`` did not answer, asking it last.
 
-    This is what redis-py's own handler does: the failed node goes to the end
-    of the cached nodes and is named to ``initialize``, which otherwise
-    shuffles the startup nodes and often asks a frozen node first (a second
-    socket timeout). A driver without those (redis-py 5.0) gets a plain
-    refresh. A refresh that fails is left for the next read.
+    On redis-py 8.0 and later this is what redis-py's own handler does: the
+    failed node goes to the end of the cached nodes and is named to
+    ``initialize``, which otherwise shuffles the startup nodes and often asks
+    a frozen node first (a second socket timeout). redis-py 5.0.0 through
+    7.1.0 have neither the reordering nor the parameter and get a plain
+    ``initialize()``, so there a frozen owner can still cost two socket
+    timeouts. A refresh that fails is left for the next read.
     """
     name = getattr(failed, "name", None)
     try:

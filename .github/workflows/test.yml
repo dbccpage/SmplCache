@@ -243,8 +243,9 @@ jobs:
         # The disposable cluster started above: the live slot-migration test
         # is skipped (and so proves nothing) without this.
         SMPL_TEST_REDIS_CLUSTER_URL: "redis://127.0.0.1:7000"
-        # Admits the destructive cluster tests (slot migration, failover):
-        # this cluster is created for this job and discarded with it.
+        # Admits the destructive cluster tests (slot migration, SIGSTOP, and
+        # CLUSTER FAILOVER in tests/production_native.py): this cluster is
+        # created for this job and discarded with it.
         SMPL_TEST_REDIS_CLUSTER_DISPOSABLE: "1"
       run: |
         mkdir -p .review-results/production-native

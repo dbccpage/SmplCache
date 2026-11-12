@@ -1371,13 +1371,16 @@ def poll_without_row_change(s):
     wal2json reports every committed transaction of the database, also one that
     touched no bound relation (``"change": []``). The catalog writes of
     autovacuum's analyze, which runs every ``autovacuum_naptime``, arrive that
-    way at any moment. Such a poll is not idle: it returns True and publishes a
-    generation, in which every decision must be ``empty_transaction``.
+    way at any moment. Such a poll is not idle: it returns True and publishes
+    one generation for all of them, in which every decision must be
+    ``empty_transaction``.
     """
     applied = s["worker"].poll()
     if applied:
         receipts = s["authority"].view()[0]["manifest"]["receipts"]
-        assert len(receipts) == len(s["catalog"].bindings)
+        # One decision per binding for every coalesced transaction: two
+        # background commits in one poll window make one generation.
+        assert receipts and len(receipts) % len(s["catalog"].bindings) == 0
         assert all(r["reason"] == "empty_transaction" for r in receipts), receipts
     return applied
 
@@ -1397,10 +1400,12 @@ def test_production_native_idle_wal_advances_without_losing_open_transaction():
                 time.sleep(1.05)
                 s["authority"].renew(s["publisher"].lease)
                 if unrelated_commit:
-                    # What autovacuum's analyze does every naptime: an xid-
-                    # bearing commit that touches no bound relation.
+                    # What autovacuum's analyze does every naptime: xid-bearing
+                    # commits that touch no bound relation. Two of them are
+                    # coalesced into one generation by the next poll.
                     with psycopg.connect(s["dsn"], autocommit=True) as other:
                         other.execute("ANALYZE pg_catalog.pg_class")
+                        other.execute("ANALYZE pg_catalog.pg_attribute")
                 # Without a commit of ours the poll is idle, unless a background
                 # commit landed in this second; with one it never is.
                 assert poll_without_row_change(s) or not unrelated_commit

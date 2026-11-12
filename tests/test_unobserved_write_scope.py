@@ -327,22 +327,33 @@ def test_second_connection_write_is_scoped_to_its_table(tmp_path):
         )
 
 
-def _external_text(rows):
+def _external_text(rows, declared="TEXT"):
     conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE amounts(id INT, amount TEXT)")
+    conn.execute(f"CREATE TABLE amounts(id INT, amount {declared})")
     conn.executemany("INSERT INTO amounts VALUES (?, ?)", rows)
     conn.commit()
     return ColdRebuildSubstrate(connection=conn)
 
 
 @pytest.mark.parametrize("shape", [MIN, MAX])
-def test_external_numeric_text_extremum_is_refused(shape):
-    sub = _external_text([(1, "9"), (2, "10")])
+@pytest.mark.parametrize(
+    ("declared", "reason"),
+    [
+        # Untyped: the text was written as text, and numeric text is no
+        # MIN/MAX evidence.
+        ("", "invalid_evidence_type"),
+        # TEXT affinity: numeric-looking text may have been written as a
+        # number, so its provenance is unknown before it is evidence at all.
+        ("TEXT", "unknown_source_provenance"),
+    ],
+)
+def test_external_numeric_text_extremum_is_refused(shape, declared, reason):
+    sub = _external_text([(1, "9"), (2, "10")], declared)
     assert sub.conn.execute("SELECT MAX(amount) FROM amounts").fetchone()[0] == "9"
     cache = SortedMultisetExtremumCache(shape)
     with pytest.raises(SourceTypeRefused) as caught:
         sub.rebuild_extremum_cache(cache)
-    assert caught.value.reason == "invalid_evidence_type"
+    assert caught.value.reason == reason
     assert cache.values == {} and cache.is_invalidated
     decision, cache, rebuilt = sub.process_or_rebuild(
         shape, cache, WriteEvent("other", new={"id": 1}, event_id="e1")

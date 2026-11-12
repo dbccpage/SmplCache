@@ -1083,20 +1083,25 @@ _TX_BATCH_STRATEGY = st.lists(
 )
 
 
-def _setup_sqlite_trigger_cdc_oracle() -> sqlite3.Connection:
+def _setup_sqlite_trigger_cdc_oracle(*, untyped: bool = False) -> sqlite3.Connection:
+    # ``untyped``: the numeric columns have no declared type, so SQLite keeps
+    # each value as written and a ColdRebuildSubstrate reading these tables
+    # (which it did not seed) can check the stored values themselves. With
+    # INTEGER affinity it refuses them as unknown_source_provenance.
+    integer = "" if untyped else "INTEGER"
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
-    conn.executescript("""
+    conn.executescript(f"""
         CREATE TABLE customers (
-            id INTEGER PRIMARY KEY,
+            id {integer} PRIMARY KEY,
             tier TEXT NOT NULL,
             notes TEXT NOT NULL
         );
         CREATE TABLE orders (
-            id INTEGER PRIMARY KEY,
-            customer_id INTEGER NOT NULL,
+            id {integer} PRIMARY KEY,
+            customer_id {integer} NOT NULL,
             status TEXT NOT NULL,
-            amount INTEGER NOT NULL,
+            amount {integer} NOT NULL,
             memo TEXT NOT NULL
         );
         CREATE TABLE audit_log (
@@ -2375,8 +2380,9 @@ def test_store_adapter_in_place_repair_and_cold_rebuild_oracle() -> None:
         new_image_complete=True,
         changed_cols_complete=False,
     )
-    # Apply the actual ground-truth change in SQLite before cold rebuild runs
-    sub.conn.execute("UPDATE orders SET amount = 25, notes = 'n2_mod' WHERE id = 2")
+    # Apply the actual ground-truth change through the adapter before cold
+    # rebuild runs: a write behind it would revoke integer provenance.
+    sub.apply_write_event(evt_inval, pk_col="id")
     res_inval = registry.process_write_event(evt_inval)
     assert all(r["decision"] == "invalidate" for r in res_inval)
     assert registry.decision_counts["invalidate"] == 3
@@ -2584,7 +2590,7 @@ def test_hypothesis_wal_savepoint_and_wal2json_v1_stream_processor_oracle(
     assert WalDecoderReexport is PostgresLogicalStreamDecoder
     assert parse_wal_reexport is parse_wal_record
 
-    conn = _setup_sqlite_trigger_cdc_oracle()
+    conn = _setup_sqlite_trigger_cdc_oracle(untyped=True)
     conn.execute("PRAGMA recursive_triggers = ON")
     sub = ColdRebuildSubstrate(conn)
 
@@ -3103,7 +3109,7 @@ def test_hypothesis_multi_savepoint_nested_rollback_release_and_mid_tx_schema_dr
        `max_cache.values`, and `join_mgr.cache.values` match the SQLite
        `ColdRebuildSubstrate` oracle.
     """
-    conn = _setup_sqlite_trigger_cdc_oracle()
+    conn = _setup_sqlite_trigger_cdc_oracle(untyped=True)
     conn.execute("PRAGMA recursive_triggers = ON")
     sub = ColdRebuildSubstrate(conn)
 

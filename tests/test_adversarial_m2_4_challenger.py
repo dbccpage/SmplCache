@@ -604,11 +604,10 @@ def test_sqlite_rebuild_join_manager_failure_rolls_back() -> None:
     Verify transaction rollback and connection health.
     """
     sub = ColdRebuildSubstrate(backend="sqlite", database=":memory:")
-    sub.conn.execute("CREATE TABLE orders (id INT, customer_id INT, amount INT)")
-    sub.conn.execute("CREATE TABLE customers (id INT, region TEXT)")
-    sub.conn.execute("INSERT INTO orders VALUES (1, 10, 100)")
-    sub.conn.execute("INSERT INTO customers VALUES (10, 'east')")
-    sub.conn.commit()
+    # Seeded through the adapter: the test is about rollback, and a table
+    # it did not seed has unknown source types (unknown_source_provenance).
+    sub.create_and_seed_table("orders", [{"id": 1, "customer_id": 10, "amount": 100}])
+    sub.create_and_seed_table("customers", [{"id": 10, "region": "east"}])
 
     shape = parse_join_sql(
         "SELECT c.region, SUM(o.amount) FROM orders o "
@@ -644,10 +643,10 @@ def test_duckdb_rebuild_join_manager_failure_rolls_back() -> None:
     Verify transaction rollback and connection health.
     """
     sub = ColdRebuildSubstrate(backend="duckdb", database=":memory:")
-    sub.conn.execute("CREATE TABLE orders (id INT, customer_id INT, amount INT)")
-    sub.conn.execute("CREATE TABLE customers (id INT, region VARCHAR)")
-    sub.conn.execute("INSERT INTO orders VALUES (1, 10, 100)")
-    sub.conn.execute("INSERT INTO customers VALUES (10, 'east')")
+    # Seeded through the adapter: the test is about rollback, and a table
+    # it did not seed has unknown source types (unknown_source_provenance).
+    sub.create_and_seed_table("orders", [{"id": 1, "customer_id": 10, "amount": 100}])
+    sub.create_and_seed_table("customers", [{"id": 10, "region": "east"}])
 
     shape = parse_join_sql(
         "SELECT c.region, SUM(o.amount) FROM orders o "
@@ -679,11 +678,10 @@ def test_sqlite_rebuild_pool_failure_rolls_back() -> None:
     Verify transaction rollback and subsequent rebuild success.
     """
     sub = ColdRebuildSubstrate(backend="sqlite", database=":memory:")
-    sub.conn.execute("CREATE TABLE orders (id INT, customer_id INT, amount INT)")
-    sub.conn.execute("CREATE TABLE customers (id INT, region TEXT)")
-    sub.conn.execute("INSERT INTO orders VALUES (1, 10, 10)")
-    sub.conn.execute("INSERT INTO customers VALUES (10, 'east')")
-    sub.conn.commit()
+    # Seeded through the adapter: the test is about rollback, and a table
+    # it did not seed has unknown source types (unknown_source_provenance).
+    sub.create_and_seed_table("orders", [{"id": 1, "customer_id": 10, "amount": 10}])
+    sub.create_and_seed_table("customers", [{"id": 10, "region": "east"}])
 
     shape = parse_join_sql(
         "SELECT c.region, SUM(o.amount) FROM orders o "
@@ -717,10 +715,10 @@ def test_duckdb_rebuild_pool_failure_rolls_back() -> None:
     Verify transaction rollback and subsequent rebuild success.
     """
     sub = ColdRebuildSubstrate(backend="duckdb", database=":memory:")
-    sub.conn.execute("CREATE TABLE orders (id INT, customer_id INT, amount INT)")
-    sub.conn.execute("CREATE TABLE customers (id INT, region VARCHAR)")
-    sub.conn.execute("INSERT INTO orders VALUES (1, 10, 10)")
-    sub.conn.execute("INSERT INTO customers VALUES (10, 'east')")
+    # Seeded through the adapter: the test is about rollback, and a table
+    # it did not seed has unknown source types (unknown_source_provenance).
+    sub.create_and_seed_table("orders", [{"id": 1, "customer_id": 10, "amount": 10}])
+    sub.create_and_seed_table("customers", [{"id": 10, "region": "east"}])
 
     shape = parse_join_sql(
         "SELECT c.region, SUM(o.amount) FROM orders o "
@@ -754,11 +752,10 @@ def test_sqlite_rebuild_shape_failure_rolls_back() -> None:
     Verify transaction rollback and retry.
     """
     sub = ColdRebuildSubstrate(backend="sqlite", database=":memory:")
-    sub.conn.execute("CREATE TABLE orders (id INT, customer_id INT, amount INT)")
-    sub.conn.execute("CREATE TABLE customers (id INT, region TEXT)")
-    sub.conn.execute("INSERT INTO orders VALUES (1, 10, 15)")
-    sub.conn.execute("INSERT INTO customers VALUES (10, 'east')")
-    sub.conn.commit()
+    # Seeded through the adapter: the test is about rollback, and a table
+    # it did not seed has unknown source types (unknown_source_provenance).
+    sub.create_and_seed_table("orders", [{"id": 1, "customer_id": 10, "amount": 15}])
+    sub.create_and_seed_table("customers", [{"id": 10, "region": "east"}])
 
     shape = parse_join_sql(
         "SELECT c.region, SUM(o.amount) FROM orders o "
@@ -789,10 +786,10 @@ def test_duckdb_rebuild_shape_failure_rolls_back() -> None:
     Verify transaction rollback and retry.
     """
     sub = ColdRebuildSubstrate(backend="duckdb", database=":memory:")
-    sub.conn.execute("CREATE TABLE orders (id INT, customer_id INT, amount INT)")
-    sub.conn.execute("CREATE TABLE customers (id INT, region VARCHAR)")
-    sub.conn.execute("INSERT INTO orders VALUES (1, 10, 15)")
-    sub.conn.execute("INSERT INTO customers VALUES (10, 'east')")
+    # Seeded through the adapter: the test is about rollback, and a table
+    # it did not seed has unknown source types (unknown_source_provenance).
+    sub.create_and_seed_table("orders", [{"id": 1, "customer_id": 10, "amount": 15}])
+    sub.create_and_seed_table("customers", [{"id": 10, "region": "east"}])
 
     shape = parse_join_sql(
         "SELECT c.region, SUM(o.amount) FROM orders o "
@@ -824,10 +821,8 @@ def test_cold_rebuild_provider_failure_rolls_back() -> None:
     """
     for backend in ["sqlite", "duckdb"]:
         sub = ColdRebuildSubstrate(backend=backend, database=":memory:")
-        sub.conn.execute("CREATE TABLE items (id INT)")
-        sub.conn.execute("INSERT INTO items VALUES (1)")
-        if backend == "sqlite":
-            sub.conn.commit()
+        # Seeded through the adapter (see above).
+        sub.create_and_seed_table("items", [{"id": 1}])
 
         provider = sub.oracle_tables_provider(["items"])
 

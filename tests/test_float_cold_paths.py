@@ -96,12 +96,16 @@ def test_a_later_clean_rebuild_clears_the_uncacheable_mark():
     assert cache.values == {(): Decimal(7)}
 
 
+# Tables the adapter did not seed have untyped numeric columns here: SQLite
+# keeps each value as written, so the stored float is the written one. (With
+# a declared INTEGER or REAL type the adapter refuses them earlier, as
+# unknown_source_provenance.)
+
+
 def _float_join_substrate() -> ColdRebuildSubstrate:
     sub = ColdRebuildSubstrate()
-    sub.conn.execute(
-        "CREATE TABLE orders(id INTEGER, customer_id INTEGER, amount REAL)"
-    )
-    sub.conn.execute("CREATE TABLE customers(id INTEGER, tier TEXT)")
+    sub.conn.execute("CREATE TABLE orders(id, customer_id, amount)")
+    sub.conn.execute("CREATE TABLE customers(id, tier TEXT)")
     sub.conn.executemany(
         "INSERT INTO orders VALUES (?, ?, ?)", [(1, 10, 0.1), (2, 10, 0.2)]
     )
@@ -189,7 +193,7 @@ def test_verified_decimal_column_still_sums_exactly():
 
 def test_float_group_keys_are_refused_on_the_sql_path_too():
     sub = ColdRebuildSubstrate()
-    sub.conn.execute("CREATE TABLE amounts(region REAL, amount INTEGER)")
+    sub.conn.execute("CREATE TABLE amounts(region, amount)")
     sub.conn.execute("INSERT INTO amounts VALUES (0.5, 1)")
     shape = QueryShape(
         relation="amounts", agg_fn="sum", agg_col="amount", group_cols=("region",)
@@ -263,7 +267,7 @@ def test_an_uncacheable_cache_is_never_preserved():
 def _join_substrate(order_cols: str, orders: list[tuple]) -> ColdRebuildSubstrate:
     sub = ColdRebuildSubstrate()
     sub.conn.execute(f"CREATE TABLE orders({order_cols})")
-    sub.conn.execute("CREATE TABLE customers(id INTEGER, tier TEXT)")
+    sub.conn.execute("CREATE TABLE customers(id, tier TEXT)")
     marks = ", ".join("?" * len(orders[0]))
     sub.conn.executemany(f"INSERT INTO orders VALUES ({marks})", orders)
     sub.conn.execute("INSERT INTO customers VALUES (10, 'gold')")
@@ -277,19 +281,19 @@ def _join_substrate(order_cols: str, orders: list[tuple]) -> ColdRebuildSubstrat
         (  # a float in a predicate column
             "SELECT c.tier, SUM(o.amount) FROM orders o JOIN customers c "
             "ON o.customer_id = c.id WHERE o.price > 1 GROUP BY c.tier",
-            "id INTEGER, customer_id INTEGER, amount INTEGER, price REAL",
+            "id, customer_id, amount, price",
             [(1, 10, 5, 1.5)],
         ),
         (  # a float in a GROUP BY column
             "SELECT o.price, SUM(o.amount) FROM orders o JOIN customers c "
             "ON o.customer_id = c.id GROUP BY o.price",
-            "id INTEGER, customer_id INTEGER, amount INTEGER, price REAL",
+            "id, customer_id, amount, price",
             [(1, 10, 5, 1.5)],
         ),
         (  # a float join key
             "SELECT c.tier, COUNT(*) FROM orders o JOIN customers c "
             "ON o.customer_id = c.id GROUP BY c.tier",
-            "id INTEGER, customer_id REAL",
+            "id, customer_id",
             [(1, 10.0)],
         ),
     ],
@@ -307,9 +311,7 @@ def test_join_manager_float_refusals_keep_no_stale_value(sql, order_cols, orders
 
 
 def test_pool_float_join_key_refusal_drops_every_shape():
-    sub = _join_substrate(
-        "id INTEGER, customer_id REAL, amount INTEGER", [(1, 10.0, 1)]
-    )
+    sub = _join_substrate("id, customer_id, amount", [(1, 10.0, 1)])
     pool = _seeded_pool()
     with pytest.raises(FloatNotExact):
         sub.rebuild_shared_join_pool(pool)

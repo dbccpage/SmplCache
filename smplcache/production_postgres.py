@@ -33,6 +33,7 @@ from smplcache.production import (
     RedisMirror,
     _unique,
     control_origin_names,
+    control_origin_rows,
     digest,
     encode,
     postgres_incarnation,
@@ -572,7 +573,11 @@ class PostgresSource:
                 str(system[0]) == identity.incarnation.split(":")[0],
                 "source_incarnation_changed",
             )
-            existed = self._slot_exists()
+            # Under the claim lock: a slot already there is never this
+            # attempt's (an earlier attempt's kept slot, another consumer's,
+            # or one of unknown ownership), so it is refused by name and
+            # left alone rather than met by a duplicate-object error.
+            require(not self._slot_exists(), "bootstrap_slot_exists")
             try:
                 creation = replication.execute(
                     sql.SQL(
@@ -588,7 +593,7 @@ class PostgresSource:
                 # carries no creator identity, so ownership is unknown and
                 # the slot is never dropped here; it is reported.
                 try:
-                    if not existed and self._slot_exists():
+                    if self._slot_exists():
                         self._leaked("slot_creation_unknown")
                 except Exception as exc:
                     self._leaked("slot_creation_unknown", exc)
@@ -842,9 +847,12 @@ class PostgresSource:
         durable_offset: int,
         *,
         origins: Mapping[str, int] | None,
+        origin_xmins: Mapping[str, int] | None = None,
     ) -> tuple[dict[str, Any], int] | IdleBoundary:
         """The next committed transaction after the slot, or the idle frontier."""
-        batch = self.peek_many(identity, durable_offset, 1, origins=origins)
+        batch = self.peek_many(
+            identity, durable_offset, 1, origins=origins, origin_xmins=origin_xmins
+        )
         return batch if isinstance(batch, IdleBoundary) else batch[0]
 
     def _origin_names(self, conn: Any) -> list[str]:
@@ -857,20 +865,19 @@ class PostgresSource:
             )
         return self._control_origins
 
-    def _current_origin_ids(self, conn: Any) -> dict[str, int]:
-        return {
-            str(name): int(ident)
-            for name, ident in conn.execute(
-                "SELECT roname, roident FROM pg_replication_origin"
-                " WHERE roname = ANY(%s)",
-                (self._origin_names(conn),),
-            ).fetchall()
-        }
+    def _current_origins(self, conn: Any) -> dict[str, tuple[int, int]]:
+        ids, xmins = control_origin_rows(conn, self._origin_names(conn))
+        return {name: (ident, xmins[name]) for name, ident in ids.items()}
 
     def control_origin_ids(self) -> dict[str, int]:
         """This database's control origins that exist now, by name."""
+        return {name: row[0] for name, row in self.control_origin_rows().items()}
+
+    def control_origin_rows(self) -> dict[str, tuple[int, int]]:
+        """This database's control origins that exist now, by name: each
+        one's numeric identifier and catalog-row ``xmin``."""
         with self.connection(autocommit=True) as conn:
-            return self._current_origin_ids(conn)
+            return self._current_origins(conn)
 
     def peek_many(
         self,
@@ -879,21 +886,28 @@ class PostgresSource:
         max_transactions: int,
         *,
         origins: Mapping[str, int] | None,
+        origin_xmins: Mapping[str, int] | None = None,
     ) -> PeekedBatch | IdleBoundary:
         """Up to ``max_transactions`` consecutive committed transactions.
 
-        ``origins`` is the namespace's origin binding (``origin_ids`` of its
-        control document): the numeric identifier of each control origin
-        when its slot was bootstrapped. The decode filters exactly those
-        identifiers, and refuses with ``control_origin_replaced`` unless the
-        control origins that exist now are exactly those names with exactly
-        those identifiers. A dropped and recreated origin can get another
-        identifier, and an identifier freed by a drop can be reused by an
-        unrelated origin; filtering by the current name alone would then
-        decode undecoded control writes under the old identifier as source
-        transactions, and filtering old identifiers could drop real source
-        changes. So the namespace stays refused until a new snapshot binds
-        again.
+        ``origins`` and ``origin_xmins`` are the namespace's origin binding
+        (``origin_ids`` and ``origin_xmins`` of its control document): the
+        numeric identifier of each control origin when its slot was
+        bootstrapped, and the ``xmin`` of that origin's catalog row. The
+        decode filters exactly those identifiers, and refuses with
+        ``control_origin_replaced`` unless the control origins that exist now
+        are exactly those names, with exactly those identifiers, in exactly
+        those catalog rows. A dropped and recreated origin can get another
+        identifier, or (PostgreSQL gives out the lowest free one) the same
+        one after an unrelated origin used and released it; an identifier
+        freed by a drop can be reused by an unrelated origin. Filtering by
+        the current name alone would then decode undecoded control writes
+        under the old identifier as source transactions, and filtering the
+        bound identifier would drop the unrelated origin's source changes.
+        A recreated origin is always a new catalog row, so the namespace is
+        refused until a new snapshot binds again. Without ``origin_xmins``
+        (a binding by identifier only) this refuses with
+        ``control_origin_unbound``.
 
         wal2json format-version 1 emits one row per transaction, so the native
         ``upto_nchanges`` count is a transaction count. The rows are cut on the
@@ -916,12 +930,20 @@ class PostgresSource:
             if origins is None:
                 raise ProductionError("control_origin_unbound")
             # Exactly this database's control origins (pool and pre-pool),
-            # by the identifiers bound at bootstrap. Nothing is peeked unless
-            # they are all still there, unchanged, with no other one added.
+            # by the identifiers and catalog rows bound at bootstrap. Nothing
+            # is peeked unless they are all still there, unchanged, with no
+            # other one added.
+            current = self._current_origins(conn)
             require(
-                self._current_origin_ids(conn) == dict(origins),
+                {name: row[0] for name, row in current.items()} == dict(origins),
                 "control_origin_replaced",
             )
+            if origin_xmins is None:
+                raise ProductionError("control_origin_unbound")
+            bound = {
+                name: (ident, origin_xmins.get(name)) for name, ident in origins.items()
+            }
+            require(current == bound, "control_origin_replaced")
             origin = ",".join(str(ident) for ident in sorted(origins.values()))
             frontier_lsn = parse_postgres_lsn(frontier)
             if frontier_lsn is None:
@@ -941,10 +963,7 @@ class PostgresSource:
             # Checked again once decoded (a peek consumes nothing): a
             # replacement between the check above and the decode, whose WAL
             # the decode may already include, refuses the rows it produced.
-            require(
-                self._current_origin_ids(conn) == dict(origins),
-                "control_origin_replaced",
-            )
+            require(self._current_origins(conn) == bound, "control_origin_replaced")
             if not rows:
                 return IdleBoundary(frontier_lsn)
             batch: list[tuple[dict[str, Any], int]] = []
@@ -1261,7 +1280,7 @@ class PostgresWorker:
         # The bootstrap publication binds the identifiers it reads; if they
         # are not these, an origin was replaced while the slot was new, and
         # control writes under the old identifier may be in its WAL.
-        before = self.source.control_origin_ids()
+        before = self.source.control_origin_rows()
         with self.source.snapshot(p.identity, authority=p.authority) as (
             tables,
             offset,
@@ -1275,7 +1294,11 @@ class PostgresWorker:
                 lambda _: None,
                 observed_at=observed_at,
             )
-        if p.authority.view()[0].get("origin_ids") != before:
+        bound = p.authority.view()[0]
+        if {
+            name: (ident, (bound.get("origin_xmins") or {}).get(name))
+            for name, ident in (bound.get("origin_ids") or {}).items()
+        } != before:
             self._block("control_origin_replaced")
             raise ProductionError("control_origin_replaced")
         self.source.acknowledge(p.authority, p.identity, offset)
@@ -1292,16 +1315,21 @@ class PostgresWorker:
         p = self.publisher
         doc, observed_at = p.authority.view()
         require(doc["manifest"] is not None, "aligned_snapshot_required")
-        if doc.get("origin_ids") is None:
-            # A namespace an older release bootstrapped: it used only the
+        if doc.get("origin_ids") is None or doc.get("origin_xmins") is None:
+            # A namespace an older release bootstrapped (it used only the
             # pre-pool origin, so the pool is new and nothing in the slot
-            # can carry a pool origin's earlier identifier. Bind once.
+            # can carry a pool origin's earlier identifier), or one bound by
+            # identifier only before catalog rows were bound. Bind once.
             p.authority.bind_control_origins(p.lease)
             doc, observed_at = p.authority.view()
         previous = doc["manifest"]["offset"]
         try:
             batch = self.source.peek_many(
-                p.identity, previous, self.max_coalesce, origins=doc["origin_ids"]
+                p.identity,
+                previous,
+                self.max_coalesce,
+                origins=doc["origin_ids"],
+                origin_xmins=doc.get("origin_xmins"),
             )
             if isinstance(batch, IdleBoundary):
                 # Batch idle metadata writes so the worker does not continuously

@@ -117,6 +117,29 @@ _TEXT_SUM_REFUSED = "smplcache:invalid_evidence_type"
 
 _FINGERPRINT_MODULUS = 1 << 128
 
+# Per-table adapter bookkeeping. It describes what the database holds, so it
+# is restored whenever the database work it was changed for is rolled back.
+_TABLE_STATE = (
+    "_table_columns",
+    "_predicate_kinds",
+    "_table_decimal_cols",
+    "_table_float_cols",
+    "_table_untyped_null_cols",
+    "_table_col_types",
+    "_table_pk_cols",
+    "_table_fingerprints",
+    "_fingerprint_columns",
+    "_verified_tokens",
+)
+
+
+def _copy_state(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _copy_state(item) for key, item in value.items()}
+    if isinstance(value, set):
+        return set(value)
+    return value
+
 
 def _refuse_numeric_text(value: Any) -> None:
     """Refuse numeric text as a cold MIN/MAX value outside a decimal column.
@@ -275,11 +298,20 @@ class ColdRebuildSubstrate:
         # own share of the first and last. A table whose last comparison saw
         # the same token is not rescanned. DuckDB has no such counters, so
         # there every cold read compares the tables it reads.
+        #
+        # The token is per database, not per table: SQLite keeps no per-table
+        # change counter, so a write by anyone else to any table makes the
+        # next cold read of each table rescan it once (a Python hash per
+        # row). A connection that hides one of the counters has no token and
+        # is compared on every read.
         self._own_changes: int = 0
         self._own_schema_changes: int = 0
         self._verified_tokens: dict[str, Any] = {}
         self._snapshot_depth: int = 0
         self._snapshot_checked: set[str] = set()
+        # Tables whose bookkeeping a cold read changed (it may add a column),
+        # as they were before: restored if the read's snapshot rolls back.
+        self._snapshot_saved: dict[str, tuple[dict[str, Any], bool]] = {}
         self._write_depth: int = 0
         self._ddl_dirty: set[str] = set()
         self._table_untyped_null_cols: dict[str, set[str]] = {}
@@ -314,10 +346,14 @@ class ColdRebuildSubstrate:
             return None
         changes = getattr(self.conn, "total_changes", None)
         schema = self._schema_version()
+        data = self._data_version()
+        if changes is None or schema is None or data is None:
+            # A connection that hides a counter proves nothing: always compare.
+            return None
         return (
-            None if changes is None else int(changes) - self._own_changes,
-            self._data_version(),
-            None if schema is None else schema - self._own_schema_changes,
+            int(changes) - self._own_changes,
+            data,
+            schema - self._own_schema_changes,
         )
 
     @staticmethod
@@ -332,54 +368,85 @@ class ColdRebuildSubstrate:
         columns = ", ".join(_quote_ident(c) for c in self._fingerprint_columns[rel])
         return f"hash({columns})"
 
-    def _table_definition(self, rel: str) -> tuple[Any, ...]:
+    def _table_definition(self, rel: str) -> tuple[Any, ...] | None:
+        """What ``rel`` is, as the adapter's unqualified SQL resolves it.
+
+        The full DDL text is part of it: collations, constraints and foreign
+        keys change what SQL answers over the same stored rows. None when no
+        such table exists.
+        """
+        if self.backend == "duckdb":
+            # A temporary table shadows the current schema's; a same-named
+            # table in any other schema or database is a different table.
+            table = self.conn.execute(
+                "SELECT database_name, schema_name, table_oid, sql "
+                "FROM duckdb_tables() WHERE table_name = ? AND (temporary OR "
+                "(database_name = current_database() "
+                "AND schema_name = current_schema())) "
+                "ORDER BY temporary DESC LIMIT 1",
+                (rel,),
+            ).fetchone()
+            if table is None:
+                return None
+            columns = self.conn.execute(
+                "SELECT column_name, data_type FROM duckdb_columns() "
+                "WHERE database_name = ? AND schema_name = ? AND table_oid = ? "
+                "ORDER BY column_index",
+                tuple(table[:3]),
+            ).fetchall()
+            return (tuple(table), *(tuple(row) for row in columns))
+        master = self.conn.execute(
+            "SELECT type, sql FROM sqlite_temp_master WHERE name = ?1 COLLATE NOCASE "
+            "UNION ALL "
+            "SELECT type, sql FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
+            (rel,),
+        ).fetchone()
+        if master is None:
+            return None
+        info = self.conn.execute(f"PRAGMA table_info({_quote_ident(rel)})").fetchall()
+        return (tuple(master), *(tuple(row) for row in info))
+
+    def _scan_content(self, rel: str) -> tuple[int, int, int]:
+        """Row count and order-independent row-hash sum and xor of ``rel``.
+
+        A database error here is raised, never read as "no fingerprint": the
+        caller's transaction is rolled back and nothing is certified.
+        """
         q_table = _quote_ident(rel)
         if self.backend == "duckdb":
-            rows = self.conn.execute(
-                "SELECT c.table_oid, c.column_name, c.data_type "
-                "FROM duckdb_columns() c WHERE c.table_name = ? "
-                "ORDER BY c.table_oid, c.column_index",
-                (q_table[1:-1],),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(f"PRAGMA table_info({q_table})").fetchall()
-        return tuple(tuple(row) for row in rows)
+            expr = self._hash_sql(rel)
+            count, total, mixed = self.conn.execute(
+                f"SELECT count(*), sum({expr}::HUGEINT), bit_xor({expr}) "
+                f"FROM {q_table}"
+            ).fetchone()
+            return (int(count), int(total or 0), int(mixed or 0))
+        count, total = 0, 0
+        for row in self.conn.execute(f"SELECT * FROM {q_table}"):
+            count += 1
+            total += self._row_hash(row)
+        return (count, total % _FINGERPRINT_MODULUS, 0)
 
     def _scan_fingerprint(self, rel: str) -> tuple[Any, ...] | None:
         """The table's definition and content fingerprint as stored now."""
-        q_table = _quote_ident(rel)
-        try:
-            definition = self._table_definition(rel)
-            if not definition:
-                return None
-            if self.backend == "duckdb":
-                expr = self._hash_sql(rel)
-                count, total, mixed = self.conn.execute(
-                    f"SELECT count(*), sum({expr}::HUGEINT), bit_xor({expr}) "
-                    f"FROM {q_table}"
-                ).fetchone()
-                return (definition, int(count), int(total or 0), int(mixed or 0))
-            count, total = 0, 0
-            for row in self.conn.execute(f"SELECT * FROM {q_table}"):
-                count += 1
-                total += self._row_hash(row)
-            return (definition, count, total % _FINGERPRINT_MODULUS, 0)
-        except Exception:
+        definition = self._table_definition(rel)
+        if definition is None:
             return None
+        if self.backend == "duckdb":
+            self._fingerprint_columns[rel] = tuple(str(r[0]) for r in definition[1:])
+        return (definition, *self._scan_content(rel))
 
     def _rebaseline(self, rel: str) -> None:
-        """Take ``rel``'s fingerprint from the table: its content is observed."""
-        try:
-            definition = self._table_definition(rel)
-        except Exception:
-            definition = ()
-        if self.backend == "duckdb":
-            self._fingerprint_columns[rel] = tuple(str(row[1]) for row in definition)
+        """Take ``rel``'s fingerprint from the table: its content is observed.
+
+        A table whose fingerprint cannot be taken is refused, not untracked.
+        """
         fingerprint = self._scan_fingerprint(rel)
         self._ddl_dirty.discard(rel)
         if fingerprint is None:
             self._table_fingerprints.pop(rel, None)
+            self._fingerprint_columns.pop(rel, None)
             self._verified_tokens.pop(rel, None)
+            self._taint_table(rel)
             return
         self._table_fingerprints[rel] = fingerprint
         self._verified_tokens[rel] = self._change_token()
@@ -418,7 +485,13 @@ class ColdRebuildSubstrate:
         token = self._change_token()
         if token is not None and self._verified_tokens.get(rel) == token:
             return
-        if self._scan_fingerprint(rel) == self._table_fingerprints[rel]:
+        expected = self._table_fingerprints[rel]
+        # The definition first: the stored rows of a redefined table are not
+        # comparable (and its old columns may no longer exist to hash).
+        if (
+            self._table_definition(rel) == expected[0]
+            and (expected[0], *self._scan_content(rel)) == expected
+        ):
             self._verified_tokens[rel] = token
         else:
             self._taint_table(rel)
@@ -437,35 +510,76 @@ class ColdRebuildSubstrate:
             if self._snapshot_depth:
                 self._snapshot_checked.add(rel)
 
+    def _save_table_state(self, rel: str) -> tuple[dict[str, Any], bool]:
+        """Everything the adapter knows about ``rel``, to restore on a rollback."""
+        saved = {
+            name: _copy_state(getattr(self, name)[rel])
+            for name in _TABLE_STATE
+            if rel in getattr(self, name)
+        }
+        return saved, rel in self._unverified_tables
+
+    def _restore_table_state(
+        self, rel: str, state: tuple[dict[str, Any], bool]
+    ) -> None:
+        saved, was_refused = state
+        found_written = rel in self._unverified_tables
+        for name in _TABLE_STATE:
+            mapping = getattr(self, name)
+            if name in saved:
+                mapping[rel] = saved[name]
+            else:
+                mapping.pop(rel, None)
+        self._ddl_dirty.discard(rel)
+        self._unverified_tables.discard(rel)
+        if was_refused:
+            self._unverified_tables.add(rel)
+        elif found_written:
+            # Found written behind the adapter during the operation that
+            # failed: that is still true of the table.
+            self._taint_table(rel)
+
     @contextlib.contextmanager
-    def _write_transaction(self) -> Iterator[None]:
-        """One adapter write: its rows and its fingerprint move together.
+    def _write_transaction(self, *rels: str) -> Iterator[None]:
+        """One adapter write to ``rels``: rows and bookkeeping move together.
 
         The transaction is taken before the first statement (``BEGIN
         IMMEDIATE`` on SQLite), so no other connection writes between the
-        rows the adapter reads back and the rows it stores.
+        rows the adapter reads back and the rows it stores. If anything
+        fails, the database is rolled back and everything the adapter knows
+        about ``rels`` (columns, exact and float column sets, source kinds,
+        refusal marks, fingerprints) is put back as it was.
+
+        Inside a transaction the caller already opened, the adapter cannot
+        roll back: on failure it restores what it knew and compares the
+        tables with the database again before trusting them. On success it
+        commits, which also commits the caller's transaction.
         """
         if self._write_depth:
             yield
             return
         started = False
         if self.backend == "sqlite":
-            if getattr(self.conn, "in_transaction", None) is False:
-                self.conn.execute("BEGIN IMMEDIATE")
-                started = True
+            in_transaction = getattr(self.conn, "in_transaction", None)
+            if in_transaction is not True:
+                try:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    started = True
+                except Exception as error:
+                    # A connection that does not say whether a transaction is
+                    # open is asked; only "already open" is not an error.
+                    if in_transaction is False or "within a transaction" not in str(
+                        error
+                    ):
+                        raise
         elif self.backend == "duckdb" and not self._snapshot_depth:
             try:
                 self.conn.execute("BEGIN TRANSACTION")
                 started = True
             except Exception:
                 started = False  # the caller's transaction is already open
-        saved = (
-            dict(self._table_fingerprints),
-            dict(self._fingerprint_columns),
-            dict(self._verified_tokens),
-            self._own_changes,
-            self._own_schema_changes,
-        )
+        saved = {rel: self._save_table_state(rel) for rel in rels}
+        counters = (self._own_changes, self._own_schema_changes)
         self._write_depth += 1
         try:
             yield
@@ -480,13 +594,12 @@ class ColdRebuildSubstrate:
                     self.conn.execute("ROLLBACK")
                 except Exception:
                     pass
-                (
-                    self._table_fingerprints,
-                    self._fingerprint_columns,
-                    self._verified_tokens,
-                    self._own_changes,
-                    self._own_schema_changes,
-                ) = saved
+                self._own_changes, self._own_schema_changes = counters
+            for rel, state in saved.items():
+                self._restore_table_state(rel, state)
+                if not started:
+                    # What the caller's transaction keeps is unknown here.
+                    self._verified_tokens.pop(rel, None)
             raise
         finally:
             self._write_depth -= 1
@@ -699,6 +812,8 @@ class ColdRebuildSubstrate:
                     raise
         self._snapshot_depth = 1
         self._snapshot_checked = set()
+        self._snapshot_saved = {}
+        counters = (self._own_changes, self._own_schema_changes)
         try:
             yield
             if we_started:
@@ -709,10 +824,15 @@ class ColdRebuildSubstrate:
                     self.conn.execute("ROLLBACK")
                 except Exception:
                     pass
+                # A column the read added went with the rollback.
+                for rel, state in self._snapshot_saved.items():
+                    self._restore_table_state(rel, state)
+                self._own_changes, self._own_schema_changes = counters
             raise
         finally:
             self._snapshot_depth = 0
             self._snapshot_checked = set()
+            self._snapshot_saved = {}
 
     def _ensure_watermark_table(self) -> None:
         if not self._watermarks_initialized:
@@ -897,18 +1017,20 @@ class ColdRebuildSubstrate:
             col_types[c] = sql_t
             col_defs.append(f"{_quote_ident(c)} {sql_t}")
 
-        self._predicate_kinds[rel] = {
-            c: {self._scalar_kind(row.get(c)) for row in lower_rows} for c in col_order
-        }
-        self._table_columns[rel] = tuple(col_order)
-        self._table_decimal_cols[rel] = dec_cols
-        self._table_float_cols[rel] = float_cols
-        self._table_untyped_null_cols[rel] = untyped_null_cols
-        self._table_col_types[rel] = col_types
-        self._unverified_tables.discard(rel)
-        self._table_pk_cols[rel] = pk_col.lower()
-
-        with self._write_transaction():
+        with self._write_transaction(rel):
+            # With the table, or not at all: a reseed that fails leaves the
+            # old rows described by the old metadata.
+            self._predicate_kinds[rel] = {
+                c: {self._scalar_kind(row.get(c)) for row in lower_rows}
+                for c in col_order
+            }
+            self._table_columns[rel] = tuple(col_order)
+            self._table_decimal_cols[rel] = dec_cols
+            self._table_float_cols[rel] = float_cols
+            self._table_untyped_null_cols[rel] = untyped_null_cols
+            self._table_col_types[rel] = col_types
+            self._unverified_tables.discard(rel)
+            self._table_pk_cols[rel] = pk_col.lower()
             self._own_ddl(f"DROP TABLE IF EXISTS {q_table}")
             self._own_ddl(f"CREATE TABLE {q_table} ({', '.join(col_defs)})")
 
@@ -936,6 +1058,8 @@ class ColdRebuildSubstrate:
         for c_raw in cols:
             c = str(c_raw).lower()
             if c and c not in known_cols:
+                if self._snapshot_depth and not self._write_depth:
+                    self._snapshot_saved.setdefault(rel, self._save_table_state(rel))
                 self._table_ddl(
                     rel, f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} TEXT"
                 )
@@ -1117,7 +1241,7 @@ class ColdRebuildSubstrate:
             elif old_row and new_row:
                 op = "UPDATE"
 
-        with self._write_transaction():
+        with self._write_transaction(rel):
             self._apply_row_change(rel, op, eff_pk, old_row, new_row)
 
         if is_known_evt_id:
@@ -1147,7 +1271,9 @@ class ColdRebuildSubstrate:
             # holds now is the starting point for later comparisons.
             self._rebaseline(rel)
         tracked = rel in self._table_fingerprints
-        # Old SQLite has no RETURNING: compare, write, then re-take by a scan.
+        # Old SQLite (before 3.35) has no RETURNING: compare, write, then
+        # re-take by a scan. Correct, but every write there costs two scans
+        # of the table; the incremental path needs RETURNING.
         rescan = tracked and (
             self.backend == "sqlite" and sqlite3.sqlite_version_info < (3, 35, 0)
         )

@@ -624,13 +624,13 @@ def test_sqlite_column_definition_changed_behind_the_adapter_is_refused():
 
 def _count_scans(sub):
     scans = []
-    real = sub._scan_fingerprint
+    real = sub._scan_content
 
     def scan(rel):
         scans.append(rel)
         return real(rel)
 
-    sub._scan_fingerprint = scan
+    sub._scan_content = scan
     return scans
 
 

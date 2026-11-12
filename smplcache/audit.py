@@ -63,6 +63,13 @@ _PRODUCTION_COMMIT_FIELDS = {
     "payload_hash",
     "digest",
 }
+# A binding the runtime refused by name (no decision was certified for it).
+_PRODUCTION_UNSUPPORTED_REASONS = frozenset({"source_numeric_nonfinite"})
+_PRODUCTION_UNSUPPORTED_FIELDS = {"reason", "relation", "column"}
+_COLUMN = re.compile(r"[a-z_][a-z0-9_]*\Z")
+_RELATION = re.compile(r"[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?\Z")
+_MAX_IDENTIFIER = 127  # schema.relation: two 63-byte PostgreSQL identifiers
+_MAX_OFFSET = 2**64 - 1  # a PostgreSQL LSN is an unsigned 64-bit position
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _LSN = re.compile(r"[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}\Z")
 _TIME = re.compile(
@@ -116,7 +123,7 @@ def _time(value: Any) -> datetime:
 
 
 def _offset(value: Any) -> int:
-    if type(value) is not int or value < 0:
+    if type(value) is not int or not 0 <= value <= _MAX_OFFSET:
         raise AuditError("audit_production_offset_invalid")
     return value
 
@@ -129,6 +136,25 @@ def _production_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
         if kind is None:
             raise AuditError("audit_production_reason_unknown")
         return {"kind": kind, "reason": raw["reason"], "offset": _offset(raw["offset"])}
+    if fields == _PRODUCTION_UNSUPPORTED_FIELDS:
+        reason, relation, column = raw["reason"], raw["relation"], raw["column"]
+        if type(reason) is not str or reason not in _PRODUCTION_UNSUPPORTED_REASONS:
+            raise AuditError("audit_production_reason_unknown")
+        if (
+            type(relation) is not str
+            or type(column) is not str
+            or len(relation) > _MAX_IDENTIFIER
+            or len(column) > _MAX_IDENTIFIER
+            or not _RELATION.fullmatch(relation)
+            or not _COLUMN.fullmatch(column)
+        ):
+            raise AuditError("audit_production_receipt_invalid")
+        return {
+            "kind": "unsupported",
+            "reason": reason,
+            "relation": relation,
+            "column": column,
+        }
     # ``duplicate`` is the transient replay flag of Publisher.publish results.
     if fields - {"duplicate"} == _PRODUCTION_COMMIT_FIELDS:
         if "duplicate" in raw and type(raw["duplicate"]) is not bool:
@@ -152,6 +178,9 @@ def _production_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
             "transaction_id": transaction_id,
             "payload_hash": raw["payload_hash"],
             "digest": raw["digest"],
+            # A replayed publish is not a second commit: the flag is kept
+            # (and hashed) so the export tells the two apart.
+            **({"duplicate": True} if raw.get("duplicate") is True else {}),
         }
     raise AuditError("audit_receipt_envelope_invalid")
 
@@ -161,6 +190,7 @@ def _normalized_production(production: Any) -> dict[str, Any]:
         "bootstrap",
         "advance_idle",
         "commit",
+        "unsupported",
     ):
         raise AuditError("audit_receipt_envelope_invalid")
     body = {k: v for k, v in production.items() if k != "kind"}
@@ -186,6 +216,24 @@ def normalize_receipt(raw: Any) -> dict[str, Any]:
             "cache_key": cache_key,
             "recorded_at": recorded_at,
             "production": _normalized_production(raw["production"]),
+        }
+    if set(raw) == {"key", "kind", *_PRODUCTION_UNSUPPORTED_FIELDS}:
+        # A refused binding: named by its key, with no certificate to restate.
+        key = raw.pop("key")
+        if (
+            type(key) is not str
+            or not key
+            or (cache_key is not None and cache_key != key)
+        ):
+            raise AuditError("audit_cache_key_invalid")
+        if raw.pop("kind") != "unsupported":
+            raise AuditError("audit_receipt_envelope_invalid")
+        if recorded_at is not None:
+            _time(recorded_at)
+        return {
+            "cache_key": key,
+            "recorded_at": recorded_at,
+            "production": _production_receipt(raw),
         }
     if "certificate" not in raw and "offset" in raw:
         # Certificate fields never include an offset; this is a production receipt.
@@ -276,7 +324,9 @@ class Selection:
         value = self.since.removeprefix("lsn:")
         if _LSN.fullmatch(value):
             if "production" in receipt:
-                offset = receipt["production"]["offset"]
+                offset = receipt["production"].get("offset")
+                if offset is None:  # a refused binding carries no position
+                    raise AuditError("audit_lsn_unavailable")
                 clock = f"{offset >> 32:X}/{offset & 0xFFFFFFFF:X}"
             else:
                 clock = receipt["certificate"]["boundary_clock"]
@@ -340,6 +390,10 @@ def _blocks(source: TextIO, format: str) -> Iterator[dict[str, Any]]:
                     k: block.pop(k) for k in ("cache_key", "recorded_at") if k in block
                 }
                 if "production" in block:
+                    # A production row has no certificate cells; one that
+                    # carries any would be dropped unhashed, so refuse it.
+                    if cert:
+                        raise AuditError("audit_csv_row_ambiguous")
                     receipt["production"] = block.pop("production")
                 else:
                     receipt["certificate"] = cert

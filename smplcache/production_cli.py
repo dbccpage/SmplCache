@@ -28,6 +28,7 @@ from smplcache.production import (
 )
 from smplcache.production_postgres import PostgresSource, PostgresWorker
 from smplcache.production_runtime import Binding, RuntimeCatalog
+from smplcache.stateful_spec import POSTGRES_C_PROFILE
 
 OPTIONAL_FIELDS = frozenset({"max_coalesce"})
 DEFAULT_MAX_COALESCE = 64
@@ -95,7 +96,11 @@ def prepare(
             type(spec) is dict and set(spec) == {"key", "sql", "context"},
             "invalid_binding_configuration",
         )
-        parsed = parse_sql(spec["sql"], dialect="postgres")
+        # PostgresSource.inspect admits text columns only under the "C" or
+        # "POSIX" collation in a UTF-8 database, which is this text profile.
+        parsed = parse_sql(
+            spec["sql"], dialect="postgres", text_profile=POSTGRES_C_PROFILE
+        )
         require(
             parsed.is_supported and parsed.shape is not None,
             "configured_sql_not_admitted",

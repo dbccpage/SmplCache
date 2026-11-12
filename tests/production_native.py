@@ -1890,3 +1890,117 @@ def test_production_native_c_collation_utf8_order_and_grouping_match_postgres():
                 f'SELECT count(DISTINCT txt) FROM "{schema}".words'
             ).fetchone()[0]
         }
+
+
+def test_production_native_cli_binds_c_collation_text_end_to_end():
+    """The CLI path (config -> prepare -> worker) serves "C" text bindings."""
+    from smplcache import production_cli
+
+    values = ["café", "cafe", "café", "abc", "abc ", "abc  ", "", "é", "日本"]
+
+    def prepare(conn, schema):
+        conn.execute(
+            f'CREATE TABLE "{schema}".words (id INTEGER PRIMARY KEY, txt TEXT COLLATE "C")'
+        )
+        conn.execute(f'ALTER TABLE "{schema}".words REPLICA IDENTITY FULL')
+        for index, value in enumerate(values):
+            conn.execute(
+                f'INSERT INTO "{schema}".words VALUES (%s, %s)', (index, value)
+            )
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        conn, schema = s["conn"], s["schema"]
+        slot = "smplp_cli_" + uuid.uuid4().hex[:12]
+        namespace = "production-" + slot
+        config = {
+            "namespace": namespace,
+            "source_id": "pg",
+            "slot": slot,
+            "policy_version": "native-grants-v1",
+            "postgres_dsn_env": "SMPL_TEST_PG_DSN",
+            "redis_url_env": "SMPL_TEST_REDIS_URL",
+            "redis_cluster": False,
+            "limits": {},
+            "bindings": [
+                {
+                    "key": "distinct",
+                    "sql": f"SELECT COUNT(DISTINCT txt) FROM {schema}.words",
+                    "context": {},
+                },
+                {
+                    "key": "grouped",
+                    "sql": f"SELECT txt, COUNT(*) FROM {schema}.words GROUP BY txt",
+                    "context": {},
+                },
+            ],
+        }
+        source, catalog, identity, authority, mirror = production_cli.prepare(config)
+        try:
+            assert all(
+                b.shape.distinct_text_profile == "postgres_c" for b in catalog.bindings
+            )
+            lease = authority.acquire(identity, "cli-owner", 300_000)
+            worker = PostgresWorker(
+                source, catalog, Publisher(authority, identity, lease, mirror)
+            )
+            worker.bootstrap()
+            context = catalog.bindings[0].context.digest
+            reader = Reader(
+                authority,
+                identity,
+                TokenAuthority(b"native-test-key-only" * 2, namespace),
+                mirror,
+                source.authorizer(
+                    identity, {s["subject"]: frozenset({context})}, authority
+                ),
+            )
+
+            def check():
+                token = reader.tokens.issue(
+                    identity,
+                    subject=s["subject"],
+                    context=context,
+                    policy_epoch=authority.view()[0]["policy_epoch"],
+                )
+                distinct = reader.read("distinct", token)
+                assert distinct.hit, distinct.reason
+                assert distinct.value == {
+                    (): conn.execute(
+                        f'SELECT count(DISTINCT txt) FROM "{schema}".words'
+                    ).fetchone()[0]
+                }
+                grouped = reader.read("grouped", token)
+                assert grouped.hit, grouped.reason
+                assert dict(grouped.value) == dict(
+                    conn.execute(
+                        f'SELECT txt, count(*) FROM "{schema}".words GROUP BY txt'
+                    ).fetchall()
+                )
+                return grouped.value
+
+            before = check()
+            assert before["café"] == 2 and before["abc"] == 1 and before["abc "] == 1
+            conn.execute(
+                f"INSERT INTO \"{schema}\".words VALUES (100, 'abc '), (101, 'café')"
+            )
+            conn.execute(f"UPDATE \"{schema}\".words SET txt = 'abc  ' WHERE id = 3")
+            conn.execute(f'DELETE FROM "{schema}".words WHERE id = 1')
+            deadline = time.monotonic() + 30
+            while worker.poll():
+                assert time.monotonic() < deadline
+            after = check()
+            assert after["café"] == 3 and after["abc "] == 2 and after["abc  "] == 2
+            assert "abc" not in after and "cafe" not in after
+        finally:
+            authority.close()
+            source.close()
+            mirror.client.delete(mirror.prefix + "current")
+            mirror.client.close()
+            with __import__("psycopg").connect(s["dsn"], autocommit=True) as cleanup:
+                cleanup.execute(
+                    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name=%s",
+                    (slot,),
+                )
+                cleanup.execute(
+                    "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
+                )

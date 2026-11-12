@@ -106,16 +106,30 @@ def test_check_reports_the_namespaces_blocking_the_pool_cutover(
         client = Closable()
 
     class Source(Closable):
+        # ``check`` also arms the numeric guard from the live schema (PR #61).
+        def validate_catalog(self, catalog, schema):
+            assert schema == "s"
+            catalog.armed = True
+
         def backend_start_visible(self):
             return True
+
+    class Catalog:
+        armed = False
+
+        def numeric_report(self):
+            assert self.armed
+            return {"numeric_columns": {}, "warnings": []}
 
     identity = Identity("pg", "1:1:1", "slot", "q", "s", "sec", "bin")
     monkeypatch.setattr(
         cli,
         "prepare",
-        lambda config: (Source(), None, identity, Authority(), Mirror()),
+        lambda config: (Source(), Catalog(), identity, Authority(), Mirror()),
     )
     assert cli.main(["check", "--config", str(_write(tmp_path))]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["control_origin_cutover_blockers"] == ["old-a", "old-b"]
+    # Both reports are in one ``check`` output.
+    assert out["numeric_columns"] == {} and out["warnings"] == []
     assert out["dsn_role_sees_all_backend_start"] is True

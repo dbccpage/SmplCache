@@ -269,6 +269,13 @@ class ColdRebuildSubstrate:
         self._observed_changes: int = 0
         self._observed_data_version: int | None = None
         self._table_untyped_null_cols: dict[str, set[str]] = {}
+        # The catalog objects each seeded name resolved to right after the
+        # adapter's own DDL. Everything the adapter remembers about a table
+        # (decimal and float columns, observed kinds) describes that object
+        # only: a name now resolving to anything else (a view, a table
+        # re-created behind the adapter) verifies nothing. ``None`` is a
+        # table the adapter altered after it had already been replaced.
+        self._table_catalog_identity: dict[str, tuple[tuple[str, ...], ...] | None] = {}
         self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
         self._watermarks_initialized: bool = False
@@ -313,6 +320,66 @@ class ColdRebuildSubstrate:
                 kinds.setdefault(column, set()).add("float")
             dec_cols.clear()
         self._sync_observed_changes()
+
+    def _catalog_identity(self, rel: str) -> tuple[tuple[str, ...], ...] | None:
+        """Every catalog object the relation's name can resolve to, with its DDL.
+
+        Temp objects shadow main ones, so both are listed. ``None`` if the
+        catalog cannot be read.
+        """
+        name = _quote_ident(normalize_relation(rel))[1:-1].lower()
+        if self.backend == "sqlite":
+            sql = (
+                "SELECT 'main', type, sql FROM main.sqlite_master "
+                "WHERE lower(name) = ? UNION ALL "
+                "SELECT 'temp', type, sql FROM temp.sqlite_master "
+                "WHERE lower(name) = ?"
+            )
+        else:
+            sql = (
+                "SELECT database_name || '.' || schema_name, 'table', sql "
+                "FROM duckdb_tables() WHERE lower(table_name) = ? UNION ALL "
+                "SELECT database_name || '.' || schema_name, 'view', sql "
+                "FROM duckdb_views() WHERE lower(view_name) = ? AND NOT internal"
+            )
+        try:
+            rows = self.conn.execute(sql, (name, name)).fetchall()
+        except Exception:
+            return None
+        return tuple(sorted(tuple(str(x) for x in row) for row in rows))
+
+    def _record_catalog_identity(self, rel: str) -> None:
+        self._table_catalog_identity[rel] = self._catalog_identity(rel)
+
+    def _adapter_owns(self, rel: str) -> bool:
+        """Whether ``rel`` still resolves to exactly the table the adapter made."""
+        recorded = self._table_catalog_identity.get(normalize_relation(rel))
+        return recorded is not None and self._catalog_identity(rel) == recorded
+
+    def _adapter_ddl(self, rel: str, sql: str) -> None:
+        """Run the adapter's own DDL on ``rel`` and record the table it leaves.
+
+        DDL on a table that was already replaced behind the adapter does not
+        make it the adapter's table again.
+        """
+        owned = self._adapter_owns(rel)
+        self.conn.execute(sql)
+        if owned:
+            self._record_catalog_identity(rel)
+        else:
+            self._table_catalog_identity[rel] = None
+
+    def _require_adapter_tables(self, rels: Iterable[str]) -> None:
+        """Refuse a seeded relation whose name no longer resolves to the
+        adapter's table: its remembered provenance describes another object."""
+        for rel in rels:
+            rel = normalize_relation(rel)
+            if rel in self._table_columns and not self._adapter_owns(rel):
+                raise SourceTypeRefused(
+                    "Relation was replaced behind the adapter; column types "
+                    "cannot be verified (unverified_column_type)",
+                    reason="unverified_column_type",
+                )
 
     def _observed_kinds(self, rel: str, column: str) -> set[str]:
         kinds = self._predicate_kinds.get(normalize_relation(rel), {})
@@ -440,14 +507,29 @@ class ColdRebuildSubstrate:
         column is a float column (``a + 0`` over a REAL column whose floats
         the shape's predicate happens to exclude). If it holds no value at
         all, nothing verifies it. Otherwise the strict per-value sum judges
-        the exact values it holds.
+        the exact values it holds. A seeded name counts as the adapter's only
+        while it still resolves to the table the adapter made.
+
+        A column the catalog does not list is refused, except on the
+        adapter's own table, which adds it as a NULL placeholder before the
+        read.
         """
         stored = _quote_ident(column)[1:-1]
         declared = self._declared_column_types(rel).get(stored)
-        if declared is None:
-            return
-        declared = declared.strip().upper()
         seeded = normalize_relation(rel)
+        if declared is None:
+            if seeded in self._table_columns and self._adapter_owns(seeded):
+                # The adapter adds a column it has not seen yet as a NULL
+                # placeholder before it reads the relation.
+                return
+            # Not in the catalog: SQLite reads a double-quoted unknown column
+            # as a string literal, so nothing the engine returns is evidence.
+            raise SourceTypeRefused(
+                "Column is not in the relation; its type cannot be verified "
+                "(unverified_column_type)",
+                reason="unverified_column_type",
+            )
+        declared = declared.strip().upper()
         if self.backend != "sqlite":
             if declared in self._DUCKDB_FLOAT_TYPES:
                 is_float = True
@@ -465,7 +547,7 @@ class ColdRebuildSubstrate:
                     "(invalid_evidence_type)"
                 )
         elif not declared:
-            if seeded in self._table_columns:
+            if seeded in self._table_columns and self._adapter_owns(seeded):
                 return
             kinds = self._stored_value_kinds(rel, stored)
             if not kinds:
@@ -792,6 +874,7 @@ class ColdRebuildSubstrate:
 
         self.conn.execute(f"DROP TABLE IF EXISTS {q_table}")
         self.conn.execute(f"CREATE TABLE {q_table} ({', '.join(col_defs)})")
+        self._record_catalog_identity(rel)
 
         if lower_rows:
             placeholders = ", ".join(["?"] * len(col_order))
@@ -817,8 +900,8 @@ class ColdRebuildSubstrate:
         for c_raw in cols:
             c = str(c_raw).lower()
             if c and c not in known_cols:
-                self.conn.execute(
-                    f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} TEXT"
+                self._adapter_ddl(
+                    rel, f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} TEXT"
                 )
                 known_cols.append(c)
                 untyped_null_cols.add(c)
@@ -859,8 +942,8 @@ class ColdRebuildSubstrate:
                     new_t = "BIGINT" if self.backend == "duckdb" else "INTEGER"
                 else:
                     new_t = "TEXT"
-                self.conn.execute(
-                    f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} {new_t}"
+                self._adapter_ddl(
+                    rel, f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} {new_t}"
                 )
                 known_cols.append(c)
                 self._table_columns[rel] = tuple(known_cols)
@@ -887,17 +970,20 @@ class ColdRebuildSubstrate:
                 col_types[c] = new_t
                 if new_t != "TEXT":
                     if self.backend == "duckdb":
-                        self.conn.execute(
+                        self._adapter_ddl(
+                            rel,
                             f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
-                            f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})"
+                            f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})",
                         )
                     else:
                         try:
-                            self.conn.execute(
-                                f"ALTER TABLE {q_table} DROP COLUMN {_quote_ident(c)}"
+                            self._adapter_ddl(
+                                rel,
+                                f"ALTER TABLE {q_table} DROP COLUMN {_quote_ident(c)}",
                             )
-                            self.conn.execute(
-                                f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} {new_t}"
+                            self._adapter_ddl(
+                                rel,
+                                f"ALTER TABLE {q_table} ADD COLUMN {_quote_ident(c)} {new_t}",
                             )
                         except Exception:
                             pass
@@ -907,9 +993,10 @@ class ColdRebuildSubstrate:
                 if self.backend == "duckdb" and cur_t in ("BIGINT", "INTEGER", None):
                     new_t = "DECIMAL(38, 10)"
                     col_types[c] = new_t
-                    self.conn.execute(
+                    self._adapter_ddl(
+                        rel,
                         f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
-                        f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})"
+                        f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})",
                     )
             elif isinstance(v, float):
                 # A float revokes exact-decimal eligibility for good: stored
@@ -925,9 +1012,10 @@ class ColdRebuildSubstrate:
                 ):
                     new_t = "DOUBLE"
                     col_types[c] = new_t
-                    self.conn.execute(
+                    self._adapter_ddl(
+                        rel,
                         f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
-                        f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})"
+                        f"TYPE {new_t} USING TRY_CAST({_quote_ident(c)} AS {new_t})",
                     )
             elif not isinstance(v, (bool, int, float, Decimal)):
                 cur_t = col_types.get(c)
@@ -935,9 +1023,10 @@ class ColdRebuildSubstrate:
                     dec_cols.discard(c)
                     col_types[c] = "TEXT"
                     if self.backend == "duckdb":
-                        self.conn.execute(
+                        self._adapter_ddl(
+                            rel,
                             f"ALTER TABLE {q_table} ALTER COLUMN {_quote_ident(c)} "
-                            f"TYPE TEXT USING CAST({_quote_ident(c)} AS TEXT)"
+                            f"TYPE TEXT USING CAST({_quote_ident(c)} AS TEXT)",
                         )
 
     def apply_write_event(
@@ -1048,6 +1137,7 @@ class ColdRebuildSubstrate:
     ) -> list[dict[str, Any]]:
         self._audit_unobserved_writes()
         rel = normalize_relation(table_name)
+        self._require_adapter_tables((rel,))
         q_table = _quote_ident(rel)
         cur = self.conn.execute(f"SELECT * FROM {q_table}")
         col_names = [str(desc[0]).lower() for desc in cur.description]
@@ -1337,6 +1427,14 @@ class ColdRebuildSubstrate:
                 self._require_group_kinds(s_rel, column)
         else:
             self._require_join_provenance(shape)
+        # After the type checks (an observed float is named first): what the
+        # adapter remembers (decimal columns read through SMPL_DEC_SUM) holds
+        # only while each name still resolves to the table it made.
+        self._require_adapter_tables(
+            (shape.relation,)
+            if isinstance(shape, QueryShape)
+            else self._shape_relations(shape).values()
+        )
         if isinstance(shape, QueryShape) and (
             shape.aggregate_filter is not None or not self._sql_predicate_safe(shape)
         ):
@@ -1867,6 +1965,7 @@ class ColdRebuildSubstrate:
             return ext_cache
 
         rel = normalize_relation(shape.relation)
+        self._require_adapter_tables((rel,))
         dec_cols = self._table_decimal_cols.get(rel, set())
         float_cols = self._table_float_cols.get(rel, set())
         sql, group_col_keys = self.build_extremum_window_sql(ext_cache)

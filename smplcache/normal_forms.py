@@ -1844,30 +1844,59 @@ class SortedMultisetExtremumCache:
         return cache
 
     def rebuild(self, rows: Sequence[Mapping[str, Any]]) -> None:
-        self.values.clear()
-        self._windows.clear()
-        self._group_counts.clear()
+        """Rebuild from ``rows``, all or nothing.
+
+        The windows are built aside and adopted only once every row is
+        folded. A refused or failed rebuild leaves the cache empty,
+        invalidated and unseeded, so no later event can PRESERVE or REPAIR a
+        partial window; a refusal also names itself in ``uncacheable_reason``.
+        """
+        agg_col = (self.shape.agg_col or "").lower()
+        candidate = SortedMultisetExtremumCache(
+            shape=self.shape,
+            agg_fn=self.agg_fn,
+            max_window_per_group=self.max_window_per_group,
+            window_size=self.window_size,
+        )
+        try:
+            if not agg_col:
+                raise ValueError("SortedMultisetExtremumCache requires shape.agg_col")
+            for row in rows:
+                lower_row = {str(k).lower(): v for k, v in row.items()}
+                if not self.shape.predicate.matches(lower_row):
+                    continue
+                raw_v = lower_row.get(agg_col)
+                if raw_v is None:
+                    continue
+                comp_v = _comparable_extremum_val(raw_v)
+                g_key = self.shape.extract_group_key(lower_row)
+                candidate._insert_into_group(g_key, comp_v)
+        except BaseException as exc:
+            self.values.clear()
+            self._windows.clear()
+            self._group_counts.clear()
+            self._truncated_groups.clear()
+            self._truncation_bound.clear()
+            self.is_invalidated = True
+            self._from_rows = False
+            if isinstance(exc, SourceTypeRefused):
+                self.uncacheable_reason = exc.reason
+            raise
+
+        candidate._refresh_all_values()
+        # In place: callers may hold these containers.
+        for mine, built in (
+            (self.values, candidate.values),
+            (self._windows, candidate._windows),
+            (self._group_counts, candidate._group_counts),
+            (self._truncation_bound, candidate._truncation_bound),
+        ):
+            mine.clear()
+            mine.update(built)
         self._truncated_groups.clear()
-        self._truncation_bound.clear()
+        self._truncated_groups.update(candidate._truncated_groups)
         self.is_invalidated = False
         self._from_rows = True
-
-        agg_col = (self.shape.agg_col or "").lower()
-        if not agg_col:
-            raise ValueError("SortedMultisetExtremumCache requires shape.agg_col")
-
-        for row in rows:
-            lower_row = {str(k).lower(): v for k, v in row.items()}
-            if not self.shape.predicate.matches(lower_row):
-                continue
-            raw_v = lower_row.get(agg_col)
-            if raw_v is None:
-                continue
-            comp_v = _comparable_extremum_val(raw_v)
-            g_key = self.shape.extract_group_key(lower_row)
-            self._insert_into_group(g_key, comp_v)
-
-        self._refresh_all_values()
         # A clean rebuild is the only way a refused cache becomes cacheable.
         self.uncacheable_reason = None
 

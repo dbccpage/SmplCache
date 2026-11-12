@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, localcontext
 from enum import Enum
+import math
 import re
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
@@ -109,6 +110,19 @@ class FloatKey:
         """The one spelling of this key: ``-0.0`` equals ``0.0`` and hashes
         alike, so wire forms write zero unsigned (a choice, not arithmetic)."""
         return 0.0 if self.value == 0 else self.value
+
+    def finite_wire_value(self) -> float:
+        """``canonical_value()`` for a wire, refusing what no wire may carry.
+
+        Shared by every wire that writes or reads a float key (the production
+        state blob and the store adapter's typed entries): a key must hold a
+        float, and a finite one (JSON has no NaN or Infinity).
+        """
+        if type(self.value) is not float:
+            raise TypeError("invalid_float_key")
+        if not math.isfinite(self.value):
+            raise ValueError("nonfinite_float_key")
+        return self.canonical_value()
 
 
 def _to_decimal(val: Any) -> Decimal:

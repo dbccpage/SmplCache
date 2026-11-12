@@ -1915,3 +1915,80 @@ def test_production_native_unbound_relation_writes_are_not_decoded():
             s["authority"].view()[0]["generation"] - generation <= 1
         ), "noise must not advance generations per transaction"
         assert_oracle(s)
+
+
+def _write_under_origin(stack, origin, sql):
+    """Commit ``sql`` with ``origin`` as the session's replication origin."""
+    import psycopg
+
+    with psycopg.connect(stack["dsn"]) as writer:
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                writer.execute(
+                    "SELECT pg_replication_origin_session_setup(%s)", (origin,)
+                )
+                break
+            except psycopg.errors.ObjectInUse:
+                # Another worker's control write holds the shared legacy origin.
+                writer.rollback()
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+        writer.execute(sql)
+        writer.commit()
+        writer.execute("SELECT pg_replication_origin_session_reset()")
+        writer.commit()
+
+
+def test_production_native_control_origin_filter_is_legacy_aware_and_database_exact():
+    """SUC-2 upgrade path: control writes under the pre-upgrade per-database
+    origin stay filtered; an origin of another database whose OID merely
+    starts with this one's (``<oid>7_...``) is never filtered."""
+    from smplcache.production import CONTROL_ORIGIN_PREFIX
+
+    with native() as s:
+        conn, items = s["conn"], f'"{s["schema"]}".items'
+        oid = conn.execute(
+            "SELECT oid::text FROM pg_database WHERE datname=current_database()"
+        ).fetchone()[0]
+        legacy = CONTROL_ORIGIN_PREFIX + oid
+        foreign = CONTROL_ORIGIN_PREFIX + oid + "7_" + "0" * 16
+        created = []
+        for name in (legacy, foreign):
+            if not conn.execute(
+                "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (name,)
+            ).fetchone():
+                conn.execute("SELECT pg_replication_origin_create(%s)", (name,))
+                created.append(name)
+        try:
+            _write_under_origin(s, legacy, f"UPDATE {items} SET amount=999 WHERE id=1")
+            _write_under_origin(s, foreign, f"UPDATE {items} SET amount=777 WHERE id=2")
+            catch_up(s)
+            one = s["reader"].read("tenant-1", grant(s, 1))
+            two = s["reader"].read("tenant-2", grant(s, 2))
+            assert one.hit and one.value == {(): Decimal(10)}, one
+            assert two.hit and two.value == {(): Decimal(777)}, two
+        finally:
+            for name in created:
+                conn.execute("SELECT pg_replication_origin_drop(%s)", (name,))
+
+
+def test_production_native_post_commit_bootstrap_failure_keeps_the_slot():
+    """SUC-1: once the bootstrap generation is durable, its slot is in use."""
+    from smplcache.production import PostCommitError
+
+    with native(bootstrap=False) as s:
+
+        def fault(point):
+            if point == "after_mirror":
+                raise ProductionError("injected_after_commit")
+
+        s["publisher"].fault = fault
+        with pytest.raises(PostCommitError, match="injected_after_commit"):
+            s["worker"].bootstrap()
+        assert s["authority"].view()[0]["manifest"] is not None
+        assert _slot_exists(s)
+        s["publisher"].fault = lambda _: None
+        s["worker"].recover()
+        assert_oracle(s)

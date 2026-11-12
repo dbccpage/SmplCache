@@ -1848,8 +1848,11 @@ class SortedMultisetExtremumCache:
 
         The windows are built aside and adopted only once every row is
         folded. A refused or failed rebuild leaves the cache empty,
-        invalidated and unseeded, so no later event can PRESERVE or REPAIR a
-        partial window; a refusal also names itself in ``uncacheable_reason``.
+        invalidated and unseeded, so no later event can REPAIR a partial
+        window; a refusal also names itself in ``uncacheable_reason``. Any
+        other failure leaves no reason: the cache is still empty and
+        invalidated (an unrelated relation's event may PRESERVE it, which
+        serves nothing).
         """
         agg_col = (self.shape.agg_col or "").lower()
         candidate = SortedMultisetExtremumCache(

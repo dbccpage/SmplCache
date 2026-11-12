@@ -273,9 +273,12 @@ class ColdRebuildSubstrate:
         # adapter's own DDL. Everything the adapter remembers about a table
         # (decimal and float columns, observed kinds) describes that object
         # only: a name now resolving to anything else (a view, a table
-        # re-created behind the adapter) verifies nothing. ``None`` is a
-        # table the adapter altered after it had already been replaced.
+        # re-created behind the adapter, a trigger attached to it) verifies
+        # nothing.
         self._table_catalog_identity: dict[str, tuple[tuple[str, ...], ...] | None] = {}
+        # Seeded tables the adapter wrote or altered while they were not its
+        # own: refused until seeded again.
+        self._table_identity_revoked: set[str] = set()
         self._table_col_types: dict[str, dict[str, str]] = {}
         self._table_pk_cols: dict[str, str] = {}
         self._watermarks_initialized: bool = False
@@ -313,48 +316,69 @@ class ColdRebuildSubstrate:
             or version == self._observed_data_version
         ):
             return
+        self._revoke_exact_provenance()
+        self._sync_observed_changes()
+
+    def _revoke_exact_provenance(self) -> None:
+        """Withdraw exact-decimal eligibility everywhere, for good."""
         for rel, dec_cols in self._table_decimal_cols.items():
             self._table_float_cols.setdefault(rel, set()).update(dec_cols)
             kinds = self._predicate_kinds.get(rel, {})
             for column in dec_cols:
                 kinds.setdefault(column, set()).add("float")
             dec_cols.clear()
-        self._sync_observed_changes()
 
     def _catalog_identity(self, rel: str) -> tuple[tuple[str, ...], ...] | None:
-        """Every catalog object the relation's name can resolve to, with its DDL.
+        """Every catalog object the relation's name resolves to or that is
+        attached to it, with its DDL.
 
-        Temp objects shadow main ones, so both are listed. ``None`` if the
-        catalog cannot be read.
+        On SQLite that is every ``sqlite_master`` row, main and temp (temp
+        objects shadow main ones), named like the relation or whose
+        ``tbl_name`` is the relation: triggers and indexes included. A
+        trigger can rewrite values inside the adapter's own write, where the
+        write audit counts its changes as the adapter's. DuckDB has no
+        triggers; its indexes are listed, and defaults and generated columns
+        are part of the table's DDL. ``None`` if the catalog cannot be read.
         """
         name = _quote_ident(normalize_relation(rel))[1:-1].lower()
         if self.backend == "sqlite":
-            sql = (
-                "SELECT 'main', type, sql FROM main.sqlite_master "
-                "WHERE lower(name) = ? UNION ALL "
-                "SELECT 'temp', type, sql FROM temp.sqlite_master "
-                "WHERE lower(name) = ?"
+            sql = " UNION ALL ".join(
+                f"SELECT '{schema}', type, name, sql FROM {schema}.sqlite_master "
+                "WHERE lower(name) = ? OR lower(tbl_name) = ?"
+                for schema in ("main", "temp")
             )
+            params: tuple[str, ...] = (name,) * 4
         else:
             sql = (
-                "SELECT database_name || '.' || schema_name, 'table', sql "
-                "FROM duckdb_tables() WHERE lower(table_name) = ? UNION ALL "
-                "SELECT database_name || '.' || schema_name, 'view', sql "
-                "FROM duckdb_views() WHERE lower(view_name) = ? AND NOT internal"
+                "SELECT database_name || '.' || schema_name, 'table', table_name, "
+                "sql FROM duckdb_tables() WHERE lower(table_name) = ? UNION ALL "
+                "SELECT database_name || '.' || schema_name, 'view', view_name, "
+                "sql FROM duckdb_views() WHERE lower(view_name) = ? "
+                "AND NOT internal UNION ALL "
+                "SELECT database_name || '.' || schema_name, 'index', index_name, "
+                "sql FROM duckdb_indexes() WHERE lower(table_name) = ?"
             )
+            params = (name,) * 3
         try:
-            rows = self.conn.execute(sql, (name, name)).fetchall()
+            rows = self.conn.execute(sql, params).fetchall()
         except Exception:
             return None
         return tuple(sorted(tuple(str(x) for x in row) for row in rows))
 
     def _record_catalog_identity(self, rel: str) -> None:
         self._table_catalog_identity[rel] = self._catalog_identity(rel)
+        self._table_identity_revoked.discard(rel)
 
     def _adapter_owns(self, rel: str) -> bool:
-        """Whether ``rel`` still resolves to exactly the table the adapter made."""
-        recorded = self._table_catalog_identity.get(normalize_relation(rel))
-        return recorded is not None and self._catalog_identity(rel) == recorded
+        """Whether ``rel`` still resolves to exactly the table the adapter made,
+        with nothing attached to it that the adapter did not leave there."""
+        rel = normalize_relation(rel)
+        recorded = self._table_catalog_identity.get(rel)
+        return (
+            rel not in self._table_identity_revoked
+            and recorded is not None
+            and self._catalog_identity(rel) == recorded
+        )
 
     def _adapter_ddl(self, rel: str, sql: str) -> None:
         """Run the adapter's own DDL on ``rel`` and record the table it leaves.
@@ -367,7 +391,82 @@ class ColdRebuildSubstrate:
         if owned:
             self._record_catalog_identity(rel)
         else:
-            self._table_catalog_identity[rel] = None
+            self._table_identity_revoked.add(rel)
+
+    def _foreign_triggers(self, rel: str) -> bool:
+        """Whether a trigger the adapter did not see at its last DDL is attached
+        to ``rel`` (any trigger, if it never seeded ``rel``)."""
+        current = self._catalog_identity(rel)
+        if current is None:
+            return True
+        recorded = set(self._table_catalog_identity.get(rel) or ())
+        return any(row[1] == "trigger" and row not in recorded for row in current)
+
+    def _guard_adapter_write(self, rel: str) -> None:
+        """Run before the adapter's own write to ``rel``.
+
+        A foreign trigger fires inside that write, on any table, and the
+        write audit counts its changes as the adapter's: exact-decimal
+        eligibility is withdrawn everywhere. A seeded table written while it
+        is not the adapter's stays refused until it is seeded again, even if
+        the foreign object is later dropped. (SQLite only: DuckDB has no
+        triggers, and no write audit.)
+        """
+        if self.backend != "sqlite":
+            return
+        if rel in self._table_columns and not self._adapter_owns(rel):
+            self._table_identity_revoked.add(rel)
+        if self._foreign_triggers(rel):
+            self._revoke_exact_provenance()
+
+    def _require_catalog_columns(self, rel: str, columns: Iterable[str]) -> None:
+        """Refuse a column the shape reads that the relation does not have.
+
+        SQLite reads a double-quoted unknown column as a string literal, so a
+        missing column would be certified as its own name. The adapter's own
+        table adds such a column as a NULL placeholder before it reads.
+        """
+        rel = normalize_relation(rel)
+        if rel in self._table_columns and self._adapter_owns(rel):
+            return
+        declared = self._declared_column_types(rel)
+        for column in columns:
+            if _quote_ident(column)[1:-1].lower() not in declared:
+                raise SourceTypeRefused(
+                    "Column is not in the relation; its type cannot be verified "
+                    "(unverified_column_type)",
+                    reason="unverified_column_type",
+                )
+
+    def _shape_columns(
+        self, shape: QueryShape | MultiTableJoinShape
+    ) -> dict[str, set[str]]:
+        """The columns each relation of the shape is read for."""
+        if isinstance(shape, QueryShape):
+            return {
+                normalize_relation(shape.relation): set(shape.required_evidence())
+                | set(shape.aggregate_cols)
+            }
+        qual_to_rel = self._shape_relations(shape)
+        base_rel = normalize_relation(shape.base_relation)
+        out: dict[str, set[str]] = {rel: set() for rel in qual_to_rel.values()}
+
+        def add(qualifier: str, column: str) -> None:
+            rel = qual_to_rel.get(qualifier.lower(), base_rel)
+            out.setdefault(rel, set()).add(column.lower())
+
+        for j in shape.joins:
+            add(j.left_qualifier, j.left_key)
+            out.setdefault(normalize_relation(j.right_relation), set()).add(
+                j.right_key.lower()
+            )
+        if shape.agg_col is not None:
+            add(*shape.agg_col)
+        for q, c in shape.group_cols:
+            add(q, c)
+        for q, c, _, _ in shape.predicate_terms:
+            add(q, c)
+        return out
 
     def _require_adapter_tables(self, rels: Iterable[str]) -> None:
         """Refuse a seeded relation whose name no longer resolves to the
@@ -1081,6 +1180,8 @@ class ColdRebuildSubstrate:
             elif old_row and new_row:
                 op = "UPDATE"
 
+        if op in ("TRUNCATE", "INSERT", "DELETE", "UPDATE"):
+            self._guard_adapter_write(rel)
         if op == "TRUNCATE":
             self.conn.execute(f"DELETE FROM {q_table}")
         elif op == "INSERT" and new_row:
@@ -1141,6 +1242,16 @@ class ColdRebuildSubstrate:
         q_table = _quote_ident(rel)
         cur = self.conn.execute(f"SELECT * FROM {q_table}")
         col_names = [str(desc[0]).lower() for desc in cur.description]
+        if (
+            typed_columns is not None
+            and rel not in self._table_columns
+            and not set(typed_columns) <= set(col_names)
+        ):
+            raise SourceTypeRefused(
+                "Column is not in the relation; its type cannot be verified "
+                "(unverified_column_type)",
+                reason="unverified_column_type",
+            )
         dec_cols = self._table_decimal_cols.get(rel, set())
         relevant = set(col_names) if typed_columns is None else set(typed_columns)
         kinds = self._predicate_kinds.get(rel, {})
@@ -1415,6 +1526,10 @@ class ColdRebuildSubstrate:
         if isinstance(shape, QueryShape):
             require_bound(shape)
         self._audit_unobserved_writes()
+        # First: a missing column reads as a string literal, which every later
+        # type check would misname.
+        for rel, columns in self._shape_columns(shape).items():
+            self._require_catalog_columns(rel, columns)
         if isinstance(shape, QueryShape):
             # Adapter-observed provenance, not storage affinity: SQLite stores
             # the string "2" in an INTEGER column as 2, which the exact fold
@@ -1966,6 +2081,7 @@ class ColdRebuildSubstrate:
 
         rel = normalize_relation(shape.relation)
         self._require_adapter_tables((rel,))
+        self._require_catalog_columns(rel, shape.required_evidence())
         dec_cols = self._table_decimal_cols.get(rel, set())
         float_cols = self._table_float_cols.get(rel, set())
         sql, group_col_keys = self.build_extremum_window_sql(ext_cache)

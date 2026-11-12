@@ -92,8 +92,8 @@ _VIEW = "CREATE VIEW amounts AS SELECT 1 AS id, a + 0 AS amount FROM base"
             "unverified_column_type",
         ),
         # The same columns re-created by other DDL. (Identical DDL text with no
-        # row write is an empty table of the adapter's types; a row write is
-        # caught by the write audit.)
+        # row write is an empty table of the adapter's types; on SQLite a row
+        # write is caught by the write audit. DuckDB has no write audit.)
         (
             (
                 "DROP TABLE amounts",

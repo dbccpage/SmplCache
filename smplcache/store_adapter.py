@@ -148,10 +148,20 @@ def _encode_typed_item(val: Any) -> dict[str, Any]:
     raise TypeError(f"Unsupported cache wire type: {type(val).__name__}")
 
 
+def _refuse_json_constant(token: str) -> Any:
+    raise ValueError(f"nonfinite_json:{token}")
+
+
 def _decode_typed_item(item: Any) -> Any:
     if not isinstance(item, dict) or "t" not in item:
         return item
     t, v = item.get("t"), item.get("v")
+    if t == "float_key":
+        # Exactly what the encoder writes: a finite JSON float (never null, an
+        # int or a string). ``-0.0`` is read as its one spelling, ``0.0``.
+        if type(v) is not float:
+            raise ValueError("invalid_float_key")
+        return FloatKey(FloatKey(v).finite_wire_value())
     if t == "null_group":
         return NULL_GROUP_KEY
     if t == "null" or v is None:
@@ -162,12 +172,6 @@ def _decode_typed_item(item: Any) -> Any:
         return int(v)  # type: ignore[arg-type]
     if t == "float":
         return float(v)  # type: ignore[arg-type]
-    if t == "float_key":
-        if type(v) not in (int, float):
-            raise ValueError("invalid_float_key")
-        key = FloatKey(float(v))  # type: ignore[arg-type]
-        key.finite_wire_value()
-        return key
     if t == "decimal":
         return Decimal(str(v))
     if t == "str":
@@ -235,6 +239,31 @@ def _extract_runtime_values(
     if isinstance(runtime_state, JoinCacheManager):
         return dict(runtime_state.cache.values)
     return dict(runtime_state.values)
+
+
+def _is_servable(
+    runtime_state: (
+        AggregateCache
+        | JoinCacheManager
+        | SortedMultisetExtremumCache
+        | TopKCache
+        | SetCache
+    ),
+) -> bool:
+    """Whether the state's values are an answer a reader may be served."""
+    if isinstance(runtime_state, JoinCacheManager):
+        return (
+            not runtime_state.aux_state.is_invalidated
+            and runtime_state.cache.uncacheable_reason is None
+        )
+    if isinstance(runtime_state, AggregateCache):
+        return runtime_state.uncacheable_reason is None
+    if isinstance(runtime_state, SortedMultisetExtremumCache):
+        return (
+            not runtime_state.is_invalidated
+            and runtime_state.uncacheable_reason is None
+        )
+    return not runtime_state.is_invalidated
 
 
 class SmplCacheStore(ABC):
@@ -529,7 +558,9 @@ class RedisStoreAdapter(SmplCacheStore):
             return None
         if isinstance(value, bytes):
             value = value.decode("utf-8")
-        parsed = json.loads(value)
+        # The writer never emits NaN/Infinity (allow_nan=False); a stored one
+        # was planted, and is refused rather than read as a value.
+        parsed = json.loads(value, parse_constant=_refuse_json_constant)
         if isinstance(parsed, dict) and parsed.get("__v") == 1 and "entries" in parsed:
             return _deserialize_cache_values(parsed)
         return parsed
@@ -964,7 +995,13 @@ class RegisteredShapesRegistry:
         self._rebuild_refusals.pop(shape.name, None)
         if runtime_state is not None:
             self.runtime_states[shape.name] = runtime_state
-            self.store.set(shape.name, _extract_runtime_values(runtime_state))
+            if _is_servable(runtime_state):
+                self.store.set(shape.name, _extract_runtime_values(runtime_state))
+            else:
+                # A stored ``{}`` reads as a cached empty answer. An unbuilt,
+                # invalidated or refused state has no answer: readers must
+                # find no key and go to origin, as after an INVALIDATE.
+                self.store.delete(shape.name)
         else:
             self.runtime_states.pop(shape.name, None)
             if initial_value is not _UNSET:
@@ -1190,8 +1227,11 @@ class RegisteredShapesRegistry:
         """The shape's eligibility now: the refusal fields if it cannot serve.
 
         A cache that carries ``uncacheable_reason`` is its own record (it is
-        also cleared by rebuilds made outside the registry); a top-k or set
-        state is refused while it stays invalidated after a refused rebuild.
+        also cleared by rebuilds made outside the registry, and checkpointed);
+        a top-k or set state is refused while it stays invalidated after a
+        refused rebuild. That record lives in this registry only: a new
+        registry over the same state reports no refusal (telemetry only, as
+        nothing is published for an invalidated state).
         """
         runtime_state = self.runtime_states.get(name)
         cache = (
@@ -1199,18 +1239,16 @@ class RegisteredShapesRegistry:
             if isinstance(runtime_state, JoinCacheManager)
             else runtime_state
         )
-        recorded = self._rebuild_refusals.get(name)
         if isinstance(cache, (AggregateCache, SortedMultisetExtremumCache)):
             reason = cache.uncacheable_reason
             if reason is None:
                 return {}
-            if recorded is not None and recorded["uncacheable_reason"] == reason:
-                return dict(recorded)
             return self._refusal_fields(
                 FloatNotExact(reason)
                 if reason == FloatNotExact.reason
                 else SourceTypeRefused(reason, reason=reason)
             )
+        recorded = self._rebuild_refusals.get(name)
         if recorded is None or not getattr(runtime_state, "is_invalidated", True):
             return {}
         return dict(recorded)

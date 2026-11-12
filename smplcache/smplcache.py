@@ -162,7 +162,9 @@ def _normalize_group_atom(val: Any) -> Any:
         # Key identity only, never arithmetic, and never across types.
         if val != val or val in (float("inf"), float("-inf")):
             raise ValueError("Nonfinite group keys are unsupported")
-        return FloatKey(val)
+        # A float subclass (numpy.float64) is keyed by its exact float value:
+        # the wires accept exactly ``float``.
+        return FloatKey(float(val))
     if isinstance(val, Decimal):
         if not val.is_finite():
             raise ValueError("Nonfinite group keys are unsupported")

@@ -48,6 +48,7 @@ from smplcache.production import (
     digest,
     encode,
     host_clock_floor,
+    redis_mget_bounded,
     require,
 )
 
@@ -326,6 +327,11 @@ class BoundedReader:
         # Signature verification is pure in the exact envelope bytes, so the
         # last verified envelope is reused. Expiry, attestation, freshness and
         # token checks still run on every read against the current clock.
+        # Concurrent readers share this cache without a lock: it is only ever
+        # replaced whole, by one reference assignment of an immutable
+        # ``(raw, head)`` pair, and read by one reference load. A reader
+        # therefore sees a complete pair or none, never the bytes of one
+        # envelope with the head of another.
         self._verified: tuple[str, dict[str, Any]] | None = None
         # Highest generation this reader instance has served. Monotonicity is
         # per instance (per reader process), not across reader hosts.
@@ -368,8 +374,9 @@ class BoundedReader:
             require(
                 self.identity.binary == binary_fingerprint(), "binary_version_mismatch"
             )
-            raw_head, raw_record = self.client.mget(
-                [self.keys.head, self.keys.output(key)]
+            raw_head, raw_record = redis_mget_bounded(
+                self.client,
+                [self.keys.head, self.keys.output(key)],
             )
             require(raw_head is not None, "head_miss")
             head = self._verified_head(_text(raw_head))

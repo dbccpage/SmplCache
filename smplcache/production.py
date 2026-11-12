@@ -1601,6 +1601,208 @@ class Authority:
         return True
 
 
+_CLUSTER_MOVE_RETRIES = 3
+_CLUSTER_MOVE_BACKOFF_S = 0.01
+
+# Resolved once: redis is an optional driver, and these helpers also serve
+# fakes and other clients when it is absent.
+_RedisCluster: Any = None
+_SLOT_MIGRATING: tuple[type[BaseException], ...] = ()
+_SLOT_MOVED: tuple[type[BaseException], ...] = ()
+_RETRIES_EXHAUSTED: type[BaseException] | None = None
+# The message redis-py gives that error, the same from 5.0.0 through 8.1.0.
+_RETRIES_EXHAUSTED_MESSAGES = frozenset({"TTL exhausted."})
+_NODE_UNREACHABLE: tuple[type[BaseException], ...] = ()
+_NODE_TIMED_OUT: tuple[type[BaseException], ...] = ()
+_NOT_A_NODE_FAILURE: tuple[type[BaseException], ...] = ()
+try:
+    from redis.cluster import RedisCluster as _RedisCluster
+    from redis.exceptions import (
+        AskError as _AskError,
+        AuthenticationError as _AuthenticationError,
+        ClusterError as _ClusterError,
+        ConnectionError as _RedisConnectionError,
+        MaxConnectionsError as _MaxConnectionsError,
+        MovedError as _MovedError,
+        TimeoutError as _RedisTimeoutError,
+        TryAgainError as _TryAgainError,
+    )
+
+    _SLOT_MIGRATING = (_AskError, _TryAgainError)
+    _SLOT_MOVED = (_MovedError,)
+    _RETRIES_EXHAUSTED = _ClusterError
+    _NODE_UNREACHABLE = (_RedisConnectionError, _RedisTimeoutError)
+    _NODE_TIMED_OUT = (_RedisTimeoutError,)
+    # ConnectionError subclasses raised on this side of the socket (an
+    # exhausted pool, refused credentials): redis-py re-raises them without a
+    # topology refresh, and so does this module.
+    _NOT_A_NODE_FAILURE = (_MaxConnectionsError, _AuthenticationError)
+except ImportError:  # pragma: no cover - redis is an optional driver
+    pass
+
+
+def _is_cluster_move(exc: BaseException) -> bool:
+    """Whether ``exc`` is an ASK or TRYAGAIN answer: a slot is mid-migration.
+
+    ``MovedError`` (an ``AskError`` subclass) is a stale topology, not a
+    migration. Nothing else counts either: a down cluster or master, an
+    unreachable node and an exhausted redirection budget are an unavailable
+    backend.
+    """
+    return isinstance(exc, _SLOT_MIGRATING) and not isinstance(exc, _SLOT_MOVED)
+
+
+def _retries_exhausted(exc: BaseException) -> bool:
+    """A cluster client's bare ``ClusterError("TTL exhausted.")``.
+
+    It ends that client's own redirection loop, which sixteen TRYAGAINs (a
+    straddling slot) and sixteen MOVEDs (a flapping topology) both reach. It
+    says which only for a multi-key command, and only after a per-key probe.
+    Only that exact type with that exact message counts: any other
+    ``ClusterError`` (or subclass) is an unavailable backend, as before.
+    """
+    return (
+        _RETRIES_EXHAUSTED is not None
+        and type(exc) is _RETRIES_EXHAUSTED
+        and len(exc.args) == 1
+        and isinstance(exc.args[0], str)
+        and exc.args[0] in _RETRIES_EXHAUSTED_MESSAGES
+    )
+
+
+def redis_get_bounded(client: Any, key: str) -> Any:
+    """GET one key, retrying a live slot migration a bounded number of times.
+
+    Only an ASK/TRYAGAIN answer this call sees itself is retried. A cluster
+    client follows those on its own and reports its exhausted budget as a
+    bare ``ClusterError``; that is raised unchanged, so the two retry budgets
+    never multiply and a single-key redirection loop (which is not a
+    migration) is an unavailable backend.
+    """
+    for attempt in range(_CLUSTER_MOVE_RETRIES):
+        try:
+            return client.get(key)
+        except Exception as exc:
+            if not _is_cluster_move(exc):
+                raise
+            last = exc
+        if attempt + 1 < _CLUSTER_MOVE_RETRIES:
+            time.sleep(_CLUSTER_MOVE_BACKOFF_S * (attempt + 1))
+    raise ProductionError("cluster_slot_migrating") from last
+
+
+def _slot_node(client: Any, key: str) -> tuple[Any, Any] | None:
+    """The primary for ``key``'s slot and its own connection, or ``None``.
+
+    Only for a redis-py ``RedisCluster`` that routes reads to primaries. A
+    client configured to read from replicas keeps its own routing. The two
+    accessors used are present from redis-py 5.0.0 (this package's minimum)
+    through 8.1.0, the versions they were checked against; a client without
+    them simply takes the ordinary path.
+    """
+    if _RedisCluster is None or not isinstance(client, _RedisCluster):
+        return None
+    if getattr(client, "read_from_replicas", False) or getattr(
+        client, "load_balancing_strategy", None
+    ):
+        return None
+    locate = getattr(client, "get_node_from_key", None)
+    connection = getattr(client, "get_redis_connection", None)
+    if locate is None or connection is None:
+        return None
+    try:
+        primary = locate(key)
+        return primary, connection(primary)
+    except Exception:
+        return None  # e.g. an uncovered slot: the cluster client reports it
+
+
+def _refresh_topology(client: Any, failed: Any) -> None:
+    """Re-read the topology after ``failed`` did not answer, asking it last.
+
+    On redis-py 8.0 and later this is what redis-py's own handler does: the
+    failed node goes to the end of the cached nodes and is named to
+    ``initialize``, which otherwise shuffles the startup nodes and often asks
+    a frozen node first (a second socket timeout). redis-py 5.0.0 through
+    7.1.0 have neither the reordering nor the parameter and get a plain
+    ``initialize()``, so there a frozen owner can still cost two socket
+    timeouts. A refresh that fails is left for the next read.
+    """
+    name = getattr(failed, "name", None)
+    try:
+        manager = client.nodes_manager
+        move = getattr(manager, "move_node_to_end_of_cached_nodes", None)
+        if name is not None and move is not None:
+            move(name)
+        initialize = manager.initialize
+        try:
+            parameters = inspect.signature(initialize).parameters
+        except (TypeError, ValueError):
+            parameters = None
+        if name is not None and parameters and "last_failed_node_name" in parameters:
+            initialize(last_failed_node_name=name)
+        else:
+            initialize()
+    except Exception:
+        pass  # still unreachable; the next read tries again
+
+
+def _mget_once(client: Any, keys: list[str]) -> list[Any]:
+    """One MGET attempt, without a cluster client's own retry loop.
+
+    A cluster client answers TRYAGAIN by re-sending the same MGET up to 16
+    times, sleeping between the later ones (about 0.4 s), before it gives up.
+    While a slot is straddling a migration every one of those fails. Asking
+    the slot's node directly returns the first TRYAGAIN/ASK at once, so the
+    caller can go per key.
+
+    A node that timed out is not asked a second time through the cluster
+    client (that would wait out the same timeout again): the topology is
+    re-read with that node asked last, so the next read finds a promoted
+    replica, and the error is raised. A connection that failed at once (a
+    refused or reset connection, e.g. a dead old owner after a completed
+    failover) cost no timeout: after the same re-read the cluster client is
+    asked. A client-side connection error (an exhausted pool, refused
+    credentials) is raised without a re-read. Any other failure (MOVED, a down
+    cluster) is left to the cluster client, which follows redirections and
+    re-reads the topology itself.
+    """
+    slot = _slot_node(client, keys[0])
+    if slot is not None:
+        primary, node = slot
+        try:
+            return list(node.mget(keys))
+        except Exception as exc:
+            if _is_cluster_move(exc) or isinstance(exc, _NOT_A_NODE_FAILURE):
+                raise
+            if isinstance(exc, _NODE_UNREACHABLE):
+                _refresh_topology(client, primary)
+                if isinstance(exc, _NODE_TIMED_OUT):
+                    raise
+    return list(client.mget(keys))
+
+
+def redis_mget_bounded(client: Any, keys: list[str]) -> list[Any]:
+    """MGET that degrades to per-key GETs when a slot is migrating.
+
+    ASK/TRYAGAIN means some keys of a multi-key command already moved. Each
+    key is then fetched on its own (the client follows ASK per key); callers
+    still verify digests and generations, so a mixed pair is a clean miss.
+    Retries are bounded and end in a named miss, never a loop. A cluster
+    client's exhausted redirection budget (exactly ``ClusterError("TTL
+    exhausted.")``) is probed the same way: a straddling slot then answers
+    per key, and a flapping topology fails again and is raised. Any other
+    ``ClusterError``, and a cluster or master that is down, is not a
+    migration: that error is raised unchanged.
+    """
+    try:
+        return _mget_once(client, keys)
+    except Exception as exc:
+        if not (_is_cluster_move(exc) or _retries_exhausted(exc)):
+            raise
+    return [redis_get_bounded(client, key) for key in keys]
+
+
 class RedisMirror:
     """One bounded, single-slot copy; the authority selects its complete digest.
 
@@ -1629,7 +1831,12 @@ class RedisMirror:
     def put(self, manifest: dict[str, Any]) -> None:
         blob = encode(manifest, self.limits)
         self.client.set(self.key(manifest), blob, ex=self.ttl)
-        raw = self.client.get(self.key(manifest))
+        try:
+            raw = redis_get_bounded(self.client, self.key(manifest))
+        except ProductionError as exc:
+            # A slot still migrating after the bounded retries: the copy is
+            # not confirmed, which the worker already treats as transient.
+            raise ProductionError("mirror_publication_unconfirmed") from exc
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8")
         require(raw == blob, "mirror_publication_unconfirmed")
@@ -1639,7 +1846,7 @@ class RedisMirror:
         self.client.delete(self.prefix + "current")
 
     def get(self, manifest: dict[str, Any]) -> dict[str, Any] | None:
-        raw = self.client.get(self.key(manifest))
+        raw = redis_get_bounded(self.client, self.key(manifest))
         if raw is None:
             return None
         if isinstance(raw, bytes):

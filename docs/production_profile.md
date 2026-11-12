@@ -105,15 +105,41 @@ a context no binding carries is denied. The catalog passed to `authorizer()` or
 `attestation()` must be the one the identity was built from, or construction is
 refused with `authorization_catalog_mismatch`. The reader passes the authorizer
 the one authority view it is certifying against, as a required third argument.
-An active slot refuses the read unless its backend is the live lease owner's:
-the worker's persistent source session holds an exclusive session advisory lock,
-`pg_advisory_lock(OWNER_LOCK_CLASS, hash(slot, owner, fence))`, and the reader
-requires, in the same statement that reads the slot, that the slot's
-`active_pid` holds it in `pg_locks`. The two-`int4` form (`objsubid = 2`) cannot
-collide with the `bigint` control locks. Session names in `pg_stat_activity` are
-not trusted. A worker that cannot take the lock within two seconds stops with
-`source_owner_lock_unavailable`. Its role-to-context
-grant map is trusted server configuration. Native privilege revocation, an
+`Reader` reads the authorizer's signature once, at construction: a callable
+with three or more *required* positional parameters is called with
+`(subject, context, view)`; anything else (two parameters, an optional third
+parameter, a bare `*args`, no readable signature) is called with
+`(subject, context)`. A wrapper that drops the view of an authorizer that
+requires it makes every read refuse with `authorizer_protocol_mismatch`, not
+`backend_unavailable`.
+An active slot refuses the read unless its backend is the one the live lease
+recorded. Each time the worker opens its persistent source session it claims
+it: it draws a random nonce, takes the exclusive session advisory lock
+`pg_try_advisory_lock(OWNER_LOCK_CLASS, hash(slot, nonce))`, and writes the
+session's backend (`pg_backend_pid()`, `backend_start` in microseconds, role
+oid) and the nonce into the authority document under its lease. This is one
+control write per source session, never one per read; a reconnect is a new
+backend and is claimed and recorded again, and a new lease starts with no
+recorded backend. The reader requires, in the same statement that reads the
+slot, that the slot's `active_pid` is the recorded pid, that its role and
+`backend_start` are the recorded ones, and that it holds the lock of the
+recorded nonce. The two-`int4` form (`objsubid = 2`) cannot collide with the
+`bigint` control locks. Session names in `pg_stat_activity` are not trusted.
+
+The lock key by itself is not a secret and not a proof: it is visible in
+`pg_locks` while held, and once the owner's session is gone (a crash, an OOM
+kill, a dropped connection) any role can take it while the lease is still
+live. Such a backend is not the recorded one, so it is refused as
+`source_slot_competing_consumer`; the start time also rules out a later
+backend reusing the recorded pid. PostgreSQL hides `backend_start` of other
+roles' sessions from a role without `pg_read_all_stats`, so a reader role
+that cannot see it refuses the owner's backend with
+`source_owner_backend_unverifiable`; grant the reader's role
+`pg_read_all_stats` (or `pg_monitor`). Because every claim uses a fresh nonce,
+squatting an earlier claim's key cannot stop a reconnect. A worker that loses
+three draws in a row stops with `source_owner_lock_unavailable`; treat a
+repeated `source_owner_lock_unavailable` as a security event. The authorizer's
+role-to-context grant map is trusted server configuration. Native privilege revocation, an
 explicit durable policy revocation, foreign context, or expired grant prevents a
 cache hit. A read-your-writes offset beyond the published source offset causes an
 origin read. Without a minimum offset, reads use the declared bounded-lag

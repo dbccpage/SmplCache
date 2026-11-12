@@ -59,7 +59,7 @@ def _spied_reader(tmp_path, authorize):
 def test_reader_hands_its_single_snapshot_to_a_snapshot_aware_authorizer(tmp_path):
     seen = []
 
-    def authorize(subject, context, view=None):
+    def authorize(subject, context, view):
         seen.append(view)
         return True
 
@@ -88,7 +88,17 @@ def _scoped_source(catalog, readable=None):
     return source, calls
 
 
-VIEW = ({"manifest": {"offset": 5}, "owner": "w", "fence": 3, "expires": 99}, 10)
+HOLDER = {"pid": 41, "started_us": 1700000000000000, "role": 10, "nonce": "ab" * 16}
+VIEW = (
+    {
+        "manifest": {"offset": 5},
+        "owner": "w",
+        "fence": 3,
+        "expires": 99,
+        "holder": HOLDER,
+    },
+    10,
+)
 
 
 def test_postgres_authorizer_does_not_reread_the_authority():
@@ -104,7 +114,7 @@ def test_postgres_authorizer_does_not_reread_the_authority():
     assert authorize("bob", ctx_a, VIEW) is True
 
 
-def test_a_two_argument_wrapper_cannot_silently_drop_the_snapshot(tmp_path):
+def test_a_two_argument_wrapper_is_refused_by_name_not_as_an_outage(tmp_path):
     """The view is a required argument, not an opt-in a wrapper can lose."""
     catalog = _two_binding_catalog()
     ctx_a = catalog.bindings[0].context.digest
@@ -117,39 +127,43 @@ def test_a_two_argument_wrapper_cannot_silently_drop_the_snapshot(tmp_path):
     with pytest.raises(TypeError):
         inner("bob", ctx_a)
 
-    def wrapper(subject, context):
+    def two_arguments(subject, context):
         return inner(subject, context)
 
-    spied, reader, grant = _spied_reader(tmp_path, wrapper)
-    assert not reader.read("a", grant).hit
+    def star(*args):
+        return inner(*args)
+
+    for wrapper in (two_arguments, star):
+        directory = tmp_path / wrapper.__name__
+        directory.mkdir()
+        spied, reader, grant = _spied_reader(directory, wrapper)
+        result = reader.read("a", grant)
+        assert not result.hit and result.reason == "authorizer_protocol_mismatch"
     assert rereads == []
 
 
-@pytest.mark.parametrize("shape", ["positional", "defaulted", "varargs", "method"])
-def test_reader_passes_the_snapshot_to_every_three_argument_authorizer(tmp_path, shape):
-    seen: list = []
+@pytest.mark.parametrize("shape", ["positional", "wrapped", "partial", "method"])
+def test_reader_passes_the_snapshot_to_a_three_argument_authorizer(tmp_path, shape):
+    import functools
 
-    class Holder:
-        def method(self, subject, context, view):
-            seen.append(view)
-            return True
+    seen: list = []
 
     def positional(subject, context, view):
         seen.append(view)
         return True
 
-    def defaulted(subject, context, view=None):
-        seen.append(view)
-        return True
+    class Holder:
+        def method(self, subject, context, view):
+            return positional(subject, context, view)
 
-    def varargs(*args):
-        seen.append(args[2])
-        return True
+    @functools.wraps(positional)
+    def wrapped(*args, **kwargs):
+        return positional(*args, **kwargs)
 
     authorize = {
         "positional": positional,
-        "defaulted": defaulted,
-        "varargs": varargs,
+        "wrapped": wrapped,
+        "partial": functools.partial(lambda tag, s, c, v: positional(s, c, v), "t"),
         "method": Holder().method,
     }[shape]
     authority, reader, grant = _spied_reader(tmp_path, authorize)
@@ -158,13 +172,58 @@ def test_reader_passes_the_snapshot_to_every_three_argument_authorizer(tmp_path,
     assert len(seen) == 1 and seen[0][0]["status"] == "ready"
 
 
-def test_reader_adapts_a_legacy_two_argument_authorizer(tmp_path):
+@pytest.mark.parametrize("shape", ["two", "optional_third", "star", "builtin"])
+def test_reader_calls_every_other_authorizer_with_two_arguments(tmp_path, shape):
+    """An optional third parameter never silently receives the view."""
     calls: list = []
-    authority, reader, grant = _spied_reader(
-        tmp_path, lambda subject, context: calls.append((subject, context)) or True
-    )
+
+    def two(subject, context):
+        calls.append((subject, context))
+        return True
+
+    def optional_third(subject, context, strict=False):
+        calls.append((subject, context, strict))
+        return True
+
+    def star(*args):
+        calls.append(args)
+        return True
+
+    class Builtin:
+        """No readable signature."""
+
+        __signature__ = "unreadable"
+
+        def __call__(self, *args):
+            calls.append(args)
+            return True
+
+    authorize = {
+        "two": two,
+        "optional_third": optional_third,
+        "star": star,
+        "builtin": Builtin(),
+    }[shape]
+    authority, reader, grant = _spied_reader(tmp_path, authorize)
     assert reader.read("a", grant).hit
-    assert calls == [("alice", "c")] and authority.views == 1
+    expected = ("alice", "c", False) if shape == "optional_third" else ("alice", "c")
+    assert calls == [expected] and authority.views == 1
+
+
+def test_reader_reads_the_authorizer_signature_once(tmp_path, monkeypatch):
+    from smplcache import production
+
+    inspected: list = []
+    real = production.inspect.signature
+    monkeypatch.setattr(
+        production.inspect,
+        "signature",
+        lambda fn: inspected.append(fn) or real(fn),
+    )
+    authority, reader, grant = _spied_reader(tmp_path, lambda subject, context: True)
+    for _ in range(3):
+        assert reader.read("a", grant).hit
+    assert len(inspected) == 1
 
 
 def _recording_connection(calls):
@@ -294,9 +353,12 @@ def test_authorizer_scope_is_the_union_of_every_binding_sharing_the_context():
 
 
 @pytest.mark.parametrize(
-    ("expires", "owner"), [(99, Lease("w", 3)), (10, None), (3, None)]
+    ("expires", "recorded", "passed"),
+    [(99, HOLDER, HOLDER), (99, None, None), (10, HOLDER, None), (3, HOLDER, None)],
 )
-def test_authorizer_exempts_only_a_live_lease_owner(expires, owner):
+def test_authorizer_exempts_only_the_recorded_backend_of_a_live_lease(
+    expires, recorded, passed
+):
     catalog = _two_binding_catalog()
     ctx_a = catalog.bindings[0].context.digest
     source, _ = _scoped_source(catalog)
@@ -305,12 +367,11 @@ def test_authorizer_exempts_only_a_live_lease_owner(expires, owner):
     authorize = source.authorizer(
         _identity(catalog), {"bob": frozenset({ctx_a})}, None, catalog
     )
-    view = (
-        {"manifest": {"offset": 5}, "owner": "w", "fence": 3, "expires": expires},
-        10,
-    )
-    assert authorize("bob", ctx_a, view) is True
-    assert seen == [owner]
+    state = {"manifest": {"offset": 5}, "owner": "w", "fence": 3, "expires": expires}
+    if recorded is not None:
+        state["holder"] = recorded
+    assert authorize("bob", ctx_a, (state, 10)) is True
+    assert seen == [passed]
 
 
 def _privilege_connection(readable_relations, calls=None):
@@ -430,12 +491,10 @@ def test_incident_still_raises_on_a_replica_authority(tmp_path):
         authority.incident()
 
 
-class _LockTimeout(Exception):
-    sqlstate = "55P03"
-
-
 class _Session:
     """A source session; each owner-lock attempt answers from ``grants``."""
+
+    BACKEND = (41, 1700000000000000, 10)
 
     def __init__(self, grants):
         self.sql: list = []
@@ -444,14 +503,31 @@ class _Session:
 
     def execute(self, sql, params=()):
         self.sql.append((sql, tuple(params)))
-        if "pg_advisory_lock" in sql:
+        if "pg_try_advisory_lock" in sql:
             answer = self.grants.pop(0)
-            if answer is not True:
+            if isinstance(answer, Exception):
                 raise answer
-        return SimpleNamespace(fetchone=lambda: (1,))
+            return SimpleNamespace(fetchone=lambda: (answer,))
+        if sql == "SELECT 1":  # the liveness probe of a reused session
+            return SimpleNamespace(fetchone=lambda: (1,))
+        assert "pg_backend_pid()" in sql
+        return SimpleNamespace(fetchone=lambda: self.BACKEND)
 
     def close(self):
         self.closed = True
+
+
+class _Recorder:
+    """The authority, as far as a claim uses it."""
+
+    def __init__(self, error=None):
+        self.recorded: list = []
+        self.error = error
+
+    def record_holder(self, lease, holder):
+        if self.error is not None:
+            raise self.error
+        self.recorded.append((lease, dict(holder)))
 
 
 def _session_source(grants, *, persistent=True):
@@ -467,64 +543,94 @@ def _session_source(grants, *, persistent=True):
     return source, sessions
 
 
-def test_owner_lock_is_taken_by_every_new_persistent_session():
+def test_every_new_persistent_session_is_claimed_and_recorded():
     from smplcache.production_postgres import owner_lock_key
 
     source, sessions = _session_source([True, True])
-    lease = Lease("w", 7)
-    source.bind_owner(lease)
+    lease, authority = Lease("w", 7), _Recorder()
+    source.bind_owner(lease, authority)
     for _ in range(2):
         with source.connection(autocommit=True):
             pass
+        with source.connection(autocommit=True):
+            pass  # the same session: claimed once, not per use
         source.close()  # a reconnect (source restart) opens a fresh session
-    assert len(sessions) == 2
-    for session in sessions:
-        # A bounded blocking wait, restored afterwards; nothing else: no
-        # polling loop and no session tag.
-        assert session.sql == [
-            ("SET lock_timeout = '2000ms'", ()),
-            ("SELECT pg_advisory_lock(%s, %s)", owner_lock_key("slot", lease)),
-            ("RESET lock_timeout", ()),
-        ]
+    assert len(sessions) == 2 and len(authority.recorded) == 2
+    nonces = []
+    for session, (recorded_lease, holder) in zip(sessions, authority.recorded):
+        assert recorded_lease == lease
+        assert holder == {
+            "pid": 41,
+            "started_us": 1700000000000000,
+            "role": 10,
+            "nonce": holder["nonce"],
+        }
+        # The lock taken is the one of the recorded nonce; nothing waits.
+        claim = [sql for sql, _ in session.sql if sql != "SELECT 1"]
+        assert claim == ["SELECT pg_try_advisory_lock(%s, %s)", session.sql[1][0]]
+        assert "pg_backend_pid()" in claim[1]
+        assert session.sql[0][1] == owner_lock_key("slot", holder["nonce"])
+        nonces.append(holder["nonce"])
+    # A fresh, unpredictable nonce per claim.
+    assert len(set(nonces)) == 2
+    assert all(len(n) == 32 and int(n, 16) >= 0 for n in nonces)
 
 
-def test_rebinding_the_owner_drops_the_session_holding_the_old_lock():
-    from smplcache.production_postgres import owner_lock_key
+def test_a_squatted_key_only_costs_another_draw():
+    from smplcache.production_postgres import OWNER_LOCK_ATTEMPTS, owner_lock_key
 
-    source, sessions = _session_source([True, True])
-    source.bind_owner(Lease("w", 7))
+    source, sessions = _session_source([False, True])
+    authority = _Recorder()
+    source.bind_owner(Lease("w", 7), authority)
     with source.connection(autocommit=True):
         pass
-    source.bind_owner(Lease("w", 8))
-    assert sessions[0].closed
-    with source.connection(autocommit=True):
-        pass
-    assert len(sessions) == 2
-    assert sessions[1].sql[1][1] == owner_lock_key("slot", Lease("w", 8))
+    tried = [params for sql, params in sessions[0].sql if "advisory" in sql]
+    assert len(tried) == 2 and tried[0] != tried[1]
+    assert tried[1] == owner_lock_key("slot", authority.recorded[0][1]["nonce"])
+    assert OWNER_LOCK_ATTEMPTS == 3
 
 
-def test_a_session_that_cannot_take_the_owner_lock_is_never_used():
+def test_a_session_that_cannot_be_claimed_is_never_used():
     from smplcache.production_postgres import TRANSIENT_POLL_REASONS
 
-    source, sessions = _session_source([_LockTimeout("canceling statement"), True])
-    source.bind_owner(Lease("w", 7))
+    source, sessions = _session_source([False, False, False, True])
+    authority = _Recorder()
+    source.bind_owner(Lease("w", 7), authority)
     with pytest.raises(ProductionError, match="^source_owner_lock_unavailable$"):
         with source.connection(autocommit=True):
-            pytest.fail("ran without the owner lock")
+            pytest.fail("ran unclaimed")
     assert sessions[0].closed and source._session is None
+    assert authority.recorded == []
     # A poll that hits this must not brick the namespace; the next one retries.
     assert "source_owner_lock_unavailable" in TRANSIENT_POLL_REASONS
     with source.connection(autocommit=True) as conn:
         assert conn is sessions[1]
 
 
-def test_another_failure_while_taking_the_owner_lock_is_not_renamed():
-    source, sessions = _session_source([RuntimeError("connection lost")])
-    source.bind_owner(Lease("w", 7))
-    with pytest.raises(RuntimeError, match="connection lost"):
+@pytest.mark.parametrize(
+    "error", [ProductionError("stale_or_expired_owner"), RuntimeError("lost")]
+)
+def test_a_session_whose_backend_cannot_be_recorded_is_never_used(error):
+    """A lease this worker no longer holds, or an authority that is down."""
+    source, sessions = _session_source([True])
+    source.bind_owner(Lease("w", 7), _Recorder(error))
+    with pytest.raises(type(error), match=str(error)):
         with source.connection(autocommit=True):
-            pytest.fail("ran without the owner lock")
+            pytest.fail("ran unrecorded")
     assert sessions[0].closed and source._session is None
+
+
+def test_rebinding_the_owner_drops_the_session_claimed_for_the_old_lease():
+    source, sessions = _session_source([True, True])
+    authority = _Recorder()
+    source.bind_owner(Lease("w", 7), authority)
+    with source.connection(autocommit=True):
+        pass
+    source.bind_owner(Lease("w", 8), authority)
+    assert sessions[0].closed
+    with source.connection(autocommit=True):
+        pass
+    assert [lease for lease, _ in authority.recorded] == [Lease("w", 7), Lease("w", 8)]
 
 
 def test_only_a_persistent_source_can_be_bound_to_an_owner():
@@ -532,13 +638,13 @@ def test_only_a_persistent_source_can_be_bound_to_an_owner():
     with pytest.raises(
         ProductionError, match="^owner_lock_requires_persistent_source$"
     ):
-        source.bind_owner(Lease("w", 7))
+        source.bind_owner(Lease("w", 7), _Recorder())
     with source.connection(autocommit=True):
         pass
     unbound, more = _session_source([])
     with unbound.connection(autocommit=True):
         pass
-    assert not any("advisory" in sql for s in sessions + more for sql, _ in s.sql)
+    assert [s.sql for s in sessions + more] == [[], []]  # no claim at all
 
 
 @pytest.mark.parametrize("persistent", [True, False])
@@ -550,43 +656,46 @@ def test_worker_binds_the_owner_only_on_a_persistent_source(persistent):
     source.relations = frozenset(catalog.relations)
     source.validate_catalog = lambda catalog: None
     lease = Lease("w", 7)
-    publisher = SimpleNamespace(
-        lease=lease, authority=SimpleNamespace(limits=source.limits)
-    )
+    authority = _Recorder()
+    authority.limits = source.limits
+    publisher = SimpleNamespace(lease=lease, authority=authority)
     PostgresWorker(source, catalog, publisher)
     assert source._lease == (lease if persistent else None)
+    assert source._authority is (authority if persistent else None)
 
 
-def test_owner_lock_key_is_bound_to_slot_owner_and_fence():
+def test_owner_lock_key_is_bound_to_slot_and_nonce():
     from smplcache.production_postgres import OWNER_LOCK_CLASS, owner_lock_key
 
-    base = owner_lock_key("slot", Lease("w", 7))
+    base = owner_lock_key("slot", "ab" * 16)
     others = {
-        owner_lock_key("slot2", Lease("w", 7)),
-        owner_lock_key("slot", Lease("w2", 7)),
-        owner_lock_key("slot", Lease("w", 8)),
+        owner_lock_key("slot2", "ab" * 16),
+        owner_lock_key("slot", "cd" * 16),
         # Field boundaries are unambiguous.
-        owner_lock_key("slo", Lease("tw", 7)),
-        owner_lock_key("slot", Lease("w7", 0)),
+        owner_lock_key("slo", "t" + "ab" * 16),
     }
-    assert base not in others and len(others) == 5
+    assert base not in others and len(others) == 3
     for classid, objid in others | {base}:
         # A fixed class in the two-int4 key space; both halves fit in int4.
         assert classid == OWNER_LOCK_CLASS == 0x534D4F4C
         assert type(objid) is int and 0 <= objid < 2**31
-    digest_ = hashlib.sha256(b"smplcache.owner-lock.v1\0slot\0w\x007").digest()
+    material = b"smplcache.owner-lock.v2\0slot\0" + b"ab" * 16
+    digest_ = hashlib.sha256(material).digest()
     assert base[1] == int.from_bytes(digest_[:4], "big") & 0x7FFFFFFF
 
 
 class _SlotServer:
-    """A source whose slot is held by ``holder`` and whose backends hold ``locks``.
+    """A source whose slot is held by backend ``holder``.
 
+    ``backends`` maps a pid to ``(role, started_us, visible, locks)``:
+    ``visible`` is whether this reader may see the backend's start time, and
+    ``locks`` the ``(classid, objid)`` advisory locks it holds.
     ``after_statement`` runs after each statement returns, so a test can
     change the server between two statements of one ``health`` call.
     """
 
-    def __init__(self, holder, locks, after_statement=lambda server: None):
-        self.holder, self.locks = holder, set(locks)
+    def __init__(self, holder, backends, after_statement=lambda server: None):
+        self.holder, self.backends = holder, dict(backends)
         self.after_statement, self.statements = after_statement, []
 
     def source(self):
@@ -611,88 +720,177 @@ class _SlotServer:
         return source
 
     def answer(self, sql, params):
-        assert "pg_stat_activity" not in sql
-        slot = ("wal2json", "logical", "db", self.holder is not None, "0/1", "0/1")
-        if "pg_replication_slots" in sql and "pg_locks" in sql:
-            for clause in (
-                "l.pid = s.active_pid",
-                "l.locktype = 'advisory'",
-                "l.granted",
-                "l.mode = 'ExclusiveLock'",
-                "l.objsubid = 2",
-                "datname = current_database()",
+        if "pg_replication_slots" not in sql:
+            return ("db",)
+        for clause in (
+            "pg_stat_activity a ON a.pid = l.pid",
+            "l.pid = s.active_pid",
+            "l.pid = %s",
+            "a.usesysid = %s::oid",
+            "a.backend_start IS NULL OR",
+            "CASE WHEN s.active THEN",
+            "THEN 'hidden' ELSE 'owner' END",
+            "l.locktype = 'advisory'",
+            "l.granted",
+            "l.mode = 'ExclusiveLock'",
+            "l.objsubid = 2",
+            "datname = current_database()",
+        ):
+            assert clause in sql
+        pid, role, started_us, classid, objid, name = params
+        assert name == "slot"
+        answer = None
+        if self.holder in self.backends and pid is not None:
+            its_role, its_start, visible, locks = self.backends[self.holder]
+            if (
+                self.holder == pid
+                and its_role == role
+                and (not visible or its_start == started_us)
+                and (classid, objid) in locks
             ):
-                assert clause in sql
-            classid, objid, name = params
-            assert name == "slot"
-            held = (self.holder, classid, objid) in self.locks
-            return slot + ("reserved", held)
-        if "pg_replication_slots" in sql:
-            return slot + ("reserved", self.holder)
-        if "pg_locks" in sql:
-            return (params in self.locks,)
-        return ("db",)
+                answer = "owner" if visible else "hidden"
+        slot = ("wal2json", "logical", "db", self.holder is not None, "0/1", "0/1")
+        return slot + ("reserved", answer)
 
 
-def test_health_exempts_only_the_backend_holding_the_owner_lock():
+def _owner_backend(**changes):
     from smplcache.production_postgres import owner_lock_key
 
-    lease = Lease("w", 7)
-    key = owner_lock_key("slot", lease)
-    held = _SlotServer(41, {(41, *key)})
-    held.source().health(IDENTITY, 5, lease)
-    _SlotServer(None, set()).source().health(IDENTITY, 5, None)
-    # Another backend holding the lock, a stale fence, another owner, or no
-    # live lease at all: the slot's holder is a competing consumer.
+    backend = {
+        "role": HOLDER["role"],
+        "started_us": HOLDER["started_us"],
+        "visible": True,
+        "locks": {owner_lock_key("slot", HOLDER["nonce"])},
+    }
+    backend.update(changes)
+    return tuple(backend.values())
+
+
+def test_health_exempts_only_the_recorded_backend():
+    from smplcache.production_postgres import owner_lock_key
+
+    _SlotServer(41, {41: _owner_backend()}).source().health(IDENTITY, 5, HOLDER)
+    _SlotServer(None, {}).source().health(IDENTITY, 5, None)
+    # A reader that cannot see the backend's start time cannot rule out a
+    # later backend reusing the pid: it refuses, by its own name.
+    hidden = _SlotServer(41, {41: _owner_backend(visible=False)})
+    with pytest.raises(ProductionError, match="^source_owner_backend_unverifiable$"):
+        hidden.source().health(IDENTITY, 5, HOLDER)
+    key = owner_lock_key("slot", HOLDER["nonce"])
     refused = [
-        (_SlotServer(41, {(42, *key)}), lease),
-        (held, Lease("w", 8)),
-        (held, Lease("x", 7)),
-        (held, None),
-        (_SlotServer(41, set()), lease),
+        # Another backend holds the slot, lock or no lock.
+        (_SlotServer(42, {41: _owner_backend(), 42: _owner_backend()}), HOLDER),
+        # The recorded pid, reused by a later backend.
+        (_SlotServer(41, {41: _owner_backend(started_us=1700000000000001)}), HOLDER),
+        # The recorded pid, under another role (start time visible or not).
+        (_SlotServer(41, {41: _owner_backend(role=11)}), HOLDER),
+        (_SlotServer(41, {41: _owner_backend(role=11, visible=False)}), HOLDER),
+        # The recorded backend without the claim's lock.
+        (_SlotServer(41, {41: _owner_backend(locks=set())}), HOLDER),
+        (_SlotServer(41, {41: _owner_backend(locks={(key[0], key[1] ^ 1)})}), HOLDER),
+        # Another claim's record, or no live lease at all.
+        (_SlotServer(41, {41: _owner_backend()}), {**HOLDER, "nonce": "cd" * 16}),
+        (_SlotServer(41, {41: _owner_backend()}), {**HOLDER, "pid": 40}),
+        (_SlotServer(41, {41: _owner_backend()}), None),
     ]
-    for server, owner in refused:
+    for server, holder in refused:
         with pytest.raises(ProductionError, match="source_slot_competing_consumer"):
-            server.source().health(IDENTITY, 5, owner)
+            server.source().health(IDENTITY, 5, holder)
 
 
-def test_health_judges_the_slot_holder_and_its_lock_in_one_statement():
+def test_health_judges_the_slot_holder_in_one_statement():
     """The owner's peek ends and a foreign consumer takes the slot mid-check.
 
-    The owner's session still holds its lock, so a lock lookup made after the
-    slot row was read would vouch for a backend that no longer holds the slot.
+    A lookup made after the slot row was read would vouch for a backend that
+    no longer holds the slot.
     """
-    from smplcache.production_postgres import owner_lock_key
-
-    lease = Lease("w", 7)
-    key = owner_lock_key("slot", lease)
-    foreign = 99
 
     def handover(server):
         if any("pg_replication_slots" in sql for sql in server.statements):
-            server.holder = foreign
+            server.holder = 99
 
-    server = _SlotServer(41, {(41, *key)}, handover)
-    server.source().health(IDENTITY, 5, lease)
+    server = _SlotServer(41, {41: _owner_backend()}, handover)
+    server.source().health(IDENTITY, 5, HOLDER)
     slot_reads = [sql for sql in server.statements if "pg_replication_slots" in sql]
     assert len(slot_reads) == 1
     assert sum("pg_locks" in sql for sql in server.statements) == 1
     assert "pg_locks" in slot_reads[0]
     # Once the foreign consumer holds the slot, the next check refuses it.
     with pytest.raises(ProductionError, match="source_slot_competing_consumer"):
-        server.source().health(IDENTITY, 5, lease)
+        server.source().health(IDENTITY, 5, HOLDER)
 
 
-def test_health_does_not_accept_a_non_boolean_lock_answer():
-    lease = Lease("w", 7)
-    server = _SlotServer(41, set())
+@pytest.mark.parametrize("answer", ["t", True, 1, "OWNER", ""])
+def test_health_does_not_accept_any_other_answer(answer):
+    server = _SlotServer(41, {})
     server.answer = lambda sql, params: (
-        ("wal2json", "logical", "db", True, "0/1", "0/1", "reserved", "t")
+        ("wal2json", "logical", "db", True, "0/1", "0/1", "reserved", answer)
         if "pg_replication_slots" in sql
         else ("db",)
     )
     with pytest.raises(ProductionError, match="source_slot_competing_consumer"):
-        server.source().health(IDENTITY, 5, lease)
+        server.source().health(IDENTITY, 5, HOLDER)
+
+
+def test_an_unverifiable_owner_backend_is_transient_for_the_worker():
+    from smplcache.production_postgres import TRANSIENT_POLL_REASONS
+
+    assert "source_owner_backend_unverifiable" in TRANSIENT_POLL_REASONS
+
+
+# --- Review: the recorded backend lives in the document, under the lease ----
+
+
+def test_record_holder_belongs_to_the_lease_and_ends_with_it(tmp_path):
+    authority = Authority.sqlite(str(tmp_path / "c.db"), "ns")
+    lease = authority.acquire(IDENTITY, "w", 300_000)
+    assert "holder" not in authority.view()[0]
+    authority.record_holder(lease, HOLDER)
+    assert authority.view()[0]["holder"] == HOLDER
+    # Only the live owner records; a fenced-out worker cannot.
+    with pytest.raises(ProductionError, match="^stale_or_expired_owner$"):
+        authority.record_holder(Lease("w", lease.fence + 1), HOLDER)
+    with pytest.raises(ProductionError, match="^stale_or_expired_owner$"):
+        authority.record_holder(Lease("x", lease.fence), HOLDER)
+    authority.release(lease)
+    assert "holder" not in authority.view()[0]
+    # A new lease never inherits the previous owner's backend.
+    lease = authority.acquire(IDENTITY, "w", 300_000)
+    authority.record_holder(lease, HOLDER)
+    with authority._locked() as (doc, _):
+        doc["expires"] = 0  # the lease lapses without a release
+    assert "holder" in authority.view()[0]
+    authority.acquire(IDENTITY, "w2", 300_000)
+    assert "holder" not in authority.view()[0]
+
+
+@pytest.mark.parametrize(
+    "holder",
+    [
+        None,
+        {},
+        {**HOLDER, "extra": 1},
+        {k: v for k, v in HOLDER.items() if k != "role"},
+        {**HOLDER, "pid": "41"},
+        {**HOLDER, "pid": True},
+        {**HOLDER, "pid": -1},
+        {**HOLDER, "started_us": 2**63},
+        {**HOLDER, "nonce": "AB" * 16},
+        {**HOLDER, "nonce": "ab" * 15},
+        {**HOLDER, "nonce": 5},
+    ],
+)
+def test_a_malformed_holder_is_never_recorded_or_read(tmp_path, holder):
+    from smplcache.production import ControlDocumentError
+
+    authority = Authority.sqlite(str(tmp_path / "c.db"), "ns")
+    lease = authority.acquire(IDENTITY, "w", 300_000)
+    with pytest.raises(ProductionError, match="^invalid_authority_schema$"):
+        authority.record_holder(lease, holder)
+    (tmp_path / "stored").mkdir()
+    stored = _incident_authority(tmp_path / "stored", "?", (_document(holder=holder),))
+    with pytest.raises(ControlDocumentError, match="^invalid_authority_schema$"):
+        stored.view()
 
 
 # --- Review: the incident bundle never crashes or quotes the document ------
@@ -709,12 +907,24 @@ def _incident_authority(tmp_path, sql, params):
     return authority
 
 
+_IDENTITY = {
+    "source": "pg",
+    "incarnation": "cluster:timeline:db",
+    "stream": "slot",
+    "queries": "queries",
+    "schema": "schema",
+    "security": "policy",
+    "binary": "binary",
+    "codec": "smpl-generation-v1",
+}
+
+
 def _document(**changes):
     from smplcache.production import encode
 
     doc = {
         "version": 1,
-        "identity": {"x": "y"},
+        "identity": _IDENTITY,
         "fence": 0,
         "owner": "",
         "expires": 0,
@@ -736,6 +946,24 @@ def _document(**changes):
         ("CAST(? AS TEXT)", b"\xff\xfeSECRET", "OperationalError"),
         ("?", _document(history=5).encode(), "invalid_authority_schema"),
         ("?", _document(identity="SECRET").encode(), "invalid_authority_schema"),
+        ("?", _document(identity={"x": "y"}).encode(), "invalid_authority_schema"),
+        (
+            "?",
+            _document(
+                identity={k: v for k, v in _IDENTITY.items() if k != "incarnation"}
+            ).encode(),
+            "invalid_authority_schema",
+        ),
+        (
+            "?",
+            _document(identity={**_IDENTITY, "source": 5}).encode(),
+            "invalid_authority_schema",
+        ),
+        (
+            "?",
+            _document(identity={**_IDENTITY, "extra": "SECRET"}).encode(),
+            "invalid_authority_schema",
+        ),
         ("?", _document(reason=3).encode(), "invalid_authority_schema"),
         ("?", _document(reason="S" * 257).encode(), "invalid_authority_schema"),
     ],

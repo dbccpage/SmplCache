@@ -294,6 +294,41 @@ class Lease:
     fence: int
 
 
+_DOCUMENT_FIELDS = frozenset(
+    {
+        "version",
+        "identity",
+        "fence",
+        "owner",
+        "expires",
+        "generation",
+        "policy_epoch",
+        "status",
+        "reason",
+        "updated",
+        "manifest",
+        "history",
+    }
+)
+_IDENTITY_FIELDS = frozenset(Identity.__dataclass_fields__)
+_HOLDER_FIELDS = frozenset({"pid", "started_us", "role", "nonce"})
+
+
+def _valid_holder(holder: Any) -> None:
+    """The lease owner's source backend, as recorded when it was claimed."""
+    require(
+        type(holder) is dict
+        and set(holder) == _HOLDER_FIELDS
+        and all(
+            type(holder[field]) is int and 0 <= holder[field] < 2**63
+            for field in ("pid", "started_us", "role")
+        )
+        and type(holder["nonce"]) is str
+        and bool(re.fullmatch(r"[0-9a-f]{32}", holder["nonce"])),
+        "invalid_authority_schema",
+    )
+
+
 class Authority:
     """One row-lock/CAS domain for identity, ownership and complete generations.
 
@@ -550,32 +585,24 @@ class Authority:
             require(
                 type(doc) is dict and doc.get("version") == 1, "incompatible_authority"
             )
+            # ``holder`` is optional: a document written before a worker bound
+            # its source session, or by a release without one, has none.
             require(
-                set(doc)
-                == {
-                    "version",
-                    "identity",
-                    "fence",
-                    "owner",
-                    "expires",
-                    "generation",
-                    "policy_epoch",
-                    "status",
-                    "reason",
-                    "updated",
-                    "manifest",
-                    "history",
-                },
-                "invalid_authority_schema",
+                set(doc) - {"holder"} == _DOCUMENT_FIELDS, "invalid_authority_schema"
             )
+            identity = doc["identity"]
             require(
-                type(doc["identity"]) is dict
+                type(identity) is dict
+                and set(identity) == _IDENTITY_FIELDS
+                and all(type(value) is str for value in identity.values())
                 and type(doc["owner"]) is str
                 and type(doc["reason"]) is str
                 and len(doc["reason"]) <= 256
                 and type(doc["history"]) is list,
                 "invalid_authority_schema",
             )
+            if "holder" in doc:
+                _valid_holder(doc["holder"])
             for field in ("fence", "expires", "generation", "policy_epoch", "updated"):
                 require(
                     type(doc[field]) is int and doc[field] >= 0,
@@ -619,6 +646,8 @@ class Authority:
         with self._locked(identity) as (doc, now):
             require(doc["expires"] <= now, "owner_already_active")
             doc.update(owner=owner, fence=doc["fence"] + 1, expires=now + ttl_ms)
+            # A recorded source backend belonged to the previous lease.
+            doc.pop("holder", None)
             return Lease(owner, doc["fence"])
 
     def renew(self, lease: Lease, ttl_ms: int = 30_000) -> None:
@@ -631,6 +660,18 @@ class Authority:
         with self._locked() as (doc, now):
             self._owns(doc, lease, now)
             doc["expires"] = 0
+            doc.pop("holder", None)
+
+    def record_holder(self, lease: Lease, holder: dict[str, Any]) -> None:
+        """Record the live lease owner's source backend (see ``PostgresSource``).
+
+        Written once per source session, when the worker claims it. Readers
+        exempt a slot's active backend only if it is the one recorded here.
+        """
+        _valid_holder(holder)
+        with self._locked() as (doc, now):
+            self._owns(doc, lease, now)
+            doc["holder"] = dict(holder)
 
     def view(self) -> tuple[dict[str, Any], int]:
         """Read the committed document without a row lock or replication origin.
@@ -1090,22 +1131,32 @@ class ReadResult:
 
 
 def _with_view(authorize: Callable[..., bool]) -> Callable[..., bool]:
-    """``authorize`` as ``(subject, context, view)``.
+    """``authorize`` as ``(subject, context, view)``, decided once.
 
-    The authority view is part of the authorizer protocol. A callable that
-    takes only ``(subject, context)`` decides without the authority, so it is
-    adapted here, by its signature. An authorizer that needs the view declares
-    it as a required third parameter: a two-argument wrapper around it then
-    fails loudly instead of silently reading the authority a second time.
+    The authority view is part of the authorizer protocol. The rule, by the
+    callable's own signature (``functools.wraps`` and ``partial`` are seen
+    through, as ``inspect.signature`` does):
+
+    - three or more *required* positional parameters: it is called with
+      ``(subject, context, view)``;
+    - anything else, including an optional third parameter, a bare ``*args``
+      and a callable with no readable signature: it is a two-argument
+      authorizer and is called with ``(subject, context)``. An optional third
+      parameter of an existing authorizer never silently receives the view.
+
+    An authorizer that needs the view therefore declares it as a required
+    third parameter. A two-argument wrapper around one cannot supply it; that
+    read is refused as ``authorizer_protocol_mismatch``.
     """
     try:
         parameters = list(inspect.signature(authorize).parameters.values())
     except (TypeError, ValueError):
         parameters = []
-    positional = sum(
-        p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters
+    required = sum(
+        p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty
+        for p in parameters
     )
-    if positional >= 3 or any(p.kind is p.VAR_POSITIONAL for p in parameters):
+    if required >= 3:
         return authorize
     return lambda subject, context, view: authorize(subject, context)
 
@@ -1129,6 +1180,7 @@ class Reader:
             authorize,
         )
         self.retry_races = retry_races
+        self._authorize = _with_view(authorize)
 
     def read(
         self, key: str, token: str, *, isolation: str = "read_committed"
@@ -1198,9 +1250,14 @@ class Reader:
             # The authorizer is handed this attempt's single authority view: its
             # slot and lease checks must judge the same document this read is
             # certified against, never a second read of the row.
-            authorized = _with_view(self.authorize)(
-                grant["subject"], grant["context"], (doc, now)
-            )
+            try:
+                authorized = self._authorize(
+                    grant["subject"], grant["context"], (doc, now)
+                )
+            except TypeError as exc:
+                # Not an outage: the authorizer (or a wrapper around it) was
+                # called with arguments it does not take.
+                raise ProductionError("authorizer_protocol_mismatch") from exc
             require(authorized, "authorization_denied")
             require(doc["status"] == "ready", "source_not_ready")
             require(doc["expires"] > now, "owner_offline")

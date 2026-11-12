@@ -1759,6 +1759,45 @@ def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms)
     assert type(now) is int
 
 
+_BACKEND_SQL = (
+    "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint, usesysid::bigint"
+    " FROM pg_stat_activity WHERE pid = pg_backend_pid()"
+)
+
+
+def _role(stack, attributes=""):
+    """A fresh login role and a DSN for it."""
+    import psycopg
+
+    name = "smpl_role_" + uuid.uuid4().hex[:10]
+    stack["conn"].execute(f"CREATE ROLE \"{name}\" LOGIN {attributes} PASSWORD 'x'")
+    info = psycopg.conninfo.conninfo_to_dict(stack["dsn"])
+    info.update(user=name, password="x")
+    return name, psycopg.conninfo.make_conninfo(**info)
+
+
+def _claim(stack):
+    """The recorded holder and its lock key, as any role can observe the key."""
+    from smplcache.production_postgres import owner_lock_key
+
+    stack["worker"].source.inspect()  # opens (and claims) the worker session
+    holder = stack["authority"].view()[0]["holder"]
+    key = owner_lock_key(stack["slot"], holder["nonce"])
+    row = (
+        stack["conn"]
+        .execute(
+            "SELECT pid, objsubid FROM pg_locks WHERE locktype='advisory' AND granted"
+            " AND classid=%s::oid AND objid=%s::oid",
+            key,
+        )
+        .fetchall()
+    )
+    # Held by the recorded backend, in the two-int key space (objsubid 2)
+    # that a bigint control lock can never equal.
+    assert row == [(holder["pid"], 2)]
+    return holder, key
+
+
 def _hold_slot(stack, application_name, *, dsn=None, lock=None):
     """A walsender that streams the slot (without acknowledging) under a name.
 
@@ -1780,6 +1819,8 @@ def _hold_slot(stack, application_name, *, dsn=None, lock=None):
         holder.locked = holder.execute(
             "SELECT pg_try_advisory_lock(%s, %s)", lock
         ).fetchone()[0]
+    pid, started_us, role = holder.execute(_BACKEND_SQL).fetchone()
+    holder.backend = {"pid": int(pid), "started_us": int(started_us), "role": int(role)}
     holder.execute(f'START_REPLICATION SLOT {stack["slot"]} LOGICAL 0/0')
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
@@ -1799,80 +1840,195 @@ def _hold_slot(stack, application_name, *, dsn=None, lock=None):
 
 
 def test_production_native_lease_owner_backend_is_not_a_competing_consumer():
-    from smplcache.production import Lease
-    from smplcache.production_postgres import OWNER_LOCK_CLASS, owner_lock_key
-
-    with native() as s:
-        offset = s["authority"].view()[0]["manifest"]["offset"]
-        lease = s["publisher"].lease
-        key = owner_lock_key(s["slot"], lease)
-        # The worker's persistent session holds the owner lock, in the two-int
-        # key space (objsubid 2) that a bigint control lock can never equal.
-        assert s["conn"].execute(
-            "SELECT count(*), min(objsubid) FROM pg_locks WHERE locktype='advisory'"
-            " AND granted AND classid=%s::oid AND objid=%s::oid",
-            key,
-        ).fetchone() == (1, 2)
-        assert key[0] == OWNER_LOCK_CLASS
-        # A backend that holds another lease's lock while it holds the slot is
-        # that lease's own backend, and only that lease's.
-        other = Lease("another-owner", lease.fence)
-        holder = _hold_slot(s, "anything", lock=owner_lock_key(s["slot"], other))
-        try:
-            assert holder.locked is True
-            s["source"].health(s["identity"], offset, other)
-            for owner in (lease, Lease(other.owner, other.fence + 1), None):
-                with pytest.raises(
-                    ProductionError, match="source_slot_competing_consumer"
-                ):
-                    s["source"].health(s["identity"], offset, owner)
-            assert not s["reader"].read("tenant-1", grant(s)).hit
-        finally:
-            holder.close()
-
-
-def test_production_native_copied_session_name_does_not_exempt_a_foreign_consumer():
-    """A REPLICATION role cannot pass as the lease owner by copying its tag."""
-    import psycopg
     from smplcache.production_postgres import owner_lock_key
 
     with native() as s:
-        conn = s["conn"]
-        rival = "smpl_rival_" + uuid.uuid4().hex[:10]
-        conn.execute(f"CREATE ROLE \"{rival}\" LOGIN REPLICATION PASSWORD 'rival'")
+        offset = s["authority"].view()[0]["manifest"]["offset"]
+        recorded, _ = _claim(s)
+        assert recorded["pid"] == s["worker"].source._session.info.backend_pid
+        # A backend that holds the slot is exempt exactly when it is the one
+        # a holder record describes: pid, start time, role and claim lock.
+        nonce = "5a" * 16
+        holder = _hold_slot(s, "anything", lock=owner_lock_key(s["slot"], nonce))
+        reader_role, reader_dsn = _role(s)
+        s["conn"].execute(f'GRANT USAGE ON SCHEMA "{s["schema"]}" TO "{reader_role}"')
+        s["conn"].execute(f'GRANT SELECT ON "{s["schema"]}".items TO "{reader_role}"')
         try:
-            info = psycopg.conninfo.conninfo_to_dict(s["dsn"])
-            info.update(user=rival, password="rival")
-            lease = s["publisher"].lease
+            assert holder.locked is True
+            record = {**holder.backend, "nonce": nonce}
+            s["source"].health(s["identity"], offset, record)
+            refused = [
+                {**record, "pid": record["pid"] + 1},
+                {**record, "started_us": record["started_us"] + 1},
+                {**record, "role": record["role"] + 1},
+                {**record, "nonce": "5b" * 16},
+                recorded,  # the worker's own backend does not hold the slot
+                None,
+            ]
+            for other in refused:
+                with pytest.raises(
+                    ProductionError, match="source_slot_competing_consumer"
+                ):
+                    s["source"].health(s["identity"], offset, other)
+            assert not s["reader"].read("tenant-1", grant(s)).hit
+            # A reader role without pg_read_all_stats cannot see another
+            # role's backend_start, so it cannot rule out pid reuse: it
+            # refuses the recorded backend by name, and one of another role
+            # as a competing consumer. With pg_read_all_stats it exempts it.
+            unprivileged = PostgresSource(reader_dsn, s["slot"], s["catalog"].relations)
+            with unprivileged.connection(autocommit=True) as conn:
+                assert conn.execute(
+                    "SELECT backend_start IS NULL, usesysid FROM pg_stat_activity WHERE pid=%s",
+                    (record["pid"],),
+                ).fetchone() == (True, record["role"])
+            with pytest.raises(
+                ProductionError, match="^source_owner_backend_unverifiable$"
+            ):
+                unprivileged.health(s["identity"], offset, record)
+            for other in ({**record, "role": record["role"] + 1}, None):
+                with pytest.raises(
+                    ProductionError, match="source_slot_competing_consumer"
+                ):
+                    unprivileged.health(s["identity"], offset, other)
+            s["conn"].execute(f'GRANT pg_read_all_stats TO "{reader_role}"')
+            unprivileged.health(s["identity"], offset, record)
+        finally:
+            holder.close()
+            s["conn"].execute(f'DROP OWNED BY "{reader_role}"')
+            s["conn"].execute(f'DROP ROLE "{reader_role}"')
+
+
+def test_production_native_copied_lock_key_does_not_exempt_a_foreign_consumer():
+    """A REPLICATION role cannot pass as the lease owner while it is alive."""
+    with native() as s:
+        rival, rival_dsn = _role(s, "REPLICATION")
+        try:
+            recorded, key = _claim(s)
             offset = s["authority"].view()[0]["manifest"]["offset"]
             assert s["reader"].read("tenant-1", grant(s)).hit
-            # Everything the rival can copy: the worker's session name and
-            # the (public) lock key.
-            name = conn.execute(
-                "SELECT a.application_name FROM pg_locks l JOIN pg_stat_activity a USING (pid)"
-                " WHERE l.locktype='advisory' AND l.classid=%s::oid AND l.objid=%s::oid",
-                owner_lock_key(s["slot"], lease),
-            ).fetchone()[0]
-            holder = _hold_slot(
-                s,
-                name,
-                dsn=psycopg.conninfo.make_conninfo(**info),
-                lock=owner_lock_key(s["slot"], lease),
-            )
+            holder = _hold_slot(s, "rival", dsn=rival_dsn, lock=key)
             try:
                 # The lock is exclusive and the worker's session holds it.
                 assert holder.locked is False
                 with pytest.raises(
                     ProductionError, match="source_slot_competing_consumer"
                 ):
-                    s["source"].health(s["identity"], offset, lease)
+                    s["source"].health(s["identity"], offset, recorded)
                 result = s["reader"].read("tenant-1", grant(s))
                 assert not result.hit
                 assert result.reason == "source_slot_competing_consumer"
             finally:
                 holder.close()
         finally:
-            conn.execute(f'DROP ROLE "{rival}"')
+            s["conn"].execute(f'DROP ROLE "{rival}"')
+
+
+def test_production_native_lock_taken_after_the_owner_session_dropped_exempts_nobody():
+    """The owner's session is gone and its lease still live.
+
+    The key was public while the owner held it and is free now. A REPLICATION
+    role takes it and streams the slot from that backend. It is not the
+    recorded backend, so the reader refuses it.
+    """
+    with native() as s:
+        rival, rival_dsn = _role(s, "REPLICATION")
+        try:
+            recorded, key = _claim(s)
+            assert s["reader"].read("tenant-1", grant(s)).hit
+            s["worker"].source.close()  # crash or driver error; lease still live
+            now = s["authority"].view()
+            assert now[0]["expires"] > now[1] and now[0]["holder"] == recorded
+            holder = _hold_slot(s, "rival", dsn=rival_dsn, lock=key)
+            try:
+                assert holder.locked is True
+                assert holder.backend["pid"] != recorded["pid"]
+                result = s["reader"].read("tenant-1", grant(s))
+                assert not result.hit
+                assert result.reason == "source_slot_competing_consumer"
+                # Not even with the recorded pid: the role and the start time
+                # are the rival's own.
+                forged = {**recorded, "pid": holder.backend["pid"]}
+                with pytest.raises(
+                    ProductionError, match="source_slot_competing_consumer"
+                ):
+                    s["source"].health(
+                        s["identity"], now[0]["manifest"]["offset"], forged
+                    )
+            finally:
+                holder.close()
+        finally:
+            s["conn"].execute(f'DROP ROLE "{rival}"')
+
+
+def test_production_native_squatting_the_old_lock_key_cannot_stop_the_worker():
+    """Any role can take the old key after a drop; a re-claim uses a new one."""
+    import psycopg
+
+    with native() as s:
+        squatter, squatter_dsn = _role(s)
+        try:
+            recorded, key = _claim(s)
+            with psycopg.connect(squatter_dsn, autocommit=True) as attacker:
+                assert attacker.execute(
+                    "SELECT count(*) FROM pg_locks WHERE locktype='advisory'"
+                    " AND classid=%s::oid AND objid=%s::oid",
+                    key,
+                ).fetchone() == (1,)
+                s["worker"].source.close()
+                assert attacker.execute(
+                    "SELECT pg_try_advisory_lock(%s, %s)", key
+                ).fetchone()[0]
+                s["conn"].execute(
+                    f'INSERT INTO "{s["schema"]}".items VALUES (7001,1,1)'
+                )
+                started = time.monotonic()
+                catch_up(s)
+                assert time.monotonic() - started < 10
+                again, new_key = _claim(s)
+                # A new backend, recorded again under a fresh nonce.
+                assert again["nonce"] != recorded["nonce"] and new_key != key
+                assert (again["pid"], again["started_us"]) != (
+                    recorded["pid"],
+                    recorded["started_us"],
+                )
+                assert again["role"] == recorded["role"]
+            assert_oracle(s)
+            assert s["reader"].read("tenant-1", grant(s)).hit
+        finally:
+            s["conn"].execute(f'DROP ROLE "{squatter}"')
+
+
+def test_production_native_incident_reports_an_identity_without_incarnation():
+    """A document fault on PostgreSQL too, not a KeyError and exit 1."""
+    from smplcache.production import encode
+
+    with native() as s:
+        conn, authority = s["conn"], s["authority"]
+        original = conn.execute(
+            "SELECT document FROM smplcache_control WHERE namespace=%s",
+            (s["namespace"],),
+        ).fetchone()[0]
+        doc, _ = authority.view()
+        bad = dict(doc)
+        bad["identity"] = {
+            k: v for k, v in doc["identity"].items() if k != "incarnation"
+        }
+        bad["manifest"] = None  # keep the manifest/identity digest check away
+        stored = encode(bad, authority.limits)
+        conn.execute(
+            "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+            (stored, s["namespace"]),
+        )
+        try:
+            bundle = authority.incident()
+        finally:
+            conn.execute(
+                "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+                (original, s["namespace"]),
+            )
+        assert bundle["status"] == "unreadable"
+        assert bundle["error"] == "invalid_authority_schema"
+        assert bundle["document_bytes"] == len(stored.encode())
 
 
 def test_production_native_reads_hit_while_the_owner_polls_continuously():
@@ -1921,38 +2077,6 @@ def test_production_native_reads_hit_while_the_owner_polls_continuously():
         assert failures == []
         assert "source_slot_competing_consumer" not in reasons, reasons
         assert reasons.get("hit", 0) >= 1, reasons
-
-
-def test_production_native_worker_without_the_owner_lock_stops():
-    """A real lock_timeout maps to the named refusal; nothing runs unlocked."""
-    import psycopg
-    from smplcache.production import Lease
-    from smplcache.production_postgres import owner_lock_key
-
-    with native() as s:
-        lease = Lease("squatted-owner", 1)
-        source = PostgresSource(
-            s["dsn"], s["slot"], s["catalog"].relations, persistent=True
-        )
-        with psycopg.connect(s["dsn"], autocommit=True) as squatter:
-            squatter.execute(
-                "SELECT pg_advisory_lock(%s, %s)", owner_lock_key(s["slot"], lease)
-            )
-            source.bind_owner(lease)
-            started = time.monotonic()
-            with pytest.raises(
-                ProductionError, match="^source_owner_lock_unavailable$"
-            ):
-                source.inspect()
-            assert 1.5 < time.monotonic() - started < 10
-            assert source._session is None
-        try:
-            # Released: the next session takes the lock and restores the
-            # session's lock_timeout.
-            source.inspect()
-            assert source._session.execute("SHOW lock_timeout").fetchone()[0] == "0"
-        finally:
-            source.close()
 
 
 def test_production_native_worker_attestation_never_meets_its_own_peek():

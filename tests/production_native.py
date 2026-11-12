@@ -413,11 +413,11 @@ def test_production_transient_slot_competition_does_not_block():
         original = source.health
         calls = {"n": 0}
 
-        def competing(identity, offset):
+        def competing(identity, offset, **kwargs):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise ProductionError("source_slot_competing_consumer")
-            return original(identity, offset)
+            return original(identity, offset, **kwargs)
 
         source.health = competing
         s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+2')
@@ -2138,13 +2138,13 @@ def test_production_native_bootstrap_failure_with_unreadable_authority_keeps_the
             def unreadable():
                 raise RuntimeError("control database unreachable")
 
-            authority.view = unreadable
+            authority.settled = unreadable
             raise ProductionError("injected_publish_refusal")
 
         s["catalog"].bootstrap = refuse
         with pytest.raises(ProductionError, match="injected_publish_refusal"):
             s["worker"].bootstrap()
-        del authority.view
+        del authority.settled
         assert _slot_exists(s)
 
 
@@ -2199,65 +2199,332 @@ def test_production_native_slot_created_but_reply_unread_is_dropped():
         assert_oracle(s)
 
 
-def test_production_native_slot_lag_withholds_reads_but_never_blocks_the_worker():
-    """SUC-1: retained WAL past the bound (here pinned by an unrelated open
-    transaction) refuses reads with a named reason; the worker keeps draining,
-    the namespace stays ``ready`` and reads return once the slot catches up."""
+def _unbound_wal(stack, conn=None):
+    """About 1.3 MB of WAL on a table no binding reads."""
+    (conn or stack["conn"]).execute(
+        f"INSERT INTO \"{stack['schema']}\".unbound"
+        " SELECT g, repeat('y', 200) FROM generate_series(1, 5000) g"
+    )
+
+
+def test_production_native_retained_wal_alone_never_refuses_a_caught_up_reader():
+    """SUC-1: a long-running transaction anywhere holds ``restart_lsn`` back
+    while the worker is fully caught up. That is disk retention, not
+    staleness: it is reported, and reads keep hitting."""
     import psycopg
 
     with native() as s:
         source, items = s["worker"].source, f'"{s["schema"]}".items'
-        s["source"].max_slot_lag_bytes = source.max_slot_lag_bytes = 256 * 1024
+        limit = 256 * 1024
+        s["source"].max_slot_lag_bytes = source.max_slot_lag_bytes = limit
+        s["conn"].execute(f'CREATE TABLE "{s["schema"]}".unbound (id INT, pad TEXT)')
         other = psycopg.connect(s["dsn"])
         try:
-            other.execute(f'CREATE TABLE "{s["schema"]}".unbound (id INT, pad TEXT)')
-            other.commit()
             # An open transaction with an xid pins the slot's restart_lsn.
             other.execute(f"INSERT INTO \"{s['schema']}\".unbound VALUES (0, 'x')")
-            s["conn"].execute(
-                f"INSERT INTO \"{s['schema']}\".unbound"
-                " SELECT g, repeat('y', 200) FROM generate_series(1, 5000) g"
-            )
+            _unbound_wal(s)
             s["conn"].execute(f"INSERT INTO {items} VALUES (50, 1, 5)")
-            offset = s["authority"].view()[0]["manifest"]["offset"]
-            with pytest.raises(ProductionError, match="source_slot_lag_exceeded"):
-                source.health(s["identity"], offset)
-            # The worker still drains the backlog and publishes the new row.
             catch_up(s)
-            doc = s["authority"].view()[0]
-            assert doc["status"] == "ready"
-            assert doc["manifest"]["outputs"]["tenant-1"]["value"] == {(): Decimal(15)}
-            s["worker"].recover()
-            refused = s["reader"].read("tenant-1", grant(s, 1))
-            assert not refused.hit and refused.reason == "source_slot_lag_exceeded"
-            other.commit()
+            lag = source.slot_lag()
+            assert lag["retained_bytes"] > limit >= lag["unconfirmed_bytes"] >= 0, lag
+            source.health(s["identity"], s["authority"].view()[0]["manifest"]["offset"])
+            result = s["reader"].read("tenant-1", grant(s, 1))
+            assert result.hit and result.value == {(): Decimal(15)}, result
         finally:
             other.close()
-        deadline = time.monotonic() + 30
-        while True:
-            s["conn"].execute(f"UPDATE {items} SET amount=amount WHERE id=50")
-            catch_up(s)
-            result = s["reader"].read("tenant-1", grant(s, 1))
-            if result.hit or time.monotonic() > deadline:
-                break
-            time.sleep(0.2)
-        assert result.hit and result.value == {(): Decimal(15)}, result
-        assert s["authority"].view()[0]["status"] == "ready"
 
 
-def test_production_native_slot_lag_refusal_during_poll_is_transient():
-    """A lag refusal reaching the poll loop must not write ``blocked``."""
+def test_production_native_stale_consumer_refuses_reads_until_the_worker_drains():
+    """SUC-1: WAL the worker has not confirmed past the bound refuses reads
+    with a named reason; the worker's own path is exempt, so it drains, the
+    namespace stays ``ready`` and reads return by themselves."""
     with native() as s:
-        source = s["worker"].source
-
-        def lagging(identity, offset):
-            raise ProductionError("source_slot_lag_exceeded")
-
-        source.drain_health = lagging
-        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+2')
+        source, items = s["worker"].source, f'"{s["schema"]}".items'
+        limit = 256 * 1024
+        s["source"].max_slot_lag_bytes = source.max_slot_lag_bytes = limit
+        s["conn"].execute(f'CREATE TABLE "{s["schema"]}".unbound (id INT, pad TEXT)')
+        catch_up(s)
+        _unbound_wal(s)
+        offset = s["authority"].view()[0]["manifest"]["offset"]
+        assert source.slot_lag()["unconfirmed_bytes"] > limit
         with pytest.raises(ProductionError, match="source_slot_lag_exceeded"):
-            s["worker"].poll()
+            source.health(s["identity"], offset)
+        source.health(s["identity"], offset, enforce_lag=False)
+        refused = s["reader"].read("tenant-1", grant(s, 1))
+        assert not refused.hit and refused.reason == "source_slot_lag_exceeded"
+        s["worker"].recover()  # recovery is not refused by the lag either
+        s["conn"].execute(f"INSERT INTO {items} VALUES (50, 1, 5)")
+        catch_up(s)
         assert s["authority"].view()[0]["status"] == "ready"
-        del source.drain_health
+        assert source.slot_lag()["unconfirmed_bytes"] <= limit
+        result = s["reader"].read("tenant-1", grant(s, 1))
+        assert result.hit and result.value == {(): Decimal(15)}, result
+
+
+def test_production_native_slot_lag_of_a_missing_slot_is_unknown():
+    with native(bootstrap=False) as s:
+        assert s["worker"].source.slot_lag() == {
+            "unconfirmed_bytes": None,
+            "retained_bytes": None,
+        }
+
+
+class _LostCommit:
+    """A control connection whose publication COMMIT reply is lost: the
+    client sees a dead connection at once, the server completes the commit
+    ``delay`` seconds later (its locks are held until then)."""
+
+    def __init__(self, conn, state):
+        self._conn, self._state = conn, state
+        self._wrote = self._dead = False
+
+    def _lost(self):
+        import psycopg
+
+        raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    def execute(self, query, *args, **kwargs):
+        if self._dead:
+            self._lost()
+        if "UPDATE smplcache_control" in str(query):
+            self._wrote = True
+        return self._conn.execute(query, *args, **kwargs)
+
+    def commit(self):
+        if self._dead:
+            self._lost()
+        if self._wrote and self._state["armed"]:
+            import threading
+
+            self._state["armed"], self._dead = False, True
+
+            def finish():
+                time.sleep(self._state["delay"])
+                self._conn.commit()
+                self._conn.close()
+
+            self._state["thread"] = threading.Thread(target=finish)
+            self._state["thread"].start()
+            self._lost()
+        self._wrote = False
+        self._conn.commit()
+
+    def rollback(self):
+        if self._dead:
+            self._lost()
+        self._wrote = False
+        self._conn.rollback()
+
+    def close(self):
+        if not self._dead:
+            self._conn.close()
+
+
+def _lose_the_bootstrap_commit(stack, delay):
+    authority = stack["publisher"].authority
+    state = {"armed": False, "delay": delay}
+    real_connect = authority.connect
+    authority.close()
+    authority.connect = lambda: _LostCommit(real_connect(), state)
+
+    def fault(point):
+        if point == "before_commit":
+            state["armed"] = True
+
+    stack["publisher"].fault = fault
+    return state, real_connect
+
+
+def test_production_native_commit_still_completing_on_the_server_keeps_the_slot():
+    """SUC-1: after an ambiguous COMMIT the server may still be completing
+    it. Reading the control row at once would see "not committed", drop the
+    slot, and then the generation lands with no slot to follow it."""
+    import psycopg
+
+    with native(bootstrap=False) as s:
+        authority = s["publisher"].authority
+        state, real_connect = _lose_the_bootstrap_commit(s, 1.5)
+        try:
+            with pytest.raises(psycopg.OperationalError):
+                s["worker"].bootstrap()
+        finally:
+            state["thread"].join(30)
+            authority.close()
+            authority.connect = real_connect
+            s["publisher"].fault = lambda _: None
+        doc = s["authority"].view()[0]
+        assert doc["manifest"] is not None and doc["status"] == "ready"
+        assert _slot_exists(s)
+        s["worker"].recover()
+        s["conn"].execute(f'INSERT INTO "{s["schema"]}".items VALUES (60, 1, 5)')
         catch_up(s)
         assert_oracle(s)
+
+
+def test_production_native_unsettled_commit_keeps_the_slot_and_reports_it(caplog):
+    """If the outcome is still unknown when the control lock times out, the
+    slot is kept (an operator can drop it; a dropped slot cannot be undone)
+    and the leak is reported by name."""
+    import logging
+
+    import psycopg
+
+    with native(bootstrap=False) as s:
+        authority = s["publisher"].authority
+        state, real_connect = _lose_the_bootstrap_commit(s, 7)
+        try:
+            with caplog.at_level(logging.WARNING, "smplcache.production_postgres"):
+                with pytest.raises(psycopg.OperationalError):
+                    s["worker"].bootstrap()
+            assert _slot_exists(s)
+        finally:
+            state["thread"].join(30)
+            authority.close()
+            authority.connect = real_connect
+            s["publisher"].fault = lambda _: None
+        # The 5 s lock and statement timeouts race; either names the cause.
+        (message,) = [
+            r.getMessage() for r in caplog.records if "bootstrap_slot_leaked" in r.msg
+        ]
+        prefix = (
+            f"bootstrap_slot_leaked slot={s['slot']} reason=bootstrap_outcome_unknown"
+        )
+        assert message in (
+            prefix + " error=LockNotAvailable",
+            prefix + " error=QueryCanceled",
+        )
+        assert s["authority"].view()[0]["manifest"] is not None
+        s["worker"].recover()
+        assert_oracle(s)
+
+
+class _Settled:
+    """An authority stand-in whose settled document is given."""
+
+    def __init__(self, doc):
+        self.doc, self.reads = doc, 0
+
+    def settled(self):
+        self.reads += 1
+        return self.doc, 0
+
+    view = settled
+
+
+def test_production_native_manifest_of_another_identity_does_not_keep_the_slot():
+    """SUC-1: after a restore or promotion LSNs restart lower, so an old
+    incarnation's manifest can sit far past a new slot's creation LSN. Only
+    a manifest of this bootstrap's identity proves that it committed."""
+    from dataclasses import asdict
+
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        foreign = replace(s["identity"], incarnation="1:1:1")
+        stale = _Settled({"identity": asdict(foreign), "manifest": {"offset": 2**62}})
+        with pytest.raises(RuntimeError, match="caller failure"):
+            with source.snapshot(s["identity"], authority=stale):
+                raise RuntimeError("caller failure")
+        assert stale.reads == 1 and not _slot_exists(s)
+        # The same manifest under this identity is this bootstrap's own.
+        mine = _Settled(
+            {"identity": asdict(s["identity"]), "manifest": {"offset": 2**62}}
+        )
+        with pytest.raises(RuntimeError, match="caller failure"):
+            with source.snapshot(s["identity"], authority=mine):
+                raise RuntimeError("caller failure")
+        assert _slot_exists(s)
+        s["conn"].execute("SELECT pg_drop_replication_slot(%s)", (s["slot"],))
+
+        # The real authority refuses to read a row of another incarnation;
+        # that refusal is itself the proof. Any other refusal proves nothing.
+        class Refusing:
+            def __init__(self, reason):
+                self.reason = reason
+
+            def settled(self):
+                raise ProductionError(self.reason)
+
+        for reason, kept in (
+            ("source_failover_requires_new_snapshot", False),
+            ("corrupt_generation", True),
+        ):
+            with pytest.raises(RuntimeError, match="caller failure"):
+                with source.snapshot(s["identity"], authority=Refusing(reason)):
+                    raise RuntimeError("caller failure")
+            assert _slot_exists(s) is kept, reason
+
+
+def test_production_native_interrupt_during_bootstrap_does_no_cleanup():
+    """SUC-1: KeyboardInterrupt/SystemExit must propagate at once, not after
+    up to five seconds of slot cleanup."""
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        untouched = _Settled({"identity": {}, "manifest": None})
+        started = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            with source.snapshot(s["identity"], authority=untouched):
+                raise KeyboardInterrupt
+        assert untouched.reads == 0 and time.monotonic() - started < 3
+        assert _slot_exists(s)
+
+
+def test_production_native_failed_orphan_drop_is_reported_not_swallowed(caplog):
+    import logging
+
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        orphan = _Settled({"identity": {}, "manifest": None})
+
+        def unreachable(**kwargs):
+            raise OSError("source unreachable")
+
+        with caplog.at_level(logging.WARNING, "smplcache.production_postgres"):
+            with pytest.raises(RuntimeError, match="caller failure"):
+                with source.snapshot(s["identity"], authority=orphan):
+                    source.connection = unreachable
+                    raise RuntimeError("caller failure")
+        del source.connection
+        assert [r.getMessage() for r in caplog.records] == [
+            f"bootstrap_slot_leaked slot={s['slot']} reason=drop_failed error=OSError"
+        ]
+        assert _slot_exists(s)
+
+
+def test_production_native_pool_origin_creation_is_serialized():
+    """SUC-2: authorities of namespaces sharing a pool origin that start
+    together must not both create it."""
+    import threading
+
+    import psycopg
+
+    from smplcache.production import control_origin_index, control_origin_name
+
+    with native() as s:
+        index = (control_origin_index(s["namespace"]) + 1) % 4
+        names = [_pool_namespace(f'{s["namespace"]}-c{i}', index) for i in range(6)]
+        oid, _ = _pool_origins(s["conn"])
+        origin = control_origin_name(oid, names[0])
+        errors: list[BaseException] = []
+        for _ in range(3):
+            # No authority is using this pool origin now: start without it.
+            s["conn"].execute(
+                "SELECT pg_replication_origin_drop(roname)"
+                " FROM pg_replication_origin WHERE roname=%s",
+                (origin,),
+            )
+            barrier = threading.Barrier(len(names))
+
+            def start(name):
+                try:
+                    barrier.wait(10)
+                    s["source"].authority(name).close()
+                except BaseException as exc:  # reported by the assertion below
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=start, args=(n,)) for n in names]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+        assert errors == []
+        assert origin in _pool_origins(s["conn"])[1]

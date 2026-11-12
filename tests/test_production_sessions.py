@@ -630,3 +630,51 @@ def test_origin_session_reset_failure_discards_the_connection():
 def test_slot_lag_limit_must_be_a_positive_int(bad):
     with pytest.raises(ProductionError, match="invalid_slot_lag_limit"):
         PostgresSource("dsn", "slot", {"public.items"}, max_slot_lag_bytes=bad)
+
+
+def test_control_origin_names_are_the_exact_pool_and_the_pre_pool_origin():
+    from smplcache.production import control_origin_name, control_origin_names
+
+    names = control_origin_names(16384)
+    assert names == [
+        "smplcache_control_v1_16384_p0",
+        "smplcache_control_v1_16384_p1",
+        "smplcache_control_v1_16384_p2",
+        "smplcache_control_v1_16384_p3",
+        "smplcache_control_v1_16384",
+    ]
+    assert {control_origin_name(16384, f"ns-{i}") for i in range(50)} == set(names[:4])
+    # A database whose OID merely starts with the same digits shares none.
+    assert not set(names) & set(control_origin_names(163847))
+
+
+def test_control_writes_resolve_the_origin_and_lock_key_once():
+    queries: list[str] = []
+
+    class Conn:
+        def __init__(self):
+            self.last = ""
+
+        def execute(self, sql, params=()):
+            queries.append(sql)
+            self.last = sql
+            return self
+
+        def fetchone(self):
+            return ("16384",) if "oid::text" in self.last else (1,)
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    authority = Authority(Conn, "ns", postgres=True, persistent=True)
+    for _ in range(5):
+        with authority._connection(True):
+            pass
+    assert sum("pg_database" in q for q in queries) == 1
+    assert sum("pg_advisory_lock" in q for q in queries) == 6

@@ -89,6 +89,15 @@ def control_origin_index(namespace: str) -> int:
     return int.from_bytes(_namespace_hash(namespace)[:8], "big") % CONTROL_ORIGIN_POOL
 
 
+def control_origin_names(database_oid: int | str) -> list[str]:
+    """Every origin a control write in this database may run under: the pool,
+    then the pre-pool per-database origin an older release may have left."""
+    return [
+        f"{CONTROL_ORIGIN_PREFIX}{database_oid}_p{index}"
+        for index in range(CONTROL_ORIGIN_POOL)
+    ] + [f"{CONTROL_ORIGIN_PREFIX}{database_oid}"]
+
+
 def advisory_lock_key(namespace: str) -> int:
     """Stable ``pg_advisory_lock(bigint)`` key for a namespace's control writes.
 
@@ -115,12 +124,11 @@ def advisory_lock_key(namespace: str) -> int:
 def control_origin_name(database_oid: int | str, namespace: str) -> str:
     """The pool origin (within one database) for a namespace's control writes.
 
-    ``<prefix><dboid>_p<index>``: the ``_`` after the OID keeps another
-    database whose OID merely starts with the same digits out of the
-    source's origin filter, which matches ``<prefix><dboid>_*`` and the
-    pre-pool ``<prefix><dboid>``.
+    ``<prefix><dboid>_p<index>``. The source filters exactly
+    ``control_origin_names(dboid)``, so an origin of another database is
+    never filtered, whatever its OID starts with.
     """
-    return f"{CONTROL_ORIGIN_PREFIX}{database_oid}_p{control_origin_index(namespace)}"
+    return control_origin_names(database_oid)[control_origin_index(namespace)]
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -373,8 +381,15 @@ class Authority:
         self._guard = threading.RLock()
         self.last_committed: dict[str, Any] | None = None
         self.marker = "%s" if postgres else "?"
+        # Fixed for the life of this authority (one database, one namespace):
+        # computed once, not on every control write.
+        self._lock_key = advisory_lock_key(namespace)
+        self._origin: str | None = None
         with self._connection() as conn:
             if postgres:
+                # ``_connection`` holds the origin's advisory lock here, so
+                # two namespaces sharing a pool origin cannot both find it
+                # missing and both create it.
                 origin = self._origin_name(conn)
                 if not conn.execute(
                     "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (origin,)
@@ -412,10 +427,12 @@ class Authority:
         return conn
 
     def _origin_name(self, conn: Any) -> str:
-        oid = conn.execute(
-            "SELECT oid::text FROM pg_database WHERE datname=current_database()"
-        ).fetchone()[0]
-        return control_origin_name(oid, self.namespace)
+        if self._origin is None:
+            oid = conn.execute(
+                "SELECT oid::text FROM pg_database WHERE datname=current_database()"
+            ).fetchone()[0]
+            self._origin = control_origin_name(oid, self.namespace)
+        return self._origin
 
     @staticmethod
     def _alive(conn: Any) -> bool:
@@ -478,10 +495,7 @@ class Authority:
             healthy = True
             try:
                 if self.postgres and write:
-                    conn.execute(
-                        "SELECT pg_advisory_lock(%s)",
-                        (advisory_lock_key(self.namespace),),
-                    )
+                    conn.execute("SELECT pg_advisory_lock(%s)", (self._lock_key,))
                     locked = True
                     origin = self._origin_name(conn)
                     exists = conn.execute(
@@ -510,8 +524,7 @@ class Authority:
                             conn.execute("SELECT pg_replication_origin_session_reset()")
                         if locked:
                             conn.execute(
-                                "SELECT pg_advisory_unlock(%s)",
-                                (advisory_lock_key(self.namespace),),
+                                "SELECT pg_advisory_unlock(%s)", (self._lock_key,)
                             )
                         conn.commit()
                 except Exception:
@@ -673,6 +686,19 @@ class Authority:
         with self._locked() as (doc, now):
             self._owns(doc, lease, now)
             doc["expires"] = 0
+
+    def settled(self) -> tuple[dict[str, Any], int]:
+        """Read the committed document under its row lock.
+
+        Unlike :meth:`view`, this waits for any transaction still writing the
+        row to end, for example a publication whose COMMIT reply was lost
+        while the server is still completing it (its locks are held until it
+        has). What it returns is therefore the definite outcome of every
+        earlier write. If such a transaction outlasts the control lock
+        timeout this raises, and the outcome is still unknown.
+        """
+        with self._locked() as (doc, now):
+            return doc, now
 
     def view(self) -> tuple[dict[str, Any], int]:
         """Read the committed document without a row lock or replication origin.

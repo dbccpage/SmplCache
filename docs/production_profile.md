@@ -66,11 +66,19 @@ snapshot while the exporter remains open. The exact consistent-point LSN is
 published with its state, then native transactions after that point are applied.
 Existing slots are never silently dropped or reseeded. The one exception is a
 slot that the failing bootstrap attempt itself created: it is dropped once the
-control row proves no generation at or past its creation LSN is durable, so an
-aborted bootstrap cannot pin WAL. Reads and head attestation refuse with
-`source_slot_lag_exceeded` while the slot retains more than `max_slot_lag_bytes`
-of WAL (1 GiB by default, measured from `restart_lsn`); the worker keeps
-draining and the refusal clears by itself. Slot loss, retention loss,
+control row, read under its row lock so that a COMMIT still completing on the
+server is waited for, proves that this bootstrap's identity has no generation
+at or past the slot's creation LSN, so an aborted bootstrap cannot pin WAL. If
+that cannot be established, or the drop fails, the slot is kept and a
+`bootstrap_slot_leaked` warning names it for the operator. Reads and head
+attestation refuse with `source_slot_lag_exceeded` while the worker has left
+more than `max_slot_lag_bytes` of WAL unconfirmed (optional configuration
+field, 1 GiB by default, measured from the slot's `confirmed_flush_lsn`); the
+worker keeps draining and the refusal clears by itself. WAL that the slot
+merely retains behind `restart_lsn` (for example under a long-running
+transaction while the worker is caught up) never refuses a read;
+`PostgresSource.slot_lag()` reports both figures for monitoring. Slot loss,
+retention loss,
 an upstream acknowledgement ahead of durable state, incompatible identity or
 schema change gates reads and requires operator recovery.
 

@@ -57,6 +57,13 @@ def _fake_cli(monkeypatch, sql):
             events.append("inspect")
             return "incarnation", "schema-digest"
 
+        def validate_catalog(self, catalog, schema=None):
+            # ``check`` validates the bound catalog against the live schema
+            # and arms its numeric guard from it (PR #61).
+            assert schema == "schema-digest"
+            catalog.validate_schema(ITEMS)
+            catalog.set_numeric_guard(ITEMS)
+
         def authority(self, namespace, persistent):
             events.append("authority")
             return Authority()
@@ -344,6 +351,78 @@ def test_manifest_offset_is_an_unsigned_64_bit_position():
     for offset in (2**64, -1, True, False, "200", 200.0, None):
         with pytest.raises(AuditError, match="audit_manifest_invalid"):
             list(manifest_receipts(_manifest(offset, UNCLOCKED)))
+
+
+# PR #61 review 4 (finding 6): only the refused-binding receipt form is
+# placed by an offset. A runtime decision receipt whose decision kind is
+# UNSUPPORTED (``{key, kind, reason, certificate}``, as ``apply_many`` writes
+# it) carries its certificate's clock and is yielded unchanged.
+_UNSUPPORTED_DECISION_CERT = {
+    "shape": "s",
+    "event_id": "1",
+    "relation": "public.items",
+    "decision_kind": "unsupported",
+    "reason_code": "r",
+    "required_evidence": [],
+    "available_evidence": [],
+    "repair_program": None,
+    "boundary_clock": "0/14",
+    "operation": "INSERT",
+    "old_image_complete": True,
+    "new_image_complete": True,
+    "changed_cols_complete": True,
+    "context_cache_key": None,
+}
+
+
+@pytest.mark.parametrize("fmt", ["jsonl", "csv"])
+def test_manifest_yields_an_unsupported_decision_receipt_unchanged(fmt):
+    import io
+
+    from smplcache.audit import export_certificates, manifest_receipts
+    from smplcache.audit import verify_certificates
+
+    decision = {
+        "key": "k",
+        "kind": "unsupported",
+        "reason": "r",
+        "certificate": dict(_UNSUPPORTED_DECISION_CERT),
+    }
+    manifest = _manifest(20, decision, UNCLOCKED)
+    decided, refused, commit = manifest_receipts(manifest)
+    assert decided == decision
+    # The refused-binding form is still placed by its generation's offset.
+    assert refused == {**UNCLOCKED, "offset": 20} and commit["offset"] == 20
+    out = io.StringIO()
+    exported = export_certificates([decided, refused, commit], out, format=fmt)
+    assert exported["records"] == 3
+    verified = verify_certificates(io.StringIO(out.getvalue()), format=fmt)
+    assert verified["head"] == exported["head"]
+    # Selected on the LSN axis by the certificate's own boundary clock.
+    out = io.StringIO()
+    assert (
+        export_certificates([decided], out, since="lsn:0/14", format=fmt)["records"]
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        # Not the refused-binding form: never given or checked for an offset.
+        {"key": "k", "kind": "unsupported", "reason": "r", "offset": 900},
+        {**UNCLOCKED, "certificate": {}, "offset": 900},
+        {**UNCLOCKED, "note": "x", "offset": 900},
+        {"kind": "unsupported", "reason": "source_numeric_nonfinite"},
+    ],
+)
+def test_manifest_places_only_the_refused_binding_form(receipt):
+    from smplcache.audit import manifest_receipts
+
+    yielded, _ = manifest_receipts(_manifest(200, receipt))
+    assert yielded == receipt
+    with pytest.raises(AuditError):
+        normalize_receipt(yielded)
 
 
 # 5 -- a refused binding's key is a possible binding key ----------------------

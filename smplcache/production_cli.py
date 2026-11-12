@@ -195,6 +195,9 @@ def main(argv: list[str] | None = None) -> int:
         config = configuration(args.config)
         source, catalog, identity, authority, mirror = prepare(config)
         if args.command == "check":
+            # How every numeric column of the bound relations is classified,
+            # and a warning for each binding that a NULL can refuse.
+            source.validate_catalog(catalog, identity.schema)
             print(
                 json.dumps(
                     {
@@ -218,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
                         "dsn_role_sees_all_backend_start": _visibility(
                             source.backend_start_visible()
                         ),
+                        **catalog.numeric_report(),
                     }
                 )
             )
@@ -233,7 +237,12 @@ def main(argv: list[str] | None = None) -> int:
             max_coalesce=config.get("max_coalesce", DEFAULT_MAX_COALESCE),
         )
         if args.command == "bootstrap":
-            print(json.dumps(worker.bootstrap()))
+            receipt = worker.bootstrap()
+            print(
+                json.dumps(
+                    {**receipt, "warnings": catalog.numeric_report()["warnings"]}
+                )
+            )
         else:
             stop = threading.Event()
             for signum in (signal.SIGINT, signal.SIGTERM):

@@ -71,28 +71,38 @@ def nonfinite_capable(*tables):
 
 
 # A run killed before its teardown (SIGKILL, a timeout) leaves its stack in the
-# shared database. A stack is taken as abandoned only when nothing can still be
-# using it: its slot, if any, is inactive, and its table file has not been
-# written for ``ABANDONED_AFTER_S`` (no native test runs that long), so a live
-# test of another lane, idle between two polls, is never touched.
-ABANDONED_AFTER_S = 30 * 60
+# shared database. Sweeping such stacks is opt-in (``SMPL_TEST_SWEEP_ABANDONED=1``)
+# and needs proof that the creating session is gone: every ``native()`` stack
+# holds a session advisory lock on its own key, on a connection of the fixture
+# kept open from before its schema exists until its teardown is over. The sweep
+# drops a stack only while it holds that key itself (``pg_try_advisory_lock``
+# succeeded, so no session holds it any more) and its slot is inactive. Slot
+# inactivity and file times alone prove nothing: an idle worker's slot is
+# inactive, and a table file's time moves at checkpoints, not at writes.
+# Stacks made by a fixture without this lock (an older checkout) hold no key,
+# so with the opt-in set they are swept: that is what opting in means.
+SWEEP_ENV = "SMPL_TEST_SWEEP_ABANDONED"
 _STACK_NAME = r"^smplp_[0-9a-f]{12}$"
 _swept = False
 
 
-def sweep_abandoned_stacks(
-    conn, client=None, *, older_than_s=ABANDONED_AFTER_S, names=None
-):
+def stack_lock_key(schema):
+    """The session advisory lock a live ``native()`` stack holds: a hash
+    domain of its own, apart from the product's control and slot locks."""
+    digest_ = hashlib.sha256(f"smplcache.test.native-stack.v1:{schema}".encode())
+    return int.from_bytes(digest_.digest()[:8], "big", signed=True)
+
+
+def sweep_abandoned_stacks(conn, client=None, *, names=None, older_than_s=0):
     """Drop abandoned ``native()`` stacks (slot, schema, control row, mirror
-    head); returns the schemas dropped."""
+    head) of this database; returns the schemas dropped. ``older_than_s`` is
+    an extra condition on the table file's time only (0: none)."""
     rows = conn.execute(
         "SELECT n.nspname FROM pg_namespace n"
         " JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = 'items'"
         " WHERE n.nspname ~ %s"
         " AND (pg_stat_file(pg_relation_filepath(c.oid))).modification"
-        "     < now() - make_interval(secs => %s)"
-        " AND NOT EXISTS (SELECT 1 FROM pg_replication_slots s"
-        "                 WHERE s.slot_name = n.nspname AND s.active)"
+        "     <= now() - make_interval(secs => %s)"
         " ORDER BY 1",
         (_STACK_NAME, older_than_s),
     ).fetchall()
@@ -100,38 +110,51 @@ def sweep_abandoned_stacks(
     for (schema,) in rows:
         if names is not None and schema not in names:
             continue
-        suffix = schema[len("smplp_") :]
-        # The slot only while it is still inactive; otherwise keep everything.
-        conn.execute(
-            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots"
-            " WHERE slot_name = %s AND NOT active",
-            (schema,),
-        )
-        if conn.execute(
-            "SELECT 1 FROM pg_replication_slots WHERE slot_name = %s", (schema,)
-        ).fetchone():
-            continue
-        conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        if conn.execute(
-            "SELECT to_regclass('public.smplcache_control') IS NOT NULL"
-        ).fetchone()[0]:
+        key = stack_lock_key(schema)
+        if not conn.execute("SELECT pg_try_advisory_lock(%s)", (key,)).fetchone()[0]:
+            continue  # its creating session is alive: never touched
+        try:
+            suffix = schema[len("smplp_") :]
+            # The slot only while it is inactive; otherwise keep everything.
             conn.execute(
-                "DELETE FROM smplcache_control WHERE namespace = %s",
-                ("production-" + suffix,),
+                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots"
+                " WHERE slot_name = %s AND NOT active",
+                (schema,),
             )
-        if client is not None:
-            client.delete(
-                RedisMirror(client, "production-" + suffix).prefix + "current"
-            )
-        dropped.append(schema)
+            if conn.execute(
+                "SELECT 1 FROM pg_replication_slots WHERE slot_name = %s", (schema,)
+            ).fetchone():
+                continue
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            if conn.execute(
+                "SELECT to_regclass('public.smplcache_control') IS NOT NULL"
+            ).fetchone()[0]:
+                conn.execute(
+                    "DELETE FROM smplcache_control WHERE namespace = %s",
+                    ("production-" + suffix,),
+                )
+            if client is not None:
+                client.delete(
+                    RedisMirror(client, "production-" + suffix).prefix + "current"
+                )
+            dropped.append(schema)
+        finally:
+            conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
     return dropped
 
 
+def sweep_if_enabled(conn, client=None, **kwargs):
+    """The sweep, only with ``SMPL_TEST_SWEEP_ABANDONED=1``; ``None`` otherwise."""
+    if os.environ.get(SWEEP_ENV) != "1":
+        return None
+    return sweep_abandoned_stacks(conn, client, **kwargs)
+
+
 def _sweep_once():
-    """Once per test process, before the first stack: clear stacks of runs
-    killed earlier, so they stop pinning WAL and piling up."""
+    """Once per test process, before the first stack, if opted in: clear
+    stacks of runs killed earlier, so they stop pinning WAL and piling up."""
     global _swept
-    if _swept:
+    if _swept or os.environ.get(SWEEP_ENV) != "1":
         return
     _swept = True
     import psycopg
@@ -142,7 +165,7 @@ def _sweep_once():
             os.environ["SMPL_TEST_REDIS_URL"], socket_timeout=3
         )
         try:
-            dropped = sweep_abandoned_stacks(conn, client)
+            dropped = sweep_if_enabled(conn, client)
         finally:
             client.close()
     if dropped:
@@ -170,6 +193,10 @@ def native(
         f"production-{suffix}",
     )
     dsn = os.environ["SMPL_TEST_PG_DSN"]
+    # The stack's liveness proof for the opt-in sweep: held from before the
+    # schema exists until the teardown is over, on a connection no test sees.
+    guard = psycopg.connect(dsn, autocommit=True)
+    guard.execute("SELECT pg_advisory_lock(%s)", (stack_lock_key(schema),))
     conn = psycopg.connect(dsn, autocommit=True)
     client = (
         redis.RedisCluster(host="127.0.0.1", port=7000, socket_timeout=3)
@@ -295,7 +322,10 @@ def native(
                 conn.close()
         passed = True
     finally:
-        _drop_own_resources(dsn, client, schema, slot, namespace, raise_=passed)
+        try:
+            _drop_own_resources(dsn, client, schema, slot, namespace, raise_=passed)
+        finally:
+            guard.close()
 
 
 def _drop_own_resources(dsn, client, schema, slot, namespace, *, raise_):
@@ -358,75 +388,127 @@ def test_production_native_setup_failure_drops_its_schema():
         assert made and not _schema_exists(conn, made[0])
 
 
-def test_production_native_abandoned_stacks_are_swept_only_when_idle_and_old():
-    """Test hygiene: the stack of a run killed before its teardown (here: a
-    schema and an inactive slot of the native naming, nothing else) is
-    dropped once it is old and its slot inactive; a recent one, or one whose
-    slot is in use, is kept."""
+def _leftover_stack(conn, name, *, lock=None):
+    """What a ``native()`` stack leaves when its run dies: its schema with
+    ``items``, an inactive slot of the same name and, if ``lock`` (a
+    connection) is given, that connection holding the stack's key."""
+    if lock is not None:
+        lock.execute("SELECT pg_advisory_lock(%s)", (stack_lock_key(name),))
+    conn.execute(f'CREATE SCHEMA "{name}"')
+    conn.execute(f'CREATE TABLE "{name}".items (id INTEGER PRIMARY KEY)')
+    conn.execute("SELECT pg_create_logical_replication_slot(%s, 'wal2json')", (name,))
+
+
+def _remove_leftover(conn, name):
+    conn.execute(
+        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots"
+        " WHERE slot_name=%s",
+        (name,),
+    )
+    conn.execute(f'DROP SCHEMA IF EXISTS "{name}" CASCADE')
+
+
+def test_production_native_sweep_never_touches_a_live_stack(monkeypatch):
+    """Review 1 of #63 (HIGH): a live stack, paused (a debugger, a slow step)
+    with its slot inactive and its table file as old as one likes, is never
+    swept, also with the sweep enabled: its fixture holds its key. The stack
+    keeps working afterwards."""
     import psycopg
 
-    dsn = os.environ["SMPL_TEST_PG_DSN"]
+    monkeypatch.setenv(SWEEP_ENV, "1")
+    with native() as s:
+        catch_up(s)
+        with psycopg.connect(s["dsn"], autocommit=True) as other:
+            assert _slot_row(other, s["slot"])[0] is False
+            assert (
+                sweep_if_enabled(
+                    other, s["client"], names={s["schema"]}, older_than_s=0
+                )
+                == []
+            )
+            assert _schema_exists(other, s["schema"]) and _slot_row(other, s["slot"])
+        s["conn"].execute(f'INSERT INTO "{s["schema"]}".items VALUES (60, 1, 4)')
+        catch_up(s)
+        assert_oracle(s)
+        assert s["reader"].read("tenant-1", grant(s, 1)).hit
+
+
+@pytest.mark.parametrize("ended", ["closed", "terminated"])
+def test_production_native_stack_whose_creator_is_gone_is_swept(monkeypatch, ended):
+    """A stack whose creating session ended (closed, or killed with its
+    process) holds no key any more: with the sweep enabled it is dropped at
+    once, slot and schema; while that session lived it was kept."""
+    import psycopg
+
     if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
         pytest.skip("Explicit production native services are not enabled")
+    monkeypatch.setenv(SWEEP_ENV, "1")
+    dsn = os.environ["SMPL_TEST_PG_DSN"]
     name = "smplp_" + uuid.uuid4().hex[:12]
     with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute(f'CREATE SCHEMA "{name}"')
-        conn.execute(f'CREATE TABLE "{name}".items (id INTEGER PRIMARY KEY)')
-        conn.execute(
-            "SELECT pg_create_logical_replication_slot(%s, 'wal2json')", (name,)
-        )
+        creator = psycopg.connect(dsn, autocommit=True)
         try:
-            # Recent: kept.
-            assert sweep_abandoned_stacks(conn, names={name}) == []
+            _leftover_stack(conn, name, lock=creator)
+            assert sweep_if_enabled(conn, names={name}) == []
             assert _schema_exists(conn, name)
-            # In use (a streaming consumer holds the slot): kept, slot and
-            # schema, however old.
-            from psycopg.conninfo import conninfo_to_dict
-
-            params = conninfo_to_dict(dsn)
-            consumer = subprocess.Popen(
-                [
-                    "/usr/lib/postgresql/16/bin/pg_recvlogical",
-                    "-h",
-                    str(params.get("host", "127.0.0.1")),
-                    "-p",
-                    str(params.get("port", "5432")),
-                    "-U",
-                    str(params.get("user", "postgres")),
-                    "-d",
-                    str(params.get("dbname", "postgres")),
-                    "--slot",
-                    name,
-                    "--start",
-                    "-f",
-                    "/dev/null",
-                ],
-                env={**os.environ, "PGPASSWORD": str(params.get("password", ""))},
-            )
-            try:
-                deadline = time.monotonic() + 10
-                while not _slot_row(conn, name)[0]:
-                    assert time.monotonic() < deadline, "the slot never became active"
-                    time.sleep(0.05)
-                assert sweep_abandoned_stacks(conn, older_than_s=0, names={name}) == []
-            finally:
-                consumer.terminate()
-                consumer.wait(10)
+            if ended == "closed":
+                creator.close()
+            else:
+                pid = creator.info.backend_pid
+                assert conn.execute(
+                    "SELECT pg_terminate_backend(%s, 5000)", (pid,)
+                ).fetchone()[0]
             deadline = time.monotonic() + 10
-            while _slot_row(conn, name)[0]:
-                assert time.monotonic() < deadline, "the slot stayed active"
+            while conn.execute(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"
+                " AND granted AND ((classid::bigint << 32) | objid::bigint) = %s",
+                (stack_lock_key(name),),
+            ).fetchone()[0]:
+                assert time.monotonic() < deadline, "the key outlived its session"
                 time.sleep(0.05)
-            assert _schema_exists(conn, name) and _slot_row(conn, name) is not None
-            # Idle and old enough: dropped.
-            assert sweep_abandoned_stacks(conn, older_than_s=0, names={name}) == [name]
+            assert sweep_if_enabled(conn, names={name}) == [name]
             assert not _schema_exists(conn, name) and _slot_row(conn, name) is None
+            # The sweep let go of the key again.
+            assert conn.execute(
+                "SELECT pg_try_advisory_lock(%s)", (stack_lock_key(name),)
+            ).fetchone()[0]
+            conn.execute("SELECT pg_advisory_unlock(%s)", (stack_lock_key(name),))
         finally:
-            conn.execute(
-                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots"
-                " WHERE slot_name=%s",
-                (name,),
-            )
-            conn.execute(f'DROP SCHEMA IF EXISTS "{name}" CASCADE')
+            creator.close()
+            _remove_leftover(conn, name)
+
+
+def test_production_native_sweep_is_off_by_default(monkeypatch):
+    """Without ``SMPL_TEST_SWEEP_ABANDONED=1`` nothing is swept, not even a
+    stack no session holds."""
+    import psycopg
+
+    if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
+        pytest.skip("Explicit production native services are not enabled")
+    monkeypatch.delenv(SWEEP_ENV, raising=False)
+    dsn = os.environ["SMPL_TEST_PG_DSN"]
+    name = "smplp_" + uuid.uuid4().hex[:12]
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        try:
+            _leftover_stack(conn, name)
+            assert sweep_if_enabled(conn, names={name}, older_than_s=0) is None
+            # The once-per-process sweep: confined to this test's leftover,
+            # so that even a sweep that ignored the opt-in could reach no
+            # other stack of the shared database.
+            module, calls = sys.modules[__name__], []
+            real = module.sweep_abandoned_stacks
+
+            def confined(conn_, client=None, **kwargs):
+                calls.append(kwargs)
+                return real(conn_, client, **dict(kwargs, names={name}))
+
+            monkeypatch.setattr(module, "sweep_abandoned_stacks", confined)
+            monkeypatch.setattr(module, "_swept", False)
+            _sweep_once()
+            assert calls == []
+            assert _schema_exists(conn, name) and _slot_row(conn, name) is not None
+        finally:
+            _remove_leftover(conn, name)
 
 
 def test_production_native_failed_teardown_step_still_drops_the_rest():
@@ -4213,6 +4295,67 @@ def test_production_native_bootstrap_publish_refusal_drops_the_slot():
         assert_oracle(s)
 
 
+def test_production_native_slot_taken_between_lookup_and_create_is_refused(
+    monkeypatch, caplog
+):
+    """Review 1 of #63 (finding 4): a creator not under this database's
+    claim lock (another database: the lock is per database, slot names are
+    not) takes the name between the lookup and CREATE_REPLICATION_SLOT. The
+    duplicate-object reply is definite (this command created nothing), so
+    it is refused by name and the other creator's slot is kept, unreported."""
+    import logging
+
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+
+    admin = os.environ["SMPL_TEST_PG_DSN"]
+    with (
+        scratch_database() as (dsn, _),
+        _env(monkeypatch, dsn),
+        native(bootstrap=False) as s,
+    ):
+        source = s["worker"].source
+        real = source._slot_exists
+        calls = []
+
+        def lookup_then_race():
+            found = real()
+            calls.append(found)
+            if len(calls) == 1:
+                with psycopg.connect(admin, autocommit=True) as other:
+                    other.execute(
+                        "SELECT pg_create_logical_replication_slot(%s, 'wal2json')",
+                        (s["slot"],),
+                    )
+            return found
+
+        monkeypatch.setattr(source, "_slot_exists", lookup_then_race)
+        try:
+            with caplog.at_level(logging.WARNING):
+                with pytest.raises(ProductionError, match="^bootstrap_slot_exists$"):
+                    s["worker"].bootstrap()
+            assert calls[0] is False
+            assert not [
+                r for r in caplog.records if "bootstrap_slot_leaked" in r.getMessage()
+            ]
+            with psycopg.connect(admin, autocommit=True) as other:
+                row = other.execute(
+                    "SELECT database, active FROM pg_replication_slots"
+                    " WHERE slot_name=%s",
+                    (s["slot"],),
+                ).fetchone()
+            assert row is not None and row[1] is False
+            assert row[0] == conninfo_to_dict(admin).get("dbname", "postgres")
+            assert s["authority"].view()[0]["manifest"] is None
+        finally:
+            with psycopg.connect(admin, autocommit=True) as other:
+                other.execute(
+                    "SELECT pg_drop_replication_slot(slot_name)"
+                    " FROM pg_replication_slots WHERE slot_name=%s",
+                    (s["slot"],),
+                )
+
+
 def test_production_native_bootstrap_failure_keeps_a_preexisting_slot(caplog):
     """A slot already there when a bootstrap looks (under its claim lock) is
     never this attempt's: refused by name before CREATE, left alone, and not
@@ -6102,54 +6245,178 @@ def test_production_native_origin_rows_are_stable_and_identify_each_incarnation(
             s["worker"].poll()
 
 
-def test_production_native_binding_by_identifier_only_binds_rows_at_the_next_lease(
-    monkeypatch,
-):
-    """A document written before catalog rows were bound has identifiers and
-    no rows. The next lease binds the rows as they are then, if the
-    identifiers still match: trust on first use, as the identifier binding
-    itself was (nothing in the catalog shows a same-identifier recreation
-    made before that). From then on such a recreation is refused. If the
-    identifiers no longer match, nothing is bound and the source refuses."""
+def _as_main_wrote(s):
+    """Rewrite the namespace's stored document in the exact form main
+    (f77cab4) writes it: the same canonical JSON text, without the
+    ``origin_xmins`` pair (main has no such key and refuses it)."""
+    from smplcache.production import canonical
+
+    conn = s["conn"]
+    raw = conn.execute(
+        "SELECT document FROM smplcache_control WHERE namespace=%s",
+        (s["namespace"],),
+    ).fetchone()[0]
+    tagged = json.loads(raw)
+    assert tagged[0] == "dict"
+    pairs = [pair for pair in tagged[1] if pair[0] != ["str", "origin_xmins"]]
+    assert len(pairs) == len(tagged[1]) - 1
+    assert ["str", "origin_ids"] in [pair[0] for pair in pairs]
+    text = canonical(["dict", pairs])
+    conn.execute(
+        "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+        (text, s["namespace"]),
+    )
+    return text
+
+
+def _relet(s):
+    authority = s["publisher"].authority
+    authority.release(s["publisher"].lease)
+    s["publisher"].lease = authority.acquire(s["identity"], "native-owner", 300_000)
+
+
+def test_production_native_rows_are_bound_only_at_lease_acquisition(monkeypatch):
+    """A document main wrote has identifiers and no rows. Only a lease
+    acquisition of this release binds its rows, as they are then, when
+    every identifier still matches: trust on first use, as the identifier
+    binding itself was (nothing in the catalog shows a same-identifier
+    recreation made before that). A poll never binds them (the next test:
+    it refuses)."""
     from smplcache.production import ORIGIN_ROW_FIELD, control_origin_name
 
     with scratch_database() as (dsn, oid), _env(monkeypatch, dsn), native() as s:
-        conn, authority = s["conn"], s["publisher"].authority
+        conn = s["conn"]
         name = control_origin_name(oid, s["namespace"])
         catch_up(s)
-
-        def strip_rows():
-            doc = s["authority"].view()[0]
-            del doc[ORIGIN_ROW_FIELD]
-            conn.execute(
-                "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
-                (encode(doc), s["namespace"]),
-            )
-
-        def relet():
-            authority.release(s["publisher"].lease)
-            s["publisher"].lease = authority.acquire(
-                s["identity"], "native-owner", 300_000
-            )
-
-        strip_rows()
+        _as_main_wrote(s)
         assert ORIGIN_ROW_FIELD not in s["authority"].view()[0]
-        relet()
+        _relet(s)
         doc = s["authority"].view()[0]
+        assert doc["status"] == "ready"
+        assert doc[ORIGIN_ROW_FIELD] == {
+            n: int(_origin_row(conn, n)[1]) for n in doc["origin_ids"]
+        }
         assert doc[ORIGIN_ROW_FIELD][name] == int(_origin_row(conn, name)[1])
+        s["conn"].execute(f'INSERT INTO "{s["schema"]}".items VALUES (61, 1, 2)')
         catch_up(s)
-        # Identifiers changed before the first lease: nothing is bound.
-        strip_rows()
+        assert_oracle(s)
+
+
+def test_production_native_a_peek_without_rows_refuses(monkeypatch):
+    """Identifiers without rows at a poll (a lease taken before this
+    release, kept across the upgrade): the poll does not bind them and the
+    peek refuses with ``control_origin_replaced``, which blocks."""
+    from smplcache.production import ORIGIN_ROW_FIELD
+
+    with scratch_database() as (dsn, _), _env(monkeypatch, dsn), native() as s:
+        catch_up(s)
+        _as_main_wrote(s)
+        s["conn"].execute(f'INSERT INTO "{s["schema"]}".items VALUES (62, 1, 2)')
+        with pytest.raises(ProductionError, match="^control_origin_replaced$"):
+            s["worker"].poll()
+        doc = s["authority"].view()[0]
+        assert ORIGIN_ROW_FIELD not in doc or doc[ORIGIN_ROW_FIELD] is None
+        assert (doc["status"], doc["reason"]) == ("blocked", "control_origin_replaced")
+        assert not s["reader"].read("tenant-1", grant(s, 1)).hit
+
+
+def test_production_native_identifier_mismatch_at_acquisition_blocks(monkeypatch):
+    """Review 1 of #63: a lease acquisition that finds a main-written
+    document's identifiers no longer matching records it at once (blocked,
+    ``control_origin_replaced``) and binds nothing. A same-identifier
+    recreation before the first poll (a foreign origin used the identifier
+    to commit a source row meanwhile) then cannot turn the observed
+    mismatch into a trusted binding: the source SUM is 1010 and nothing
+    serves 10."""
+    import psycopg
+
+    from smplcache.production import (
+        ORIGIN_ROW_FIELD,
+        control_origin_index,
+        control_origin_names,
+    )
+
+    with scratch_database() as (dsn, oid), _env(monkeypatch, dsn), native() as s:
+        conn = s["conn"]
+        name = control_origin_names(oid)[(control_origin_index(s["namespace"]) + 1) % 4]
+        catch_up(s)
+        _as_main_wrote(s)
+        r = s["authority"].view()[0]["origin_ids"][name]
+        s["publisher"].authority.release(s["publisher"].lease)
         conn.execute("SELECT pg_replication_origin_drop(%s)", (name,))
-        squatters = _squat_origin_id(conn, doc["origin_ids"][name])
+        s["publisher"].lease = s["publisher"].authority.acquire(
+            s["identity"], "native-owner", 300_000
+        )
+        doc = s["authority"].view()[0]
+        assert (doc["status"], doc["reason"]) == ("blocked", "control_origin_replaced")
+        assert doc.get(ORIGIN_ROW_FIELD) is None
+        squatters = _squat_origin_id(conn, r)
         try:
-            conn.execute("SELECT pg_replication_origin_create(%s)", (name,))
-            relet()
-            assert s["authority"].view()[0].get(ORIGIN_ROW_FIELD) is None
-            with pytest.raises(ProductionError, match="^control_origin_replaced$"):
-                s["worker"].poll()
+            _foreign_origin_write(
+                dsn,
+                squatters[-1],
+                f'INSERT INTO "{s["schema"]}".items VALUES (90, 1, 1000)',
+            )
         finally:
             _drop_origins(conn, squatters)
+        Authority(
+            lambda: psycopg.connect(dsn, connect_timeout=5),
+            "restart-" + uuid.uuid4().hex[:6],
+            postgres=True,
+        ).close()
+        assert _origin_row(conn, name)[0] == r
+        with pytest.raises(ProductionError, match="^control_origin_replaced$"):
+            catch_up(s)
+        # Another lease does not bind either: the block stands.
+        _relet(s)
+        doc = s["authority"].view()[0]
+        assert (doc["status"], doc["reason"]) == ("blocked", "control_origin_replaced")
+        assert doc.get(ORIGIN_ROW_FIELD) is None
+        assert _source_sum(s) == 1010
+        assert not s["reader"].read("tenant-1", grant(s, 1)).hit
+
+
+def test_production_native_a_new_lease_never_rebinds_rows(monkeypatch):
+    """Review 1 of #63 (F8): rows once bound are never rebound. A same-
+    identifier recreation (with a foreign source row under the identifier)
+    followed by a worker restart's new lease still refuses."""
+    import psycopg
+
+    from smplcache.production import (
+        ORIGIN_ROW_FIELD,
+        control_origin_index,
+        control_origin_names,
+    )
+
+    with scratch_database() as (dsn, oid), _env(monkeypatch, dsn), native() as s:
+        conn, authority = s["conn"], s["publisher"].authority
+        name = control_origin_names(oid)[(control_origin_index(s["namespace"]) + 1) % 4]
+        catch_up(s)
+        bound = dict(s["authority"].view()[0][ORIGIN_ROW_FIELD])
+        r, _ = _origin_row(conn, name)
+        authority.release(s["publisher"].lease)
+        conn.execute("SELECT pg_replication_origin_drop(%s)", (name,))
+        squatters = _squat_origin_id(conn, r)
+        try:
+            _foreign_origin_write(
+                dsn,
+                squatters[-1],
+                f'INSERT INTO "{s["schema"]}".items VALUES (90, 1, 1000)',
+            )
+        finally:
+            _drop_origins(conn, squatters)
+        Authority(
+            lambda: psycopg.connect(dsn, connect_timeout=5),
+            "restart-" + uuid.uuid4().hex[:6],
+            postgres=True,
+        ).close()
+        assert _origin_row(conn, name)[0] == r
+        s["publisher"].lease = authority.acquire(s["identity"], "native-owner", 300_000)
+        assert s["authority"].view()[0][ORIGIN_ROW_FIELD] == bound
+        with pytest.raises(ProductionError, match="^control_origin_replaced$"):
+            catch_up(s)
+        assert _source_sum(s) == 1010
+        assert not s["reader"].read("tenant-1", grant(s, 1)).hit
 
 
 def test_production_native_cutover_fence_lease_boundary(monkeypatch):

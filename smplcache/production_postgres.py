@@ -703,7 +703,7 @@ class PostgresSource:
         slot, then the slot's creation LSN once it is known. ``keepalive`` is
         as for :meth:`snapshot`; a refusal it or the byte bound raises is an
         ordinary failed bootstrap there (claim lock, settled cleanup)."""
-        from psycopg import ClientCursor, OperationalError, sql
+        from psycopg import ClientCursor, OperationalError, errors, sql
 
         with self.connection(
             autocommit=True, replication="database", cursor_factory=ClientCursor
@@ -729,6 +729,12 @@ class PostgresSource:
                         "CREATE_REPLICATION_SLOT {} LOGICAL wal2json (SNAPSHOT 'export')"
                     ).format(sql.Identifier(self.slot))
                 )
+            except errors.DuplicateObject:
+                # Another creator took the name between the lookup and the
+                # CREATE (one not under this claim lock: another database,
+                # or a tool that does not take it). The reply is definite:
+                # this command created nothing, so nothing is ours to drop.
+                raise ProductionError("bootstrap_slot_exists") from None
             except OperationalError:
                 # The connection can fail after the server created the slot,
                 # but a slot that was not there before and is there now does
@@ -1066,8 +1072,9 @@ class PostgresSource:
         bound identifier would drop the unrelated origin's source changes.
         A recreated origin is always a new catalog row, so the namespace is
         refused until a new snapshot binds again. Without ``origin_xmins``
-        (a binding by identifier only) this refuses with
-        ``control_origin_unbound``.
+        (a binding by identifier only, which a lease acquisition of this
+        release either completes or blocks) this refuses with
+        ``control_origin_replaced`` too.
 
         wal2json format-version 1 emits one row per transaction, so the native
         ``upto_nchanges`` count is a transaction count. The rows are cut on the
@@ -1098,8 +1105,11 @@ class PostgresSource:
                 {name: row[0] for name, row in current.items()} == dict(origins),
                 "control_origin_replaced",
             )
+            # Identifiers without rows: a document of the previous release
+            # that this release's lease acquisition did not bind (it binds
+            # rows there or blocks). Nothing proves the rows unchanged since.
             if origin_xmins is None:
-                raise ProductionError("control_origin_unbound")
+                raise ProductionError("control_origin_replaced")
             bound = {
                 name: (ident, origin_xmins.get(name)) for name, ident in origins.items()
             }
@@ -1569,11 +1579,12 @@ class PostgresWorker:
         p = self.publisher
         doc, observed_at = p.authority.view()
         require(doc["manifest"] is not None, "aligned_snapshot_required")
-        if doc.get("origin_ids") is None or doc.get("origin_xmins") is None:
+        if doc.get("origin_ids") is None:
             # A namespace an older release bootstrapped (it used only the
             # pre-pool origin, so the pool is new and nothing in the slot
-            # can carry a pool origin's earlier identifier), or one bound by
-            # identifier only before catalog rows were bound. Bind once.
+            # can carry a pool origin's earlier identifier): bind once.
+            # Rows of a namespace bound by identifier only are bound at
+            # lease acquisition, never here.
             p.authority.bind_control_origins(p.lease)
             doc, observed_at = p.authority.view()
         previous = doc["manifest"]["offset"]

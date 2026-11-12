@@ -1730,6 +1730,16 @@ def test_a_postgres_document_with_pool_fields_is_read(changes):
         lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": Decimal("1")}),
         lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": None}),
         lambda d: d.update(origin_ids={1: 1}, origin_xmins={1: 1}),
+        # Not a dict, even one whose elements are the bound names (review 1
+        # of #63, V6): a named refusal, never an AttributeError.
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins=["a"]),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins=("a",)),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins="a"),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins=5),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins=True),
+        # An xid is 32 bits.
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": 2**32}),
+        lambda d: d.update(origin_ids={"a": 1}, origin_xmins={"a": 2**64}),
         lambda d: d.update(control_origins=None, origin_xmins=None),
     ],
 )

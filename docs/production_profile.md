@@ -5,6 +5,12 @@ in `smplcache.production`, `smplcache.production_runtime`, and
 `smplcache.production_postgres`. Release evidence must come from the **same
 commit** as the deployed package. The native gate is
 `pytest tests/production_native.py` with `REQUIRE_PRODUCTION_NATIVE=1`.
+A run killed before its teardown leaves its test stack (an `smplp_*` slot,
+schema, control row and mirror head). With `SMPL_TEST_SWEEP_ABANDONED=1` the
+first stack of a test process drops such stacks of its database, but only
+those no session still holds: each live stack keeps a session advisory lock
+on its own key until its teardown is over. Stacks of a checkout without that
+lock hold none and are swept. The default is no sweep.
 Until that gate and the full compatibility/mutation/browser suite pass, this
 document is an implementation contract, not a production certification.
 
@@ -55,12 +61,22 @@ origins while workers run. A namespace that an older release bootstrapped
 has no binding; this release binds it once, at its first poll (its slot can
 carry only the older per-database origin, whose identifier is unchanged).
 A document of the previous release of this protocol has identifiers but no
-rows: the next lease acquisition (or poll) binds the rows as they are then,
-only if every bound identifier still matches. That is trust on first use,
+rows. Only a lease acquisition of this release binds them: if every bound
+identifier still matches, it records the rows as they are then; if any does
+not, it blocks the namespace with `control_origin_replaced` in the same write
+(recovery: bootstrap it again), and a later matching look never binds it.
+A poll never binds rows, and a peek of a document with identifiers but no rows
+refuses with `control_origin_replaced`. Rows once bound are never rebound;
+only a bootstrap rebinds. The binding at acquisition is trust on first use,
 with the same standing as the identifier binding itself: an origin dropped
 and recreated under its old identifier before the upgrade cannot be told
 apart in the catalog, so check that no control origin was dropped since the
 namespace's bootstrap before upgrading, or bootstrap it again.
+The previous release refuses any document carrying `origin_xmins`, even
+`null` (`invalid_authority_schema`, so its readers fail closed). This release
+writes the key when it creates a namespace, at a bootstrap, at the first poll
+of a namespace with no identifiers, and when an acquisition binds rows; a
+namespace it has only read (or revoked) stays readable by the previous release.
 The cost is at most four state entries
 per database (five where the older origin was used) however many namespaces
 exist, and creating or deleting a namespace never creates or releases an

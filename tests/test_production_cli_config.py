@@ -105,12 +105,17 @@ def test_check_reports_the_namespaces_blocking_the_pool_cutover(
     class Mirror:
         client = Closable()
 
+    class Source(Closable):
+        def backend_start_visible(self):
+            return True
+
     identity = Identity("pg", "1:1:1", "slot", "q", "s", "sec", "bin")
     monkeypatch.setattr(
         cli,
         "prepare",
-        lambda config: (Closable(), None, identity, Authority(), Mirror()),
+        lambda config: (Source(), None, identity, Authority(), Mirror()),
     )
     assert cli.main(["check", "--config", str(_write(tmp_path))]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["control_origin_cutover_blockers"] == ["old-a", "old-b"]
+    assert out["dsn_role_sees_all_backend_start"] is True

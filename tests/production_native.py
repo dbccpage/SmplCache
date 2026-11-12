@@ -6,11 +6,13 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from decimal import Decimal
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -119,7 +121,7 @@ def native(*, cluster=False, limits=Limits(), prepare=None, bootstrap=True):
         identity,
         tokens,
         mirror,
-        source.authorizer(identity, grants, authority),
+        source.authorizer(identity, grants, authority, catalog),
     )
     started = time.monotonic()
     stack: dict = {}
@@ -617,7 +619,7 @@ def bounded(stack, grants=None, policy=HEAD_TEST_POLICY, *, recover=True):
         identity=stack["identity"],
         lease=stack["publisher"].lease,
         signer=signer,
-        attest=stack["source"].attestation(stack["identity"], grants),
+        attest=stack["source"].attestation(stack["identity"], grants, stack["catalog"]),
         policy=policy,
     )
     stack["publisher"].mirror = mirror
@@ -1260,6 +1262,7 @@ def test_production_native_authorization_revocation():
                 s["identity"],
                 {role: frozenset({s["contexts"][0].digest})},
                 s["authority"],
+                s["catalog"],
             )
             reader = Reader(
                 s["authority"],
@@ -1801,6 +1804,475 @@ def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms)
     assert type(now) is int
 
 
+_BACKEND_SQL = (
+    "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint, usesysid::bigint"
+    " FROM pg_stat_activity WHERE pid = pg_backend_pid()"
+)
+
+
+def _role(stack, attributes=""):
+    """A fresh login role and a DSN for it."""
+    import psycopg
+
+    name = "smpl_role_" + uuid.uuid4().hex[:10]
+    stack["conn"].execute(f"CREATE ROLE \"{name}\" LOGIN {attributes} PASSWORD 'x'")
+    info = psycopg.conninfo.conninfo_to_dict(stack["dsn"])
+    info.update(user=name, password="x")
+    return name, psycopg.conninfo.make_conninfo(**info)
+
+
+def _claim(stack):
+    """The recorded holder and its lock key, as any role can observe the key."""
+    from smplcache.production_postgres import owner_lock_key
+
+    stack["worker"].source.inspect()  # opens (and claims) the worker session
+    holder = stack["authority"].view()[0]["holder"]
+    key = owner_lock_key(stack["slot"], holder["nonce"])
+    row = (
+        stack["conn"]
+        .execute(
+            "SELECT pid, objsubid FROM pg_locks WHERE locktype='advisory' AND granted"
+            " AND classid=%s::oid AND objid=%s::oid",
+            key,
+        )
+        .fetchall()
+    )
+    # Held by the recorded backend, in the two-int key space (objsubid 2)
+    # that a bigint control lock can never equal.
+    assert row == [(holder["pid"], 2)]
+    return holder, key
+
+
+def _hold_slot(stack, application_name, *, dsn=None, lock=None):
+    """A walsender that streams the slot (without acknowledging) under a name.
+
+    With ``lock``, it first tries that two-int advisory lock on its own session
+    and reports whether it got it as ``holder.locked``.
+    """
+    import psycopg
+    from psycopg import ClientCursor
+
+    holder = psycopg.connect(
+        dsn or stack["dsn"],
+        autocommit=True,
+        replication="database",
+        application_name=application_name,
+        cursor_factory=ClientCursor,
+    )
+    holder.locked = None
+    if lock is not None:
+        holder.locked = holder.execute(
+            "SELECT pg_try_advisory_lock(%s, %s)", lock
+        ).fetchone()[0]
+    pid, started_us, role = holder.execute(_BACKEND_SQL).fetchone()
+    holder.backend = {"pid": int(pid), "started_us": int(started_us), "role": int(role)}
+    holder.execute(f'START_REPLICATION SLOT {stack["slot"]} LOGICAL 0/0')
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        row = (
+            stack["conn"]
+            .execute(
+                "SELECT active FROM pg_replication_slots WHERE slot_name=%s",
+                (stack["slot"],),
+            )
+            .fetchone()
+        )
+        if row and row[0]:
+            return holder
+        time.sleep(0.05)
+    holder.close()
+    pytest.fail("the slot never became active")
+
+
+def test_production_native_lease_owner_backend_is_not_a_competing_consumer():
+    from smplcache.production_postgres import owner_lock_key
+
+    with native() as s:
+        offset = s["authority"].view()[0]["manifest"]["offset"]
+        recorded, _ = _claim(s)
+        assert recorded["pid"] == s["worker"].source._session.info.backend_pid
+        # A backend that holds the slot is exempt exactly when it is the one
+        # a holder record describes: pid, start time, role and claim lock.
+        nonce = "5a" * 16
+        holder = _hold_slot(s, "anything", lock=owner_lock_key(s["slot"], nonce))
+        reader_role, reader_dsn = _role(s)
+        s["conn"].execute(f'GRANT USAGE ON SCHEMA "{s["schema"]}" TO "{reader_role}"')
+        s["conn"].execute(f'GRANT SELECT ON "{s["schema"]}".items TO "{reader_role}"')
+        try:
+            assert holder.locked is True
+            record = {**holder.backend, "nonce": nonce}
+            s["source"].health(s["identity"], offset, record)
+            refused = [
+                {**record, "pid": record["pid"] + 1},
+                {**record, "started_us": record["started_us"] + 1},
+                {**record, "role": record["role"] + 1},
+                {**record, "nonce": "5b" * 16},
+                recorded,  # the worker's own backend does not hold the slot
+                None,
+            ]
+            for other in refused:
+                with pytest.raises(
+                    ProductionError, match="source_slot_competing_consumer"
+                ):
+                    s["source"].health(s["identity"], offset, other)
+            assert not s["reader"].read("tenant-1", grant(s)).hit
+            # A reader role without pg_read_all_stats cannot see another
+            # role's backend_start, so it cannot rule out pid reuse: it
+            # refuses the recorded backend by name, and one of another role
+            # as a competing consumer. With pg_read_all_stats it exempts it.
+            unprivileged = PostgresSource(reader_dsn, s["slot"], s["catalog"].relations)
+            with unprivileged.connection(autocommit=True) as conn:
+                assert conn.execute(
+                    "SELECT backend_start IS NULL, usesysid FROM pg_stat_activity WHERE pid=%s",
+                    (record["pid"],),
+                ).fetchone() == (True, record["role"])
+            with pytest.raises(
+                ProductionError, match="^source_owner_backend_unverifiable$"
+            ):
+                unprivileged.health(s["identity"], offset, record)
+            for other in ({**record, "role": record["role"] + 1}, None):
+                with pytest.raises(
+                    ProductionError, match="source_slot_competing_consumer"
+                ):
+                    unprivileged.health(s["identity"], offset, other)
+            s["conn"].execute(f'GRANT pg_read_all_stats TO "{reader_role}"')
+            unprivileged.health(s["identity"], offset, record)
+        finally:
+            holder.close()
+            s["conn"].execute(f'DROP OWNED BY "{reader_role}"')
+            s["conn"].execute(f'DROP ROLE "{reader_role}"')
+
+
+def test_production_native_copied_lock_key_does_not_exempt_a_foreign_consumer():
+    """A REPLICATION role cannot pass as the lease owner while it is alive."""
+    with native() as s:
+        rival, rival_dsn = _role(s, "REPLICATION")
+        try:
+            recorded, key = _claim(s)
+            offset = s["authority"].view()[0]["manifest"]["offset"]
+            assert s["reader"].read("tenant-1", grant(s)).hit
+            holder = _hold_slot(s, "rival", dsn=rival_dsn, lock=key)
+            try:
+                # The lock is exclusive and the worker's session holds it.
+                assert holder.locked is False
+                with pytest.raises(
+                    ProductionError, match="source_slot_competing_consumer"
+                ):
+                    s["source"].health(s["identity"], offset, recorded)
+                result = s["reader"].read("tenant-1", grant(s))
+                assert not result.hit
+                assert result.reason == "source_slot_competing_consumer"
+            finally:
+                holder.close()
+        finally:
+            s["conn"].execute(f'DROP ROLE "{rival}"')
+
+
+@pytest.mark.parametrize("drop", ["terminate", "close"])
+def test_production_native_lock_taken_after_the_owner_session_dropped_exempts_nobody(
+    drop,
+):
+    """The owner's session is gone and its lease still live.
+
+    The key was public while the owner held it and is free now. A REPLICATION
+    role takes it and streams the slot from that backend. It is not the
+    recorded backend, so the strict reader refuses it.
+    """
+    with native() as s:
+        rival, rival_dsn = _role(s, "REPLICATION")
+        try:
+            recorded, key = _claim(s)
+            assert s["reader"].read("tenant-1", grant(s)).hit
+            if drop == "terminate":
+                # The server ends the worker's session (a crash, an admin
+                # kill); the worker process and its lease live on.
+                assert s["conn"].execute(
+                    "SELECT pg_terminate_backend(%s, 10000)", (recorded["pid"],)
+                ).fetchone() == (True,)
+            else:
+                s["worker"].source.close()  # a driver error; lease still live
+            deadline = time.monotonic() + 10
+            while s["conn"].execute(
+                "SELECT count(*) FROM pg_locks WHERE locktype='advisory'"
+                " AND classid=%s::oid AND objid=%s::oid",
+                key,
+            ).fetchone() != (0,):
+                assert time.monotonic() < deadline, "the key was never released"
+                time.sleep(0.05)
+            now = s["authority"].view()
+            assert now[0]["expires"] > now[1] and now[0]["holder"] == recorded
+            holder = _hold_slot(s, "rival", dsn=rival_dsn, lock=key)
+            try:
+                assert holder.locked is True
+                assert holder.backend["pid"] != recorded["pid"]
+                result = s["reader"].read("tenant-1", grant(s))
+                assert not result.hit
+                assert result.reason == "source_slot_competing_consumer"
+                # Not even with the recorded pid: the role and the start time
+                # are the rival's own.
+                forged = {**recorded, "pid": holder.backend["pid"]}
+                with pytest.raises(
+                    ProductionError, match="source_slot_competing_consumer"
+                ):
+                    s["source"].health(
+                        s["identity"], now[0]["manifest"]["offset"], forged
+                    )
+            finally:
+                holder.close()
+        finally:
+            s["conn"].execute(f'DROP ROLE "{rival}"')
+
+
+def test_production_native_squatting_the_old_lock_key_cannot_stop_the_worker():
+    """Any role can take the old key after a drop; a re-claim uses a new one."""
+    import psycopg
+
+    with native() as s:
+        squatter, squatter_dsn = _role(s)
+        try:
+            recorded, key = _claim(s)
+            with psycopg.connect(squatter_dsn, autocommit=True) as attacker:
+                assert attacker.execute(
+                    "SELECT count(*) FROM pg_locks WHERE locktype='advisory'"
+                    " AND classid=%s::oid AND objid=%s::oid",
+                    key,
+                ).fetchone() == (1,)
+                s["worker"].source.close()
+                assert attacker.execute(
+                    "SELECT pg_try_advisory_lock(%s, %s)", key
+                ).fetchone()[0]
+                s["conn"].execute(
+                    f'INSERT INTO "{s["schema"]}".items VALUES (7001,1,1)'
+                )
+                started = time.monotonic()
+                catch_up(s)
+                assert time.monotonic() - started < 10
+                again, new_key = _claim(s)
+                # A new backend, recorded again under a fresh nonce.
+                assert again["nonce"] != recorded["nonce"] and new_key != key
+                assert (again["pid"], again["started_us"]) != (
+                    recorded["pid"],
+                    recorded["started_us"],
+                )
+                assert again["role"] == recorded["role"]
+            assert_oracle(s)
+            assert s["reader"].read("tenant-1", grant(s)).hit
+        finally:
+            s["conn"].execute(f'DROP ROLE "{squatter}"')
+
+
+@pytest.mark.parametrize("identity", ["empty", "without_incarnation"])
+def test_production_native_incident_reports_a_malformed_identity(identity):
+    """A document fault on PostgreSQL too, not a KeyError and exit 1."""
+    from smplcache.production import encode
+
+    with native() as s:
+        conn, authority = s["conn"], s["authority"]
+        original = conn.execute(
+            "SELECT document FROM smplcache_control WHERE namespace=%s",
+            (s["namespace"],),
+        ).fetchone()[0]
+        doc, _ = authority.view()
+        bad = dict(doc)
+        bad["identity"] = (
+            {}
+            if identity == "empty"
+            else {k: v for k, v in doc["identity"].items() if k != "incarnation"}
+        )
+        if identity != "empty":
+            bad["manifest"] = None  # keep the manifest/identity digest check away
+        stored = encode(bad, authority.limits)
+        conn.execute(
+            "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+            (stored, s["namespace"]),
+        )
+        try:
+            bundle = authority.incident()
+        finally:
+            conn.execute(
+                "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+                (original, s["namespace"]),
+            )
+        assert bundle["status"] == "unreadable"
+        assert bundle["error"] == "invalid_authority_schema"
+        assert bundle["document_bytes"] == len(stored.encode())
+        assert bundle["document_sha256"] == hashlib.sha256(stored.encode()).hexdigest()
+        assert bundle["oversized"] is False
+        assert stored not in json.dumps(bundle)
+
+
+def test_production_native_incident_hashes_an_oversized_document_in_place():
+    """Only a hash and a length cross the wire for a huge stored document."""
+    from smplcache.production import INCIDENT_DOCUMENT_CAP
+
+    with native() as s:
+        limits = Limits(max_bytes=4096)
+        cap = INCIDENT_DOCUMENT_CAP * limits.max_bytes
+        small = PostgresSource(
+            s["dsn"], s["slot"], s["catalog"].relations, limits=limits
+        ).authority(s["namespace"])
+        fetched: list = []
+        real = small.connect
+
+        class Counting:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+            def execute(self, *args):
+                cursor = self.conn.execute(*args)
+
+                class Rows:
+                    def fetchone(self):
+                        row = cursor.fetchone()
+                        for value in row or ():
+                            if isinstance(value, (str, bytes)):
+                                fetched.append(len(value))
+                        return row
+
+                return Rows()
+
+        small.connect = lambda: Counting(real())
+        original = (
+            s["conn"]
+            .execute(
+                "SELECT document FROM smplcache_control WHERE namespace=%s",
+                (s["namespace"],),
+            )
+            .fetchone()[0]
+        )
+        stored = "SECRET" * (cap // 6 * 20)
+        s["conn"].execute(
+            "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+            (stored, s["namespace"]),
+        )
+        try:
+            bundle = small.incident()
+        finally:
+            s["conn"].execute(
+                "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+                (original, s["namespace"]),
+            )
+        assert bundle["status"] == "unreadable"
+        assert bundle["error"] == "state_bytes_limit" and bundle["oversized"] is True
+        assert bundle["document_bytes"] == len(stored) > 10 * cap
+        assert bundle["document_sha256"] == hashlib.sha256(stored.encode()).hexdigest()
+        assert fetched and max(fetched) <= cap
+        assert "SECRET" not in json.dumps(bundle)
+
+
+def test_production_native_reads_hit_while_the_owner_polls_continuously():
+    """The worker's own peeks hold the slot; they must not refuse its readers."""
+    with native() as s:
+        stop = threading.Event()
+        failures: list = []
+
+        def poller():
+            while not stop.is_set():
+                try:
+                    s["worker"].poll()
+                except Exception as exc:  # reported below, not swallowed
+                    failures.append(repr(exc))
+                    return
+
+        def writer():
+            import psycopg
+
+            with psycopg.connect(s["dsn"], autocommit=True) as conn:
+                n = 1000
+                while not stop.is_set():
+                    conn.execute(
+                        f'INSERT INTO "{s["schema"]}".items VALUES (%s,1,1)', (n,)
+                    )
+                    n += 1
+                    time.sleep(0.02)
+
+        threads = [threading.Thread(target=poller), threading.Thread(target=writer)]
+        for thread in threads:
+            thread.start()
+        reasons: dict = {}
+        try:
+            token = grant(s)
+            started = time.monotonic()
+            # At least 4 s of contention; on a loaded host, up to 30 s for
+            # one read to fit between two publications.
+            while time.monotonic() - started < (30 if "hit" not in reasons else 4):
+                result = s["reader"].read("tenant-1", token)
+                reason = "hit" if result.hit else result.reason
+                reasons[reason] = reasons.get(reason, 0) + 1
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+        assert failures == []
+        assert "source_slot_competing_consumer" not in reasons, reasons
+        assert reasons.get("hit", 0) >= 1, reasons
+
+
+def test_production_native_worker_attestation_never_meets_its_own_peek():
+    """Worker-side health checks run between the worker's peeks, never during.
+
+    They pass no lease owner, so they would refuse an active slot. The worker
+    is single-threaded: its peek has returned (and released the slot) before
+    it attests or peeks again, so no publication withdraws a head for it.
+    """
+    with native() as s:
+        mirror, reader = bounded(s)
+        source, refusals, checks = s["source"], [], []
+        real = source.health
+
+        def recording(identity, offset, owner=None, **kwargs):
+            checks.append(owner)
+            try:
+                real(identity, offset, owner, **kwargs)
+            except ProductionError as exc:
+                refusals.append(str(exc))
+                raise
+
+        source.health = recording
+        worker_health = s["worker"].source.health
+
+        def worker_recording(identity, offset, owner=None, **kwargs):
+            checks.append(owner)
+            try:
+                worker_health(identity, offset, owner, **kwargs)
+            except ProductionError as exc:
+                refusals.append(str(exc))
+                raise
+
+        s["worker"].source.health = worker_recording
+        withdrawals = []
+        for n in range(60):
+            s["conn"].execute(
+                f'INSERT INTO "{s["schema"]}".items VALUES (%s,1,1)', (5000 + n,)
+            )
+            s["worker"].poll()
+            withdrawals.append(mirror.last_withdrawal)
+        catch_up(s)
+        assert len(checks) >= 60 and set(checks) == {None}
+        assert refusals == []
+        assert set(withdrawals) == {""}
+        assert reader.read("tenant-1", grant(s)).hit
+
+
+def test_production_native_strict_read_uses_one_authority_snapshot():
+    with native() as s:
+        authority = s["authority"]
+        token = grant(s)
+        real, calls = authority.view, {"n": 0}
+
+        def counting():
+            calls["n"] += 1
+            return real()
+
+        authority.view = counting
+        result = s["reader"].read("tenant-1", token)
+        assert result.hit, result.reason
+        assert calls["n"] == 1
+
+
 @pytest.mark.parametrize(
     "query",
     [
@@ -2012,8 +2484,10 @@ def test_production_native_cli_binds_c_collation_text_end_to_end():
                 identity,
                 TokenAuthority(b"native-test-key-only" * 2, namespace),
                 mirror,
+                # The final catalog prepare bound: the identity was built
+                # from it, so the scope check accepts exactly it.
                 source.authorizer(
-                    identity, {s["subject"]: frozenset({context})}, authority
+                    identity, {s["subject"]: frozenset({context})}, authority, catalog
                 ),
             )
 
@@ -3697,3 +4171,17 @@ def test_production_native_repeated_ambiguous_bootstraps_stay_bounded():
             s["conn"].execute(
                 "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
             )
+
+
+def test_production_native_a_new_lease_keeps_the_origin_binding():
+    """A worker restart re-acquires the lease; the origin binding made at
+    bootstrap survives it, so a replaced control origin is still refused
+    rather than silently rebound to the current identifiers."""
+    with native() as s:
+        authority, lease = s["publisher"].authority, s["publisher"].lease
+        bound = dict(s["authority"].view()[0]["origin_ids"])
+        assert bound
+        authority.release(lease)
+        authority.acquire(s["identity"], "restarted-owner", 300_000)
+        doc = s["authority"].view()[0]
+        assert doc["control_origins"] == "pool-v1" and doc["origin_ids"] == bound

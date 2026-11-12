@@ -189,7 +189,7 @@ def test_failed_write_does_not_keep_a_float_mark_for_a_value_never_stored():
 # --- A failure inside the caller's own transaction -------------------------
 
 
-def test_sqlite_failed_write_in_the_callers_transaction_is_compared_again():
+def test_sqlite_failed_write_in_the_callers_transaction_is_undone_alone():
     sub = ColdRebuildSubstrate()
     sub.create_and_seed_table("amounts", [{"id": 1, "amount": 10}])
     sub.create_and_seed_table("logs", [{"id": 1}])
@@ -200,26 +200,50 @@ def test_sqlite_failed_write_in_the_callers_transaction_is_compared_again():
             WriteEvent("amounts", new={"id": 2, "amount": 5, "note": object()}),
             pk_col="id",
         )
-    # The adapter did not own the transaction: metadata is what it was, and
-    # the table is not trusted until it has been compared again.
+    # The adapter's own statements are undone; the caller's are not.
+    assert sub.conn.in_transaction
     assert sub._table_columns["amounts"] == ("id", "amount")
-    assert "amounts" not in sub._verified_tokens
-    sub.conn.rollback()
     assert _stored_columns(sub) == ["id", "amount"]
+    sub.conn.commit()
+    assert sub.conn.execute("SELECT count(*) FROM logs").fetchall() == [(2,)]
     assert sub.query_group_state(SUM) == {(): (Decimal(10), 1, 1)}
+    sub.apply_write_event(
+        WriteEvent("amounts", new={"id": 3, "amount": 5, "note": "x"}), pk_col="id"
+    )
+    assert sub.query_group_state(SUM) == {(): (Decimal(15), 2, 2)}
 
 
-def test_sqlite_failed_write_kept_by_the_callers_commit_is_refused():
-    sub = ColdRebuildSubstrate()
+class _NoSavepoint:
+    """A connection on which savepoints are not available."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, *args):
+        if sql.startswith("SAVEPOINT"):
+            raise sqlite3.OperationalError("savepoints are disabled")
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_sqlite_failed_write_that_cannot_be_undone_is_compared_again():
+    conn = _NoSavepoint(sqlite3.connect(":memory:"))
+    sub = ColdRebuildSubstrate(connection=conn)
     sub.create_and_seed_table("amounts", [{"id": 1, "amount": 10}])
     sub.create_and_seed_table("logs", [{"id": 1}])
-    sub.conn.execute("INSERT INTO logs VALUES (2)")
+    conn.execute("INSERT INTO logs VALUES (2)")
     with pytest.raises(Exception):
         sub.apply_write_event(
             WriteEvent("amounts", new={"id": 2, "amount": 5, "note": object()}),
             pk_col="id",
         )
-    sub.conn.commit()  # keeps the column the failed write had added
+    # Not undone: metadata is what it was, and the table is not trusted
+    # until it has been compared again.
+    assert sub._table_columns["amounts"] == ("id", "amount")
+    assert "amounts" not in sub._verified_tokens
+    conn.commit()  # keeps the column the failed write had added
     assert _stored_columns(sub) == ["id", "amount", "note"]
     with pytest.raises(SourceTypeRefused) as caught:
         sub.query_group_state(SUM)
@@ -529,3 +553,92 @@ def test_duckdb_temporary_table_shadowing_the_seeded_one_is_refused():
     with pytest.raises(SourceTypeRefused) as caught:
         sub.query_group_state(SUM)
     assert caught.value.reason == REASON
+
+
+def test_sqlite_failed_write_in_an_always_open_transaction_is_undone():
+    # autocommit=False: a transaction is always open, so the adapter never
+    # begins its own; a savepoint still makes its write all-or-nothing.
+    conn = sqlite3.connect(":memory:", autocommit=False)
+    sub = ColdRebuildSubstrate(conn)
+    sub.create_and_seed_table(
+        "amounts", [{"id": 1, "amount": Decimal(5)}, {"id": 2, "amount": Decimal(10)}]
+    )
+    with pytest.raises(Exception):
+        sub.apply_write_event(
+            WriteEvent(
+                "amounts", new={"id": 3, "amount": Decimal(1), "note": object()}
+            ),
+            pk_col="id",
+        )
+    assert _stored_columns(sub) == ["id", "amount"]
+    assert sub.query_group_state(SUM) == {(): (Decimal(15), 2, 2)}
+    sub.apply_write_event(
+        WriteEvent("amounts", new={"id": 4, "amount": Decimal(1), "note": "x"}),
+        pk_col="id",
+    )
+    assert sub.query_group_state(SUM) == {(): (Decimal(16), 3, 3)}
+    assert sub._unverified_tables == set()
+
+
+def test_sqlite_failed_reseed_in_the_callers_transaction_keeps_the_old_table():
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table("amounts", FLOATS)
+    sub.create_and_seed_table("logs", [{"id": 1}])
+    sub.conn.execute("INSERT INTO logs VALUES (2)")
+    with pytest.raises(Exception):
+        sub.create_and_seed_table("amounts", UNBINDABLE_RESEED)
+    sub.conn.commit()
+    stored = sub.conn.execute("SELECT amount FROM amounts ORDER BY id").fetchall()
+    assert stored == [(0.1,), (0.2,)]
+    assert sub.conn.execute("SELECT count(*) FROM logs").fetchall() == [(2,)]
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(SUM)
+
+
+def test_sqlite_write_in_the_callers_transaction_releases_its_savepoint():
+    conn = _Bare(sqlite3.connect(":memory:"), set())
+    sub = ColdRebuildSubstrate(connection=conn)
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": 10}])
+    sub.create_and_seed_table("logs", [{"id": 1}])
+    conn.execute("INSERT INTO logs VALUES (2)")
+    conn.statements.clear()
+    sub.apply_write_event(
+        WriteEvent("amounts", new={"id": 2, "amount": 5}), pk_col="id"
+    )
+    assert conn.statements[0] == "SAVEPOINT smpl_write"
+    assert conn.statements[-1] == "RELEASE smpl_write"
+    assert "BEGIN IMMEDIATE" not in conn.statements
+    assert not conn.in_transaction
+    assert sub.query_group_state(SUM) == {(): (Decimal(15), 2, 2)}
+
+
+class _StuckSavepoint:
+    """A connection on which a savepoint cannot be rolled back to."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, *args):
+        if sql.startswith("ROLLBACK TO"):
+            raise sqlite3.OperationalError("cannot roll back")
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_sqlite_savepoint_that_cannot_be_rolled_back_is_not_trusted():
+    conn = _StuckSavepoint(sqlite3.connect(":memory:"))
+    sub = ColdRebuildSubstrate(connection=conn)
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": 10}])
+    sub.create_and_seed_table("logs", [{"id": 1}])
+    conn.execute("INSERT INTO logs VALUES (2)")
+    with pytest.raises(Exception):
+        sub.apply_write_event(
+            WriteEvent("amounts", new={"id": 2, "amount": 5, "note": object()}),
+            pk_col="id",
+        )
+    assert "amounts" not in sub._verified_tokens
+    conn.commit()
+    with pytest.raises(SourceTypeRefused):
+        sub.query_group_state(SUM)

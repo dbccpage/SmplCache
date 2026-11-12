@@ -232,6 +232,19 @@ class ColdRebuildSubstrate:
     SQL substrate adapter (supporting built-in `sqlite3` and optional `duckdb`)
     that executes grouped cold-miss rebuild queries and seeds `AggregateCache.from_group_state()`,
     `SortedMultisetExtremumCache`, and `JoinCacheManager`.
+
+    Not thread-safe: use one substrate, and its connection, from one thread
+    at a time. Concurrent use fails closed (a table refused) or loses a write
+    that shared a transaction another thread rolled back.
+
+    The adapter certifies what its unqualified SQL resolves to on this
+    connection, and detects a table, view or temporary object put in a
+    table's place. It trusts the connection's own function and collation
+    registry: a function, macro or collation registered under a built-in
+    name or one the adapter registers (``create_function("typeof", ...)``,
+    ``create_collation("BINARY", ...)``, ``SMPL_DEC_SUM``, a DuckDB
+    ``CREATE MACRO`` named like a built-in) and Python-level connection
+    settings (``text_factory``, converters) are not detected.
     """
 
     def __init__(
@@ -294,8 +307,10 @@ class ColdRebuildSubstrate:
         self._unverified_tables: set[str] = set()
         # SQLite can tell cheaply that nothing was written behind the adapter:
         # ``total_changes`` (this connection), ``PRAGMA data_version`` (other
-        # connections) and ``PRAGMA schema_version`` (DDL), less the adapter's
-        # own share of the first and last. A table whose last comparison saw
+        # connections) and ``PRAGMA main.schema_version`` and
+        # ``temp.schema_version`` (DDL, including a temporary object that
+        # shadows a table), less the adapter's own share of the first and
+        # the main schema counter. A table whose last comparison saw
         # the same token is not rescanned. DuckDB has no such counters, so
         # there every cold read compares the tables it reads.
         #
@@ -331,11 +346,11 @@ class ColdRebuildSubstrate:
             return None
         return int(row[0]) if row else None
 
-    def _schema_version(self) -> int | None:
+    def _schema_version(self, schema: str = "main") -> int | None:
         if self.backend != "sqlite":
             return None
         try:
-            row = self.conn.execute("PRAGMA schema_version").fetchone()
+            row = self.conn.execute(f"PRAGMA {schema}.schema_version").fetchone()
         except Exception:
             return None
         return int(row[0]) if row else None
@@ -347,13 +362,17 @@ class ColdRebuildSubstrate:
         changes = getattr(self.conn, "total_changes", None)
         schema = self._schema_version()
         data = self._data_version()
-        if changes is None or schema is None or data is None:
+        # Temporary objects have their own schema counter, and shadow main's:
+        # the adapter creates none, so every change of it is someone else's.
+        temp_schema = self._schema_version("temp")
+        if changes is None or schema is None or data is None or temp_schema is None:
             # A connection that hides a counter proves nothing: always compare.
             return None
         return (
             int(changes) - self._own_changes,
             data,
             schema - self._own_schema_changes,
+            temp_schema,
         )
 
     @staticmethod
@@ -372,22 +391,35 @@ class ColdRebuildSubstrate:
         """What ``rel`` is, as the adapter's unqualified SQL resolves it.
 
         The full DDL text is part of it: collations, constraints and foreign
-        keys change what SQL answers over the same stored rows. None when no
-        such table exists.
+        keys change what SQL answers over the same stored rows. None when the
+        name does not resolve to a table the adapter can certify: no such
+        table, a view in its place, or (DuckDB) a default collation under
+        which text does not compare byte for byte.
         """
         if self.backend == "duckdb":
-            # A temporary table shadows the current schema's; a same-named
-            # table in any other schema or database is a different table.
-            table = self.conn.execute(
-                "SELECT database_name, schema_name, table_oid, sql "
-                "FROM duckdb_tables() WHERE table_name = ? AND (temporary OR "
-                "(database_name = current_database() "
-                "AND schema_name = current_schema())) "
+            # A temporary table or view shadows the current schema's; a
+            # same-named object in any other schema or database is a
+            # different one.
+            scope = (
+                "(temporary OR (database_name = current_database() "
+                "AND schema_name = current_schema()))"
+            )
+            found = self.conn.execute(
+                "SELECT database_name, schema_name, table_oid, sql, "
+                "false AS is_view, temporary, "
+                "current_setting('default_collation') "
+                f"FROM duckdb_tables() WHERE table_name = ? AND {scope} "
+                "UNION ALL "
+                "SELECT database_name, schema_name, view_oid, sql, "
+                "true AS is_view, temporary, "
+                "current_setting('default_collation') "
+                f"FROM duckdb_views() WHERE view_name = ? AND {scope} "
                 "ORDER BY temporary DESC LIMIT 1",
-                (rel,),
+                (rel, rel),
             ).fetchone()
-            if table is None:
+            if found is None or found[4] or found[6]:
                 return None
+            table = found[:4]
             columns = self.conn.execute(
                 "SELECT column_name, data_type FROM duckdb_columns() "
                 "WHERE database_name = ? AND schema_name = ? AND table_oid = ? "
@@ -395,13 +427,19 @@ class ColdRebuildSubstrate:
                 tuple(table[:3]),
             ).fetchall()
             return (tuple(table), *(tuple(row) for row in columns))
+        # Tables and views share a namespace (triggers and indexes have their
+        # own); a temporary one shadows main's, and main shadows attached
+        # databases.
         master = self.conn.execute(
-            "SELECT type, sql FROM sqlite_temp_master WHERE name = ?1 COLLATE NOCASE "
+            "SELECT type, sql, 0 AS place FROM sqlite_temp_master "
+            "WHERE name = ?1 COLLATE NOCASE AND type IN ('table', 'view') "
             "UNION ALL "
-            "SELECT type, sql FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
+            "SELECT type, sql, 1 AS place FROM sqlite_master "
+            "WHERE name = ?1 COLLATE NOCASE AND type IN ('table', 'view') "
+            "ORDER BY place LIMIT 1",
             (rel,),
         ).fetchone()
-        if master is None:
+        if master is None or master[0] != "table":
             return None
         info = self.conn.execute(f"PRAGMA table_info({_quote_ident(rel)})").fetchall()
         return (tuple(master), *(tuple(row) for row in info))
@@ -550,10 +588,12 @@ class ColdRebuildSubstrate:
         about ``rels`` (columns, exact and float column sets, source kinds,
         refusal marks, fingerprints) is put back as it was.
 
-        Inside a transaction the caller already opened, the adapter cannot
-        roll back: on failure it restores what it knew and compares the
-        tables with the database again before trusting them. On success it
-        commits, which also commits the caller's transaction.
+        Inside a transaction the caller already opened, SQLite gets a
+        savepoint, so a failure undoes this write alone. DuckDB has no
+        savepoints: there a failure restores what the adapter knew and the
+        tables are compared with the database again before they are trusted
+        (a table left changed is refused until it is reseeded). On success
+        the adapter commits, which also commits the caller's transaction.
         """
         if self._write_depth:
             yield
@@ -578,6 +618,15 @@ class ColdRebuildSubstrate:
                 started = True
             except Exception:
                 started = False  # the caller's transaction is already open
+        savepoint = False
+        if self.backend == "sqlite" and not started:
+            # Inside the caller's transaction a savepoint still makes this
+            # write all-or-nothing. DuckDB has none.
+            try:
+                self.conn.execute("SAVEPOINT smpl_write")
+                savepoint = True
+            except Exception:
+                savepoint = False
         saved = {rel: self._save_table_state(rel) for rel in rels}
         counters = (self._own_changes, self._own_schema_changes)
         self._write_depth += 1
@@ -586,19 +635,29 @@ class ColdRebuildSubstrate:
             if started:
                 # Explicitly: ``commit()`` is a no-op on an autocommit connection.
                 self.conn.execute("COMMIT")
-            elif hasattr(self.conn, "commit"):
-                self.conn.commit()
+            else:
+                if savepoint:
+                    self.conn.execute("RELEASE smpl_write")
+                if hasattr(self.conn, "commit"):
+                    self.conn.commit()
         except BaseException:
-            if started:
-                try:
+            undone = False
+            try:
+                if started:
                     self.conn.execute("ROLLBACK")
-                except Exception:
-                    pass
+                    undone = True
+                elif savepoint:
+                    self.conn.execute("ROLLBACK TO smpl_write")
+                    self.conn.execute("RELEASE smpl_write")
+                    undone = True
+            except Exception:
+                undone = False
+            if undone:
                 self._own_changes, self._own_schema_changes = counters
             for rel, state in saved.items():
                 self._restore_table_state(rel, state)
-                if not started:
-                    # What the caller's transaction keeps is unknown here.
+                if not undone:
+                    # What the database keeps of this write is unknown here.
                     self._verified_tokens.pop(rel, None)
             raise
         finally:

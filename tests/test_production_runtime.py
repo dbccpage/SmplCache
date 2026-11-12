@@ -28,7 +28,7 @@ def catalog():
     )
     assert parsed.is_supported, parsed.reason
     assert parsed.shape is not None
-    return RuntimeCatalog(
+    cat = RuntimeCatalog(
         [
             Binding(
                 f"tenant-{tenant}",
@@ -38,6 +38,10 @@ def catalog():
             for tenant in (1, 2)
         ]
     )
+    # These tests have no source schema: arm the numeric guard with no
+    # guarded column (an unarmed catalog refuses every apply).
+    cat.set_numeric_guard({})
+    return cat
 
 
 @pytest.mark.parametrize("joined", [False, True])
@@ -85,6 +89,7 @@ def test_out_of_range_context_constant_is_refused():
 
 def setup(path, cat=None):
     cat = cat or catalog()
+    cat.set_numeric_guard({})
     identity = Identity(
         "pg",
         "instance",

@@ -658,11 +658,14 @@ def test_worker_binds_the_owner_only_on_a_persistent_source(persistent):
     catalog = _two_binding_catalog()
     source, _ = _session_source([True], persistent=persistent)
     source.relations = frozenset(catalog.relations)
-    source.validate_catalog = lambda catalog: None
+    # The worker validates the catalog against its identity's schema (PR #61).
+    source.validate_catalog = lambda catalog, schema: None
     lease = Lease("w", 7)
     authority = _Recorder()
     authority.limits = source.limits
-    publisher = SimpleNamespace(lease=lease, authority=authority)
+    publisher = SimpleNamespace(
+        lease=lease, authority=authority, identity=SimpleNamespace(schema="s")
+    )
     PostgresWorker(source, catalog, publisher)
     assert source._lease == (lease if persistent else None)
     assert source._authority is (authority if persistent else None)
@@ -1623,13 +1626,22 @@ def test_production_cli_check_reports_backend_start_visibility(
     monkeypatch, capsys, visible, printed
 ):
     authority = SimpleNamespace(limits=Limits())
-    source = SimpleNamespace(close=lambda: None, backend_start_visible=lambda: visible)
+    # ``check`` also validates the catalog and prints its numeric report
+    # (PR #61).
+    source = SimpleNamespace(
+        close=lambda: None,
+        backend_start_visible=lambda: visible,
+        validate_catalog=lambda catalog, schema: None,
+    )
+    catalog = SimpleNamespace(
+        numeric_report=lambda: {"numeric_columns": {}, "warnings": []}
+    )
     mirror = SimpleNamespace(client=SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(production_cli, "configuration", lambda path: {})
     monkeypatch.setattr(
         production_cli,
         "prepare",
-        lambda config: (source, None, IDENTITY, authority, mirror),
+        lambda config: (source, catalog, IDENTITY, authority, mirror),
     )
     authority.close = lambda: None
     authority.cutover_blockers = lambda: []

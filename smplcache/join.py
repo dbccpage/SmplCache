@@ -1742,6 +1742,13 @@ def _refusal_reason(exc: BaseException) -> str | None:
     return exc.reason if isinstance(exc, SourceTypeRefused) else None
 
 
+def _float_shapes_refused(names: Iterable[str]) -> FloatNotExact:
+    """The one refusal raised for the float-refused shapes of a pool rebuild."""
+    return FloatNotExact(
+        f"Float evidence is not exact for {sorted(names)} (float_not_exact)"
+    )
+
+
 def _mark_uncacheable(cache: AggregateCache, reason: str) -> None:
     """Empty and unseed a cache whose rebuild was refused, so no stale value
     survives; ``uncacheable_reason`` tells the caller to answer from origin."""
@@ -3348,15 +3355,15 @@ class SharedJoinAuxPool:
                 # The shared seed failed: every shape loses its old values.
                 self._drop_shapes([s.name for s in self.shapes], exc)
                 raise
-            refused: list[str] = []
+            refused: dict[str, SourceTypeRefused] = {}
             for s in self.shapes:
                 try:
                     self.caches[s.name] = rebuild_join_cache(
                         s, tables, primary_keys=self.primary_keys, aux_state=seed_aux
                     )
-                except FloatNotExact:
-                    refused.append(s.name)
-            self._refuse_float_shapes(refused)
+                except SourceTypeRefused as error:
+                    refused[s.name] = error
+            self._refuse_collected_shapes(refused)
             return
 
         target_names: set[str] = set()
@@ -3381,7 +3388,7 @@ class SharedJoinAuxPool:
         except Exception as exc:
             self._drop_shapes([s.name for s in target_shapes], exc)
             raise
-        refused = []
+        refused = {}
         for s in target_shapes:
             merged_tables: dict[str, Sequence[Mapping[str, Any]]] = {
                 r: (
@@ -3395,11 +3402,11 @@ class SharedJoinAuxPool:
                 self.caches[s.name] = rebuild_join_cache(
                     s, merged_tables, primary_keys=self.primary_keys
                 )
-            except FloatNotExact:
-                refused.append(s.name)
+            except SourceTypeRefused as error:
+                refused[s.name] = error
                 continue
             self.invalidated_queries.discard(s.name)
-        self._refuse_float_shapes(refused)
+        self._refuse_collected_shapes(refused)
 
     def _drop_shapes(self, names: list[str], exc: BaseException) -> None:
         """Empty and invalidate shapes whose rebuild raised ``exc``."""
@@ -3409,19 +3416,33 @@ class SharedJoinAuxPool:
                 cache._drop_state(_refusal_reason(exc))
             self.invalidated_queries.add(name)
 
-    def _refuse_float_shapes(self, names: list[str]) -> None:
-        """Mark refused shapes uncacheable and invalidated, then raise once.
+    def _refuse_collected_shapes(
+        self, refused: Mapping[str, SourceTypeRefused]
+    ) -> None:
+        """Empty and invalidate each refused shape for its own refusal, then raise.
 
-        Other shapes in the same rebuild keep their fresh caches; the refused
-        ones hold no stale value and stay in ``invalidated_queries``.
+        The shapes rebuilt beside them keep their fresh caches and hold no
+        stale value; the refused ones stay in ``invalidated_queries``. Any
+        float refusal raises one ``FloatNotExact`` naming the float shapes
+        (listing the others with their reasons); otherwise the first refusal
+        by shape name is raised. The raised error carries every refused shape
+        and its refusal as ``refused_shapes``.
         """
-        if names:
-            self.refuse_shapes(
-                names,
-                FloatNotExact(
-                    f"Float evidence is not exact for {sorted(names)} (float_not_exact)"
-                ),
-            )
+        if not refused:
+            return
+        for name in sorted(refused):
+            self._drop_shapes([name], refused[name])
+        floats = [n for n in sorted(refused) if isinstance(refused[n], FloatNotExact)]
+        others = {n: refused[n].reason for n in sorted(refused) if n not in floats}
+        error: SourceTypeRefused
+        if floats:
+            error = _float_shapes_refused(floats)
+            if others:
+                error = FloatNotExact(f"{error}; also refused: {others}")
+        else:
+            error = refused[min(others)]
+        setattr(error, "refused_shapes", dict(refused))
+        raise error
 
     def refuse_shapes(self, names: Iterable[str], error: SourceTypeRefused) -> None:
         """Empty, unseed and invalidate ``names`` for ``error``, then raise it."""

@@ -4,7 +4,7 @@
 
 import pytest
 
-from smplcache import AggregateCache, TopKCache, parse_sql
+from smplcache import AggregateCache, FloatNotExact, TopKCache, parse_sql
 from smplcache.stateful_spec import exact_value_key
 
 PROFILE = "postgres_c"
@@ -35,10 +35,17 @@ def test_exact_key_orders_by_utf8_bytes_and_keeps_trailing_spaces():
     assert exact_value_key("abc ", PROFILE) != exact_value_key("abc", PROFILE)
 
 
-@pytest.mark.parametrize("bad", ["a\x00b", "\ud800", b"abc", 1.5, True])
+@pytest.mark.parametrize("bad", ["a\x00b", "\ud800", b"abc", True])
 def test_exact_key_still_refuses_unverifiable_values(bad):
     with pytest.raises(TypeError, match="stateful_value_type_or_collation_unverified"):
         exact_value_key(bad, PROFILE)
+
+
+def test_exact_key_refuses_a_float_by_its_own_name():
+    # PR #56: a binary float is a FloatNotExact (still a TypeError) whose
+    # message is its reason code, which top-k and set handlers report.
+    with pytest.raises(FloatNotExact, match="float_not_exact"):
+        exact_value_key(1.5, PROFILE)
 
 
 @pytest.mark.parametrize("value", ["café", "abc "])

@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, localcontext
 from enum import Enum
+import math
 import re
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
@@ -105,10 +106,31 @@ class FloatKey:
 
     value: float
 
+    def canonical_value(self) -> float:
+        """The one spelling of this key: ``-0.0`` equals ``0.0`` and hashes
+        alike, so wire forms write zero unsigned (a choice, not arithmetic)."""
+        return 0.0 if self.value == 0 else self.value
+
+    def finite_wire_value(self) -> float:
+        """``canonical_value()`` for a wire, refusing what no wire may carry.
+
+        Shared by every wire that writes or reads a float key (the production
+        state blob and the store adapter's typed entries): a key must hold a
+        float, and a finite one (JSON has no NaN or Infinity).
+        """
+        if type(self.value) is not float:
+            raise TypeError("invalid_float_key")
+        if not math.isfinite(self.value):
+            raise ValueError("nonfinite_float_key")
+        return self.canonical_value()
+
 
 def _to_decimal(val: Any) -> Decimal:
     if isinstance(val, bool):
-        raise TypeError("Boolean is not a valid numeric aggregate value")
+        raise SourceTypeRefused(
+            "Boolean is not a valid numeric aggregate value (invalid_evidence_type)",
+            reason="invalid_evidence_type",
+        )
     if isinstance(val, Decimal):
         if val.is_nan() or val.is_infinite():
             raise ValueError("NaN or infinite Decimal is not supported")
@@ -119,7 +141,12 @@ def _to_decimal(val: Any) -> Decimal:
         return Decimal(val)
     if isinstance(val, float):
         raise FloatNotExact("Float has no exact Decimal (float_not_exact)")
-    raise TypeError(f"Expected numeric value, got {type(val).__name__}")
+    # Text (or anything else) is not a number the exact fold may parse: a
+    # named refusal, still a TypeError for the callers that catch one.
+    raise SourceTypeRefused(
+        f"Expected numeric value, got {type(val).__name__} (invalid_evidence_type)",
+        reason="invalid_evidence_type",
+    )
 
 
 def _decimal_add(left: Decimal, right: Decimal) -> Decimal:
@@ -143,7 +170,9 @@ def _normalize_group_atom(val: Any) -> Any:
         # Key identity only, never arithmetic, and never across types.
         if val != val or val in (float("inf"), float("-inf")):
             raise ValueError("Nonfinite group keys are unsupported")
-        return FloatKey(val)
+        # A float subclass (numpy.float64) is keyed by its exact float value:
+        # the wires accept exactly ``float``.
+        return FloatKey(float(val))
     if isinstance(val, Decimal):
         if not val.is_finite():
             raise ValueError("Nonfinite group keys are unsupported")
@@ -1369,17 +1398,26 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
     return Decision.repair("delete", cert)
 
 
+def _keeps_refused_cache(uncacheable_reason: str | None, decision: Decision) -> bool:
+    """Whether ``decision`` would PRESERVE or REPAIR a refused cache.
+
+    A cache whose rebuild refused the source evidence holds nothing to
+    preserve or repair; only a clean rebuild may make the query cacheable
+    again, so the caller turns such a decision into an INVALIDATE naming the
+    refusal.
+    """
+    return uncacheable_reason is not None and decision.kind in (
+        DecisionKind.PRESERVE,
+        DecisionKind.REPAIR,
+    )
+
+
 def process_event(
     shape: QueryShape, cache: AggregateCache, event: WriteEvent
 ) -> Decision:
     decision = certify_event(shape, event)
-    if cache.uncacheable_reason is not None and decision.kind in (
-        DecisionKind.PRESERVE,
-        DecisionKind.REPAIR,
-    ):
-        # A refused cache holds nothing to preserve or repair; only a clean
-        # rebuild may make the query cacheable again.
-        return Decision.invalidate(cache.uncacheable_reason, decision.certificate)
+    if _keeps_refused_cache(cache.uncacheable_reason, decision):
+        return Decision.invalidate(str(cache.uncacheable_reason), decision.certificate)
     if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR) and (
         shape.count_distinct
         or shape.having is not None

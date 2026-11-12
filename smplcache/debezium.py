@@ -860,11 +860,19 @@ _CacheT = TypeVar(
 InvalidateCallback = Callable[[], Any]
 
 
-def _checkpoint_uncacheable_reason(cache_state: Mapping[str, Any]) -> str | None:
-    reason = cache_state.get("uncacheable_reason")
-    if reason is not None and type(reason) is not str:
+def _valid_uncacheable_reason(reason: Any) -> str | None:
+    """A refusal reason fit for a checkpoint: absent, or a non-empty name.
+
+    Checked when writing as well as when restoring, so no checkpoint is
+    written that cannot be restored.
+    """
+    if reason is not None and (type(reason) is not str or not reason):
         raise ValueError("checkpoint uncacheable reason invalid")
     return reason
+
+
+def _checkpoint_uncacheable_reason(cache_state: Mapping[str, Any]) -> str | None:
+    return _valid_uncacheable_reason(cache_state.get("uncacheable_reason"))
 
 
 def _serialize_aggregate_cache(c: AggregateCache) -> dict[str, Any]:
@@ -884,7 +892,7 @@ def _serialize_aggregate_cache(c: AggregateCache) -> dict[str, Any]:
         ],
         "_from_rows": bool(c._from_rows),
     }
-    if c.uncacheable_reason is not None:
+    if _valid_uncacheable_reason(c.uncacheable_reason) is not None:
         # Restored with the empty state, so a refused query stays refused.
         result["uncacheable_reason"] = c.uncacheable_reason
     if c._feature_identity is not None:
@@ -931,6 +939,11 @@ def _serialize_extremum_cache(c: SortedMultisetExtremumCache) -> dict[str, Any]:
         ],
         "is_invalidated": bool(c.is_invalidated),
         "_from_rows": bool(c._from_rows),
+        **(
+            {"uncacheable_reason": c.uncacheable_reason}
+            if _valid_uncacheable_reason(c.uncacheable_reason) is not None
+            else {}
+        ),
     }
 
 
@@ -1483,6 +1496,9 @@ class WalStreamProcessor:
                     target_cache.is_invalidated = bool(cache_state["is_invalidated"])
                 if "_from_rows" in cache_state:
                     target_cache._from_rows = bool(cache_state["_from_rows"])
+                target_cache.uncacheable_reason = _checkpoint_uncacheable_reason(
+                    cache_state
+                )
 
             elif isinstance(target_cache, JoinAuxState):
                 if "primary_keys" in cache_state:

@@ -21,6 +21,7 @@ import functools
 from decimal import Decimal
 import importlib
 import json
+import math
 import re
 import sqlite3
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, overload
@@ -37,6 +38,7 @@ from smplcache.join import (
     JoinCacheManager,
     MultiTableJoinShape,
     SharedJoinAuxPool,
+    _float_shapes_refused,
     _mark_uncacheable,
 )
 from smplcache.normal_forms import SortedMultisetExtremumCache, _comparable_extremum_val
@@ -72,6 +74,114 @@ def _quote_ident(name: str) -> str:
     if not cleaned:
         raise ValueError(f"Invalid SQL identifier: {name!r}")
     return f'"{cleaned.lower()}"'
+
+
+_ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _fold_ident(name: Any) -> str:
+    """``name`` folded as SQLite and DuckDB fold an identifier: ASCII only.
+
+    Both engines treat ``K`` and KELVIN SIGN, ``É`` and ``é`` as different
+    identifiers (tests/test_float_refusal_review6.py pins it); Python's
+    ``str.lower`` would fold them together.
+    """
+    return str(name).translate(_ASCII_FOLD)
+
+
+def _folds_alike(name: Any) -> bool:
+    """Whether Python's ``str.lower`` folds ``name`` as the engines do."""
+    return str(name).lower() == _fold_ident(name)
+
+
+def _name_keys(name: Any) -> set[str]:
+    """Every name the adapter may read ``name`` as: folded, lowered, stored."""
+    return {_fold_ident(name), str(name).lower(), _stored_column_name(name)}
+
+
+def _refuse_another_spelling(column: str, known: Iterable[str]) -> None:
+    """Refuse a new column of a seeded table stored under a known column.
+
+    ``unit_price`` beside the adapter's ``unit-price`` (both stored as
+    ``unit_price``): no column can be added under it, and it is not the
+    adapter's name for the stored one.
+    """
+    stored = _stored_column_name(column)
+    if any(_stored_column_name(name) == stored for name in known):
+        raise SourceTypeRefused(
+            "Column is named by another spelling than the adapter's "
+            "(unverified_column_type)",
+            reason="unverified_column_type",
+        )
+
+
+# What the adapter writes for a finite Decimal (_db_bind_val: str(Decimal)):
+# sign, digits, an optional fraction, an optional exponent as E, sign, digits.
+_WRITTEN_DECIMAL = re.compile(r"-?[0-9]+(?:\.[0-9]+)?(?:E[+-][0-9]+)?")
+
+
+def _stored_decimal(value: Any) -> Decimal:
+    """A value read back from a column the adapter marked decimal, as Decimal.
+
+    Only what the adapter's own writer stores, as the backend returns it: a
+    Decimal (DuckDB), an int or a float (SQLite NUMERIC affinity, which the
+    writer checked converts back exactly), or text spelled as ``str(Decimal)``
+    spells a finite value. The column may since hold anything else (text the
+    adapter wrote into it such as ``'1_000'``, ``' 1 '``, ``'1e5'``, ``'NaN'``,
+    bytes, a boolean): that is refused by name (``invalid_evidence_type``),
+    never a Decimal and never a ``decimal.InvalidOperation``.
+    """
+    kind = type(value)
+    parsed: Decimal | None = None
+    if kind is Decimal:
+        parsed = value
+    elif kind is int:
+        parsed = Decimal(value)
+    elif kind is float:
+        parsed = Decimal(str(value)) if math.isfinite(value) else None
+    elif kind is str and _WRITTEN_DECIMAL.fullmatch(value):
+        parsed = Decimal(value)
+    if parsed is None or not parsed.is_finite():
+        raise SourceTypeRefused(
+            "Value in a decimal column is not one the adapter writes "
+            "(invalid_evidence_type)",
+            reason="invalid_evidence_type",
+        )
+    return parsed
+
+
+def _refuse_mixed_extremum(values: Iterable[tuple[Any, Any]]) -> None:
+    """Refuse a MIN/MAX group holding both numbers and text.
+
+    ``values``: (group key, value) pairs. SQL orders every number before
+    every text; the exact fold cannot compare the two at all, so neither
+    answer is certified. A float among them is refused as a float
+    (float_not_exact), as the fold refuses it alone.
+    """
+    kinds: dict[Any, set[str]] = {}
+    for group, value in values:
+        if value is None:
+            continue
+        seen = kinds.setdefault(group, set())
+        seen.add("text" if isinstance(value, str) else "number")
+        if isinstance(value, float):
+            seen.add("float")
+    for seen in kinds.values():
+        if {"text", "number"} <= seen:
+            if "float" in seen:
+                raise FloatNotExact("Boolean and float extremum values are unsupported")
+            raise SourceTypeRefused(
+                "Numbers and text in one MIN/MAX group (incompatible_source_types)",
+                reason="incompatible_source_types",
+            )
+
+
+def _stored_column_name(name: Any) -> str:
+    """The column ``name`` reads in the adapter's SQL (``_quote_ident``)."""
+    try:
+        return _quote_ident(name)[1:-1]
+    except ValueError:
+        return _fold_ident(name)
 
 
 def _format_sql_literal(val: Any) -> str:
@@ -413,6 +523,30 @@ def _uncacheable(decision: Decision, refused: SourceTypeRefused) -> Decision:
     return Decision.unsupported(outcome, decision.certificate)
 
 
+def _pool_refusal(refused: Mapping[str, SourceTypeRefused]) -> SourceTypeRefused:
+    """The one exception for a pool rebuild that refused ``refused`` shapes.
+
+    It depends only on which shapes were refused and why, never on the order
+    the pool lists them in. Any float refusal makes it a ``FloatNotExact``
+    naming the float shapes (as the pool's own float refusal does), so a
+    caller that treats float refusals as an outcome sees one whenever one
+    happened; the other shapes are listed with their reasons.
+    """
+    floats = [n for n in sorted(refused) if isinstance(refused[n], FloatNotExact)]
+    others = {n: refused[n].reason for n in sorted(refused) if n not in floats}
+    if floats:
+        error = _float_shapes_refused(floats)
+        if others:
+            error = FloatNotExact(f"{error}; also refused: {others}")
+        return error
+    if len(others) == 1:
+        return next(iter(refused.values()))
+    first = min(others)
+    return SourceTypeRefused(
+        f"Source evidence is refused for {others}", reason=others[first]
+    )
+
+
 class _SqliteDecimalSum:
     """Custom SQLite aggregate function accumulating exact `Decimal` sums without IEEE-754 float drift."""
 
@@ -572,6 +706,10 @@ class ColdRebuildSubstrate:
       the transaction and before each of its last 32 operations there. A
       rollback to a point older than those refuses the tables it touched
       until they are reseeded.
+    - Incremental BLOB I/O (``sqlite3_blob_write``, ``Connection.blobopen``)
+      on the adapter's own connection is a write below SQL: it moves no
+      change token, so a same-length TEXT/BLOB overwrite is not detected
+      in a running substrate.
 
     The adapter certifies what its unqualified SQL resolves to on this
     connection, and detects a table, view or temporary object put in a
@@ -687,7 +825,14 @@ class ColdRebuildSubstrate:
             list[tuple[tuple[dict[str, Any], bool], tuple[Any, Any, Any], bool]],
         ] = {}
         self._snapshot_depth: int = 0
+        # 1 while a caller's consistent_snapshot() block is the outermost
+        # snapshot: the caller's own statements can run between two adapter
+        # reads there, so what one read checked is never reused by the next.
+        self._snapshot_base: int = 0
+        # Tables audited, and column listings read (SQLite, by schema or None
+        # for the unqualified name, and relation), in the current adapter read.
         self._snapshot_checked: set[str] = set()
+        self._snapshot_xinfo: dict[tuple[str | None, str], list[tuple[Any, ...]]] = {}
         # Tables whose bookkeeping a cold read changed (it may add a column),
         # as they were before: restored if the read's snapshot rolls back.
         self._snapshot_saved: dict[str, tuple[dict[str, Any], bool]] = {}
@@ -811,7 +956,11 @@ class ColdRebuildSubstrate:
             return None
         info = self.conn.execute(f"PRAGMA table_info({_quote_ident(rel)})").fetchall()
         # The triggers on the table too: a write audit trigger dropped or
-        # replaced, or a table recreated without them, is a different table.
+        # replaced, or a table recreated without them, is a different table;
+        # a foreign trigger rewrites values inside the adapter's own writes.
+        # An index is not part of it: it stores no values, and the adapter
+        # writes seeded tables with plain INSERT, UPDATE and DELETE (no
+        # REPLACE or upsert), so a UNIQUE one can only make a write fail.
         triggers = self.conn.execute(
             "SELECT name, sql FROM sqlite_temp_master "
             "WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE "
@@ -826,6 +975,36 @@ class ColdRebuildSubstrate:
             *(tuple(row) for row in info),
             ("triggers", *(tuple(row) for row in triggers)),
         )
+
+    def _resolved_definition(self, rel: str) -> tuple[Any, ...]:
+        """What ``rel`` resolves to and the triggers on it, in one statement.
+
+        The head and the triggers entry of ``_table_definition`` (SQLite):
+        the object the name resolves to (temp before main), its stored SQL,
+        and every trigger on the name. Each catalog is scanned once (it has
+        no index, so the cost grows with the schema), for the head and the
+        triggers together: a table's or a view's ``tbl_name`` is its name.
+        """
+        rows = self.conn.execute(
+            "SELECT 0 AS place, type, name, sql FROM sqlite_temp_master "
+            "WHERE tbl_name = ?1 COLLATE NOCASE "
+            "AND type IN ('table', 'view', 'trigger') "
+            "UNION ALL "
+            "SELECT 1, type, name, sql FROM sqlite_master "
+            "WHERE tbl_name = ?1 COLLATE NOCASE "
+            "AND type IN ('table', 'view', 'trigger')",
+            (rel,),
+        ).fetchall()
+        heads = sorted(
+            (row[0], index, row[1], row[3])
+            for index, row in enumerate(rows)
+            if row[1] != "trigger"
+        )
+        head = (heads[0][2], heads[0][3], heads[0][0]) if heads else None
+        triggers = tuple(
+            sorted((row[2], row[3]) for row in rows if row[1] == "trigger")
+        )
+        return (head, ("triggers", *triggers))
 
     def _audit_count(self, rel: str) -> int | None:
         """The write counter of ``rel`` as stored now (None: no counter).
@@ -1064,9 +1243,15 @@ class ColdRebuildSubstrate:
         if rel not in self._table_fingerprints or rel in self._unverified_tables:
             return
         token = self._change_token()
-        if token is not None and self._verified_tokens.get(rel) == token:
-            return
         expected = self._table_fingerprints[rel]
+        if (
+            token is not None
+            and self._verified_tokens.get(rel) == token
+            # The token skips only the content scan: a schema counter can be
+            # reset, so the name must still resolve to the table recorded.
+            and self._resolved_definition(rel) == (expected[0][0], expected[0][-1])
+        ):
+            return
         # The definition first: the stored rows of a redefined table are not
         # comparable (and its old columns may no longer exist to hash).
         if (
@@ -1194,16 +1379,16 @@ class ColdRebuildSubstrate:
         """Revoke the tables in ``reading`` that were written behind the adapter.
 
         Called inside the read snapshot, so the comparison and the read see the
-        same rows; a table is compared at most once per snapshot.
+        same rows; a table is compared at most once per adapter read.
         """
         for raw in reading:
             rel = normalize_relation(raw)
-            if self._snapshot_depth and rel in self._snapshot_checked:
+            if self._in_one_read() and rel in self._snapshot_checked:
                 continue
             if rel not in self._table_columns:
                 self._adopt_seeded_table(rel)
             self._verify_table(rel)
-            if self._snapshot_depth:
+            if self._in_one_read():
                 self._snapshot_checked.add(rel)
 
     def _save_table_state(self, rel: str) -> tuple[dict[str, Any], bool]:
@@ -1493,6 +1678,7 @@ class ColdRebuildSubstrate:
     def _own_ddl(self, sql: str) -> None:
         """Run DDL the adapter owns without reporting it as a foreign write."""
         self._fresh_audit = {}
+        self._snapshot_xinfo = {}
         if self.backend != "sqlite":
             self.conn.execute(sql)
             return
@@ -1541,7 +1727,7 @@ class ColdRebuildSubstrate:
         """
         if self.backend == "duckdb":
             return True
-        q_rel = _quote_ident(rel)
+        _quote_ident(rel)  # a name the adapter cannot quote raises here
         try:
             resolved = self._resolve_sqlite_relation(rel)
             if resolved is None:
@@ -1549,23 +1735,15 @@ class ColdRebuildSubstrate:
             schema, kind, strict = resolved
             if kind == "view":
                 return True
-            q_schema = _quote_schema(schema)
-            # table_xinfo also lists generated columns; table_info does not.
-            info = [
-                tuple(r)
-                for r in self.conn.execute(f"PRAGMA {q_schema}.table_xinfo({q_rel})")
-            ]
-            if not info:
-                info = [
-                    (*tuple(r), 0)
-                    for r in self.conn.execute(f"PRAGMA {q_schema}.table_info({q_rel})")
-                ]
+            info = self._table_xinfo(rel, schema, resolved=True)
         except Exception:
             return True
         collated: bool | None = None
         for row in info:
-            name, declared, hidden = str(row[1]).lower(), str(row[2] or ""), row[6]
-            if name not in used:
+            declared, hidden = str(row[2] or ""), row[6]
+            # Both spellings of the stored name: as the engine folds it and
+            # as the adapter's SQL names it (``_stored_column_name``).
+            if not {_fold_ident(row[1]), _stored_column_name(row[1])} & used:
                 continue
             if hidden:
                 return True
@@ -1582,6 +1760,47 @@ class ColdRebuildSubstrate:
             if affinity == "text" and self._has_numeric_text(schema, rel, str(row[1])):
                 return True
         return False
+
+    def _table_xinfo(
+        self, rel: str, schema: str | None = None, *, resolved: bool = False
+    ) -> list[tuple[Any, ...]]:
+        """``PRAGMA table_xinfo`` rows of ``rel`` (SQLite), in ``schema`` if given.
+
+        The one column listing: table_xinfo also lists generated and hidden
+        columns, which table_info leaves out. A SQLite without table_xinfo
+        (before 3.26) answers nothing; table_info is read then, hidden 0.
+        Without ``schema`` the name resolves as an unqualified query's does.
+
+        Within one adapter read a listing is read once: nothing but the
+        adapter's own DDL, which clears them, can change the catalog there.
+        Never across reads, not even inside the caller's consistent_snapshot()
+        block, where the caller's DDL or ROLLBACK TO can run between reads.
+        With ``resolved``, ``schema`` is what the unqualified name resolves
+        to, so the listing also answers the unqualified lookup.
+        """
+        key = (schema, rel)
+        if self._in_one_read() and key in self._snapshot_xinfo:
+            return self._snapshot_xinfo[key]
+        prefix = "" if schema is None else f"{_quote_schema(schema)}."
+        q_rel = _quote_ident(rel)
+        info = [
+            tuple(row)
+            for row in self.conn.execute(
+                f"PRAGMA {prefix}table_xinfo({q_rel})"
+            ).fetchall()
+        ]
+        if not info:
+            info = [
+                (*tuple(row), 0)
+                for row in self.conn.execute(
+                    f"PRAGMA {prefix}table_info({q_rel})"
+                ).fetchall()
+            ]
+        if self._in_one_read():
+            self._snapshot_xinfo[key] = info
+            if resolved:
+                self._snapshot_xinfo[(None, rel)] = info
+        return info
 
     def _resolve_sqlite_relation(self, rel: str) -> tuple[str, str, bool] | None:
         """The schema, type and STRICT flag of what ``rel`` names (SQLite).
@@ -1645,9 +1864,20 @@ class ColdRebuildSubstrate:
         written (``unknown_source_provenance``, see _unknown_provenance),
         whoever wrote them. A bare ``COUNT(*)`` reads no column and is
         answered.
+
+        Every read path calls this first, so its reasons win over the
+        checks that follow it: a column the relation lacks
+        (``_require_catalog_columns``), then the declared type and the stored
+        values (``_require_exact_aggregate``).
         """
         rel = normalize_relation(rel)
-        used = {str(column).lower() for column in columns}
+        # Each column under both spellings, on both sides: as the engine
+        # folds it (``unit-price``, the name rows are keyed by) and as it is
+        # stored (``unit_price``, what the adapter's SQL reads). A whole-row
+        # read names each column as it is stored.
+        used = {_fold_ident(c) for c in columns} | {
+            _stored_column_name(c) for c in columns
+        }
         if not used:
             return
         if rel not in self._table_columns and self._unknown_provenance(rel, used):
@@ -1658,7 +1888,8 @@ class ColdRebuildSubstrate:
             )
         if rel not in self._unverified_tables:
             return
-        if used & self._table_float_cols.get(rel, set()):
+        floats = self._table_float_cols.get(rel, set())
+        if used & (floats | {_stored_column_name(column) for column in floats}):
             raise FloatNotExact(
                 "Float evidence is not exact after an unobserved write "
                 "(float_not_exact)"
@@ -1668,6 +1899,137 @@ class ColdRebuildSubstrate:
             "(unobserved_write_unverified_source)",
             reason="unobserved_write_unverified_source",
         )
+
+    def _require_catalog_columns(self, rel: str, columns: Iterable[str]) -> None:
+        """Refuse a column the shape reads that the relation lacks or blurs.
+
+        SQLite reads a double-quoted unknown column as a string literal, so a
+        missing column would be certified as its own name. The adapter's own
+        table adds such a column as a NULL placeholder before it reads, and
+        its column names are the ones the adapter recorded (verified against
+        the recorded definition by the write audit): no catalog read.
+        """
+        rel = normalize_relation(rel)
+        seeded = self._table_columns.get(rel)
+        if seeded is not None:
+            self._resolve_columns(columns, seeded, missing_ok=True, own_names=True)
+            return
+        names = [name for name, _ in self._catalog_columns(rel)]
+        self._resolve_columns(columns, names, missing_ok=False)
+
+    @staticmethod
+    def _resolve_columns(
+        columns: Iterable[str],
+        names: Iterable[str],
+        *,
+        missing_ok: bool,
+        own_names: bool = False,
+        by_row_key: bool = False,
+    ) -> None:
+        """Map each shape column to the one stored column that is read.
+
+        The one resolver for every path. Names are folded as the engines
+        fold them (``_fold_ident``, ASCII only); a shape name Python's
+        ``str.lower`` folds otherwise (KELVIN SIGN, ``É``) is refused
+        (``unverified_column_type``), since the folds downstream lower names
+        with it. A stored name answers to a shape name when any of the names
+        the adapter may read either as (``_name_keys``: folded, lowered,
+        sanitised) meet; more than one answering is ambiguous, so whichever
+        is read is not evidence of the other (``unknown_source_provenance``).
+
+        ``names`` are the relation's stored names, or with ``own_names`` the
+        adapter's own spellings of a table it seeded, where a shape that
+        names the column another way (``unit_price`` for ``unit-price``) is
+        refused (``unverified_column_type``). Otherwise the SQL reads the
+        sanitised name and, with ``by_row_key``, the row folds read the
+        folded one: each must be stored, unless ``missing_ok``.
+        """
+        names = [str(name) for name in names]
+        folded = {_fold_ident(name) for name in names}
+        for column in columns:
+            if not _folds_alike(column):
+                raise SourceTypeRefused(
+                    "Column name does not fold as the engine folds it "
+                    "(unverified_column_type)",
+                    reason="unverified_column_type",
+                )
+            keys = _name_keys(column)
+            matches = [name for name in names if _name_keys(name) & keys]
+            if len(matches) > 1:
+                raise SourceTypeRefused(
+                    "More than one stored column answers to this name "
+                    "(unknown_source_provenance)",
+                    reason="unknown_source_provenance",
+                )
+            if own_names:
+                if matches and _fold_ident(matches[0]) != _fold_ident(column):
+                    raise SourceTypeRefused(
+                        "Column is named by another spelling than the adapter's "
+                        "(unverified_column_type)",
+                        reason="unverified_column_type",
+                    )
+                if matches or missing_ok:
+                    continue
+            reads = {_stored_column_name(column)}
+            if by_row_key:
+                reads.add(_fold_ident(column))
+            if not missing_ok and not reads <= folded:
+                raise SourceTypeRefused(
+                    "Column is not in the relation; its type cannot be verified "
+                    "(unverified_column_type)",
+                    reason="unverified_column_type",
+                )
+
+    @staticmethod
+    def _require_distinct_names(
+        names: Sequence[str], read: set[str] | None = None
+    ) -> None:
+        """Refuse rows keyed by names the adapter may read alike.
+
+        With ``read``, only a collision involving one of those columns.
+        """
+        seen: dict[str, set[str]] = {}
+        for name in names:
+            keys = _name_keys(name)
+            clash = set().union(*(seen.get(key, set()) for key in keys))
+            if clash and (read is None or name in read or clash & read):
+                raise SourceTypeRefused(
+                    "Two stored columns may be read under one name "
+                    "(unknown_source_provenance)",
+                    reason="unknown_source_provenance",
+                )
+            for key in keys:
+                seen.setdefault(key, set()).add(name)
+
+    def _shape_columns(
+        self, shape: QueryShape | MultiTableJoinShape
+    ) -> dict[str, set[str]]:
+        """The columns each relation of the shape is read for."""
+        if isinstance(shape, QueryShape):
+            return {
+                normalize_relation(shape.relation): set(shape.required_evidence())
+                | set(shape.aggregate_cols)
+            }
+        qual_to_rel = self._shape_relations(shape)
+        base_rel = normalize_relation(shape.base_relation)
+        out: dict[str, set[str]] = {rel: set() for rel in qual_to_rel.values()}
+
+        def add(qualifier: str, column: str) -> None:
+            rel = qual_to_rel.get(qualifier.lower(), base_rel)
+            out.setdefault(rel, set()).add(column.lower())
+
+        for j in shape.joins:
+            add(j.left_qualifier, j.left_key)
+            out.setdefault(normalize_relation(j.right_relation), set()).add(
+                j.right_key.lower()
+            )
+        if shape.agg_col is not None:
+            add(*shape.agg_col)
+        for q, c in shape.group_cols:
+            add(q, c)
+        for q, c, _, _ in shape.predicate_terms:
+            add(q, c)
+        return out
 
     def _observed_kinds(self, rel: str, column: str) -> set[str]:
         kinds = self._predicate_kinds.get(normalize_relation(rel), {})
@@ -1695,10 +2057,177 @@ class ColdRebuildSubstrate:
         }
         return {names[str(r[0])] for r in rows if str(r[0]) in names}
 
+    # DuckDB's binary float types as its catalog spells them (REAL and FLOAT4
+    # are reported as FLOAT, FLOAT8 and DOUBLE PRECISION as DOUBLE).
+    _DUCKDB_FLOAT_TYPES = frozenset({"DOUBLE", "FLOAT", "REAL", "FLOAT4", "FLOAT8"})
+    # DuckDB's exact numeric types; DECIMAL(p, s) is matched by its prefix.
+    _DUCKDB_EXACT_TYPES = frozenset(
+        {
+            "TINYINT",
+            "SMALLINT",
+            "INTEGER",
+            "BIGINT",
+            "HUGEINT",
+            "UTINYINT",
+            "USMALLINT",
+            "UINTEGER",
+            "UBIGINT",
+            "UHUGEINT",
+            "BIGNUM",
+            "VARINT",
+        }
+    )
+
+    def _declared_column_types(self, rel: str) -> dict[str, str]:
+        """Declared types of the relation's columns, keyed by folded name."""
+        return {
+            _fold_ident(name): type_name
+            for name, type_name in self._catalog_columns(rel)
+        }
+
+    def _catalog_columns(self, rel: str) -> list[tuple[str, str]]:
+        """Every stored column of the relation and its declared type.
+
+        Read from the catalog on every call: a table re-created behind the
+        adapter must not be judged by the types the adapter remembers. A
+        catalog that cannot be read verifies nothing, so it is a refusal,
+        never an empty answer.
+        """
+        table = _quote_ident(normalize_relation(rel))
+        try:
+            if self.backend == "sqlite":
+                rows = [
+                    (row[1], row[2])
+                    for row in self._table_xinfo(normalize_relation(rel))
+                ]
+            else:
+                # DESCRIBE resolves the bare name through the search path, as
+                # the query itself does: a same-named table elsewhere is not
+                # the one read, so it is not the one judged.
+                rows = [
+                    (row[0], row[1])
+                    for row in self.conn.execute(f"DESCRIBE {table}").fetchall()
+                ]
+        except Exception as exc:
+            raise SourceTypeRefused(
+                "Column types cannot be verified (unverified_column_type)",
+                reason="unverified_column_type",
+            ) from exc
+        return [(str(name), str(type_name or "")) for name, type_name in rows]
+
+    def _stored_value_kinds(self, rel: str, stored: str) -> set[str]:
+        """``typeof`` of the column's non-NULL values, over the whole relation.
+
+        Used where the declared type says nothing. A relation that cannot be
+        read verifies nothing, so that is a refusal.
+        """
+        try:
+            rows = self.conn.execute(
+                f'SELECT DISTINCT typeof("{stored}") '
+                f"FROM {_quote_ident(normalize_relation(rel))} "
+                f'WHERE "{stored}" IS NOT NULL'
+            ).fetchall()
+        except Exception as exc:
+            raise SourceTypeRefused(
+                "Column types cannot be verified (unverified_column_type)",
+                reason="unverified_column_type",
+            ) from exc
+        return {str(row[0]).lower() for row in rows}
+
+    def _require_exact_declared_type(self, rel: str, column: str) -> None:
+        """Refuse a SUM/AVG column whose declared type cannot hold exact sums.
+
+        The column is resolved as the adapter's SQL resolves it: through
+        ``_quote_ident``, which maps ``unit-price`` to ``unit_price``.
+
+        A REAL-affinity (SQLite) or DOUBLE/FLOAT (DuckDB) column stores every
+        numeric value as a binary float, so it is never a verified decimal
+        column: no exact sum is certified over it, whatever it holds now (all
+        NULL, no rows under the shape's predicate, or values the adapter wrote
+        as Decimal). SQLite's affinity rules apply in order: a declared type
+        containing INT is INTEGER; CHAR, CLOB or TEXT is TEXT; BLOB is BLOB;
+        only then REAL, FLOA or DOUB make it REAL.
+
+        DuckDB is strictly typed, so any other non-exact type (VARCHAR, BLOB,
+        BOOLEAN, nested types) is refused by name here rather than left to
+        fail in the engine's binder. The one exception is the adapter's own
+        placeholder for a column that has only ever held NULL: a VARCHAR
+        column that still holds no value.
+
+        A SQLite column that declares no type on a relation the adapter did
+        not seed (an untyped column, or a view or CREATE TABLE AS expression)
+        stores each value as it was produced, so its values are the only
+        evidence. If any of them, anywhere in the relation, is a float, the
+        column is a float column (``a + 0`` over a REAL column whose floats
+        the shape's predicate happens to exclude). If it holds no value at
+        all, nothing verifies it. Otherwise the strict per-value sum judges
+        the exact values it holds. A seeded table is the adapter's only while
+        its recorded definition and write audit verify it
+        (``_require_verified_source`` runs first).
+
+        A column the catalog does not list is refused, except on the
+        adapter's own table, which adds it as a NULL placeholder before the
+        read.
+        """
+        stored = _stored_column_name(column)
+        declared = self._declared_column_types(rel).get(stored)
+        seeded = normalize_relation(rel)
+        if declared is None:
+            if seeded in self._table_columns:
+                # The adapter adds a column it has not seen yet as a NULL
+                # placeholder before it reads the relation.
+                return
+            # Not in the catalog: SQLite reads a double-quoted unknown column
+            # as a string literal, so nothing the engine returns is evidence.
+            raise SourceTypeRefused(
+                "Column is not in the relation; its type cannot be verified "
+                "(unverified_column_type)",
+                reason="unverified_column_type",
+            )
+        declared = declared.strip().upper()
+        if self.backend != "sqlite":
+            if declared in self._DUCKDB_FLOAT_TYPES:
+                is_float = True
+            elif declared in self._DUCKDB_EXACT_TYPES or declared.startswith("DECIMAL"):
+                return
+            elif (
+                declared == "VARCHAR"
+                and stored
+                in {
+                    _stored_column_name(c)
+                    for c in self._table_untyped_null_cols.get(seeded, set())
+                }
+                and not self._stored_value_kinds(rel, stored)
+            ):
+                return
+            else:
+                raise SourceTypeRefused(
+                    "Non-numeric SUM/AVG evidence is unsupported "
+                    "(invalid_evidence_type)"
+                )
+        elif not declared:
+            if seeded in self._table_columns:
+                return
+            kinds = self._stored_value_kinds(rel, stored)
+            if not kinds:
+                raise SourceTypeRefused(
+                    "Column types cannot be verified (unverified_column_type)",
+                    reason="unverified_column_type",
+                )
+            is_float = "real" in kinds
+        else:
+            is_float = not any(
+                t in declared for t in ("INT", "CHAR", "CLOB", "TEXT", "BLOB")
+            ) and any(t in declared for t in ("REAL", "FLOA", "DOUB"))
+        if is_float:
+            raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
+
     def _require_exact_aggregate(self, rel: str, column: str) -> None:
         kinds = self._observed_kinds(rel, column)
+        # An observed float wins over every other refusal, on both backends.
         if "float" in kinds:
             raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
+        self._require_exact_declared_type(rel, column)
         if kinds - {"number"}:
             raise SourceTypeRefused(
                 "Non-numeric SUM/AVG evidence is unsupported (invalid_evidence_type)"
@@ -1745,6 +2274,8 @@ class ColdRebuildSubstrate:
             self._require_verified_source(
                 rel, set().union(*shape.table_dependency_set(rel).values())
             )
+        for rel, columns in self._shape_columns(shape).items():
+            self._require_catalog_columns(rel, columns)
         for j in shape.joins:
             sides = (
                 (qual_to_rel.get(j.left_qualifier.lower(), base_rel), j.left_key),
@@ -1779,11 +2310,17 @@ class ColdRebuildSubstrate:
         if self.backend == "duckdb" and self._snapshot_depth:
             # Nesting is the caller's error on DuckDB, as it always was.
             self.conn.execute("BEGIN TRANSACTION")
-        with self._read_snapshot(strict=True):
+        with self._read_snapshot(strict=True, caller_block=True):
             yield
 
+    def _in_one_read(self) -> bool:
+        """Inside one adapter read, where its per-read memos are kept."""
+        return self._snapshot_depth > self._snapshot_base
+
     @contextlib.contextmanager
-    def _read_snapshot(self, *, strict: bool = False) -> Iterator[None]:
+    def _read_snapshot(
+        self, *, strict: bool = False, caller_block: bool = False
+    ) -> Iterator[None]:
         """The snapshot one cold read runs in; nested uses join the outermost.
 
         The audit of the tables read, the provenance checks and the reads all
@@ -1791,11 +2328,21 @@ class ColdRebuildSubstrate:
         check and the rows it covers.
         """
         if self._snapshot_depth:
+            # An adapter read directly inside the caller's block starts and
+            # ends its own per-read memos: the caller's statements can run
+            # before and after it.
+            fresh = self._snapshot_depth == self._snapshot_base
+            if fresh:
+                self._snapshot_checked = set()
+                self._snapshot_xinfo = {}
             self._snapshot_depth += 1
             try:
                 yield
             finally:
                 self._snapshot_depth -= 1
+                if fresh:
+                    self._snapshot_checked = set()
+                    self._snapshot_xinfo = {}
             return
         if self.backend not in ("sqlite", "duckdb"):
             raise ValueError(f"Unsupported snapshot backend: {self.backend!r}")
@@ -1826,7 +2373,9 @@ class ColdRebuildSubstrate:
             except Exception:
                 savepoint = False
         self._snapshot_depth = 1
+        self._snapshot_base = 1 if caller_block else 0
         self._snapshot_checked = set()
+        self._snapshot_xinfo = {}
         self._snapshot_saved = {}
         self._taints_recorded = set()
         counters = (self._own_changes, self._own_schema_changes)
@@ -1870,7 +2419,9 @@ class ColdRebuildSubstrate:
         finally:
             self._taints_recorded = set()
             self._snapshot_depth = 0
+            self._snapshot_base = 0
             self._snapshot_checked = set()
+            self._snapshot_xinfo = {}
             self._snapshot_saved = {}
 
     @staticmethod
@@ -2196,8 +2747,9 @@ class ColdRebuildSubstrate:
         col_types = self._table_col_types.setdefault(rel, {})
         changed = False
         for c_raw in cols:
-            c = str(c_raw).lower()
+            c = _fold_ident(c_raw)
             if c and c not in known_cols:
+                _refuse_another_spelling(c, known_cols)
                 if self._snapshot_depth and not self._write_depth:
                     self._snapshot_saved.setdefault(rel, self._save_table_state(rel))
                 self._table_ddl(
@@ -2235,6 +2787,7 @@ class ColdRebuildSubstrate:
 
         for c, v in row.items():
             if known_cols is not None and c not in known_cols:
+                _refuse_another_spelling(c, known_cols)
                 if v is None:
                     new_t = "TEXT"
                     untyped_null_cols.add(c)
@@ -2514,10 +3067,14 @@ class ColdRebuildSubstrate:
         *,
         preserve_types: bool = False,
         typed_columns: Iterable[str] | None = None,
+        read_columns: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
         with self._read_snapshot():
             return self._fetch_table_rows(
-                table_name, preserve_types=preserve_types, typed_columns=typed_columns
+                table_name,
+                preserve_types=preserve_types,
+                typed_columns=typed_columns,
+                read_columns=read_columns,
             )
 
     def _fetch_table_rows(
@@ -2526,18 +3083,61 @@ class ColdRebuildSubstrate:
         *,
         preserve_types: bool = False,
         typed_columns: Iterable[str] | None = None,
+        read_columns: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """The rows of ``table_name``, checked and converted.
+
+        ``read_columns``: the only columns the reading shapes use (a pool or
+        join manager). The name and decimal checks then apply to those
+        columns alone; the others are passed through as stored. Without it
+        every column is checked (a whole-row reader).
+        """
         rel = normalize_relation(table_name)
         self._audit_unobserved_writes((rel,))
         q_table = _quote_ident(rel)
         cur = self.conn.execute(f"SELECT * FROM {q_table}")
-        col_names = [str(desc[0]).lower() for desc in cur.description]
+        described = [str(desc[0]) for desc in cur.description]
+        # Read the rows now: a DuckDB connection holds one pending result,
+        # and the checks below run catalog statements on it.
+        raw_rows = cur.fetchall()
+        own = self._table_columns.get(rel)
+        if own is not None:
+            # A seeded table's rows are keyed by the adapter's own spellings,
+            # which its kinds, decimal marks and shapes use.
+            spelled = {_stored_column_name(name): name for name in own}
+            col_names = [
+                spelled.get(_fold_ident(name), _fold_ident(name)) for name in described
+            ]
+        else:
+            col_names = [_fold_ident(name) for name in described]
+        # Each row is a dict by these names: two the adapter may read alike
+        # would overwrite or stand in for each other.
+        read: set[str] | None = None
+        if read_columns is not None:
+            wanted = set().union(*(_name_keys(c) for c in read_columns))
+            read = {name for name in col_names if _name_keys(name) & wanted}
+        self._require_distinct_names(col_names, read)
         dec_cols = self._table_decimal_cols.get(rel, set())
-        relevant = set(col_names) if typed_columns is None else set(typed_columns)
+        relevant = (
+            set(col_names)
+            if typed_columns is None
+            else {_fold_ident(c) for c in typed_columns}
+        )
         kinds = self._predicate_kinds.get(rel, {})
         # Every read refuses a table written behind the adapter: its rows
         # are only ever read to be folded into a certified answer.
         self._require_verified_source(rel, relevant)
+        if typed_columns is not None:
+            # The rows are folded by the shape's own names: a name only the
+            # SQL resolves is not read here (by_row_key).
+            seeded = own is not None
+            self._resolve_columns(
+                typed_columns,
+                col_names,
+                missing_ok=seeded,
+                own_names=seeded,
+                by_row_key=True,
+            )
         if preserve_types:
             for column in relevant:
                 seen_kinds = kinds.get(column, set()) - {"null"}
@@ -2550,7 +3150,7 @@ class ColdRebuildSubstrate:
                         raise FloatNotExact(message)
                     raise SourceTypeRefused(message, reason="incompatible_source_types")
         out: list[dict[str, Any]] = []
-        for raw_row in cur.fetchall():
+        for raw_row in raw_rows:
             row_dict: dict[str, Any] = {}
             for c_name, val in zip(col_names, raw_row):
                 if (
@@ -2563,7 +3163,14 @@ class ColdRebuildSubstrate:
                         raise SourceTypeRefused("Unverified boolean source evidence")
                     row_dict[c_name] = bool(val)
                 elif val is not None and c_name in dec_cols:
-                    d_val = Decimal(str(val))
+                    try:
+                        d_val = _stored_decimal(val)
+                    except SourceTypeRefused:
+                        if read is None or c_name in read:
+                            raise
+                        # Not read by any shape: passed through as stored.
+                        row_dict[c_name] = val
+                        continue
                     row_dict[c_name] = (
                         abs(d_val) if (d_val == 0 and d_val.is_signed()) else d_val
                     )
@@ -2826,6 +3433,9 @@ class ColdRebuildSubstrate:
             self._require_verified_source(
                 s_rel, shape.required_evidence() | shape.predicate_cols
             )
+            # After the provenance checks, before the type checks: a missing
+            # column reads as a string literal, which they would misname.
+            self._require_catalog_columns(s_rel, self._shape_columns(shape)[s_rel])
             if shape.agg_fn in ("sum", "avg"):
                 for column in shape.aggregate_cols:
                     self._require_exact_aggregate(s_rel, column)
@@ -2904,7 +3514,7 @@ class ColdRebuildSubstrate:
                     "Float SUM/AVG evidence is not exact (float_not_exact)"
                 )
             if raw_sum == _TEXT_SUM_REFUSED:
-                raise TypeError(
+                raise SourceTypeRefused(
                     "Non-numeric SUM/AVG evidence is unsupported (invalid_evidence_type)"
                 )
             if isinstance(raw_sum, str):
@@ -3006,15 +3616,15 @@ class ColdRebuildSubstrate:
         If that rebuild refuses the source evidence (`SourceTypeRefused`, of which
         `FloatNotExact` covers a float SUM/AVG value, group key, predicate value,
         join key or extremum value), the query is not cacheable: the cache is
-        emptied and unseeded (an aggregate cache also gets
+        emptied and unseeded (aggregate and extremum caches also get
         `cache.uncacheable_reason` naming the refusal: `"float_not_exact"`,
-        `"invalid_evidence_type"`, `"incompatible_source_types"`, ...; extremum
-        and top-k caches are left invalidated), and `(UNSUPPORTED reason, cache,
+        `"invalid_evidence_type"`, `"incompatible_source_types"`, ...; a top-k
+        cache is left invalidated), and `(UNSUPPORTED reason, cache,
         False)` is returned, with reason `"uncacheable_float_aggregate"` for float
         evidence and `"uncacheable_source_type"` otherwise. The caller answers
         from the origin query and must not read the cache's values, which certify
-        nothing. Later events on a marked aggregate cache never PRESERVE or REPAIR
-        it; they rebuild, and a clean rebuild clears the mark.
+        nothing. Later events on a marked aggregate or extremum cache never
+        PRESERVE or REPAIR it; they rebuild, and a clean rebuild clears the mark.
         """
         if apply_to_substrate:
             self.apply_write_event(event, pk_col=pk_col)
@@ -3073,37 +3683,37 @@ class ColdRebuildSubstrate:
         with self._read_snapshot():
             try:
                 self._require_join_provenance(manager.shape)
+                membership = manager.shape.membership is not None
+                if membership:
+                    manager.aux_state.is_invalidated = True
+                    manager.cache.values.clear()
+                    manager.cache._group_state.clear()
+                    manager.cache._from_rows = False
+                tables = {}
+                for rel in manager.shape.relations():
+                    # Only the columns the shape reads are evidence: an
+                    # unrelated column of the table refuses nothing.
+                    columns = (
+                        manager.shape.table_required_evidence(
+                            rel, manager.aux_state.pk_col_for(rel)
+                        )
+                        if membership
+                        else set().union(
+                            *manager.shape.table_dependency_set(rel).values()
+                        )
+                    )
+                    tables[rel] = self.fetch_table_rows(
+                        rel,
+                        preserve_types=membership,
+                        typed_columns=columns,
+                        read_columns=columns,
+                    )
             except SourceTypeRefused as refused:
+                # Refused while checking or fetching: no value older than
+                # the refusal stays servable.
                 manager.aux_state.is_invalidated = True
                 _mark_uncacheable(manager.cache, refused.reason)
                 raise
-            membership = manager.shape.membership is not None
-            if membership:
-                manager.aux_state.is_invalidated = True
-                manager.cache.values.clear()
-                manager.cache._group_state.clear()
-                manager.cache._from_rows = False
-            tables = {
-                rel: (
-                    self.fetch_table_rows(
-                        rel,
-                        preserve_types=True,
-                        typed_columns=manager.shape.table_required_evidence(
-                            rel, manager.aux_state.pk_col_for(rel)
-                        ),
-                    )
-                    if membership
-                    # Only the columns the shape reads are evidence: an
-                    # unrelated column of the table refuses nothing.
-                    else self.fetch_table_rows(
-                        rel,
-                        typed_columns=set().union(
-                            *manager.shape.table_dependency_set(rel).values()
-                        ),
-                    )
-                )
-                for rel in manager.shape.relations()
-            }
         manager.rebuild(tables)
         return manager.cache
 
@@ -3126,7 +3736,7 @@ class ColdRebuildSubstrate:
                 {rel for shape in pool.shapes for rel in shape.relations()}
             )
             with self._read_snapshot():
-                tables = self._pool_tables(all_rels)
+                tables, fetch_refused = self._pool_tables(pool, all_rels)
                 self._rebuild_pool_checked(
                     pool,
                     {s.name for s in pool.shapes},
@@ -3135,6 +3745,7 @@ class ColdRebuildSubstrate:
                         preserve_telemetry=preserve_telemetry,
                         only_invalidated=False,
                     ),
+                    fetch_refused,
                 )
             return pool.caches
 
@@ -3165,7 +3776,7 @@ class ColdRebuildSubstrate:
             }
         )
         with self._read_snapshot():
-            tables = self._pool_tables(needed_rels)
+            tables, fetch_refused = self._pool_tables(pool, needed_rels)
             self._rebuild_pool_checked(
                 pool,
                 target_names,
@@ -3175,57 +3786,96 @@ class ColdRebuildSubstrate:
                     only_invalidated=only_invalidated,
                     shape_names=resolved_shape_names,
                 ),
+                fetch_refused,
             )
         return pool.caches
 
-    def _pool_tables(self, relations: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
+    def _pool_tables(
+        self, pool: SharedJoinAuxPool, relations: Iterable[str]
+    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, SourceTypeRefused]]:
         """Rows for a pool rebuild, inside the caller's snapshot.
 
-        A table written behind the adapter contributes no rows. Provenance
-        is checked per shape, on the columns each reads, by
-        ``_rebuild_pool_checked``: the shapes it refuses are emptied, and
-        the sibling shapes still rebuild from the same snapshot.
+        A table written behind the adapter contributes no rows. The rows are
+        checked on the columns the pool's shapes read. A relation whose
+        fetch is refused contributes no rows either: every shape reading it
+        is refused for that reason (returned by shape name), whether or not
+        it is rebuilt now. Provenance is checked per shape, on the columns
+        each reads, by ``_rebuild_pool_checked``: the shapes it refuses are
+        emptied, and the sibling shapes still rebuild from the same snapshot.
         """
         relations = [normalize_relation(rel) for rel in relations]
         self._audit_unobserved_writes(relations)
-        return {
-            rel: (
-                []
-                if rel in self._unverified_tables
-                else self.fetch_table_rows(rel, typed_columns=())
-            )
-            for rel in relations
-        }
+        tables: dict[str, list[dict[str, Any]]] = {}
+        refused: dict[str, SourceTypeRefused] = {}
+        for rel in relations:
+            readers = [s for s in pool.shapes if rel in s.relations()]
+            pk_col = pool.aux_state.pk_col_for(rel)
+            read: set[str] = set()
+            for s in readers:
+                read |= s.table_required_evidence(rel, pk_col) | s.table_fingerprint(
+                    rel
+                )
+            tables[rel] = []
+            if rel in self._unverified_tables:
+                continue
+            try:
+                tables[rel] = self.fetch_table_rows(
+                    rel, typed_columns=(), read_columns=read
+                )
+            except SourceTypeRefused as error:
+                for s in readers:
+                    refused.setdefault(s.name, error)
+        return tables, refused
 
     def _rebuild_pool_checked(
         self,
         pool: SharedJoinAuxPool,
         names: set[str],
         rebuild: Callable[[], Any],
+        fetch_refused: Mapping[str, SourceTypeRefused],
     ) -> Any:
         """Run a pool rebuild, then refuse the shapes whose provenance fails.
 
-        Sibling shapes keep their fresh caches; refused shapes are emptied,
-        invalidated and named in the raised ``SourceTypeRefused``.
+        Sibling shapes keep their fresh caches; refused shapes (``fetch_refused``
+        by the row fetch, the others by provenance or by their own rebuild)
+        are emptied, invalidated and named in the raised ``SourceTypeRefused``.
+        Whatever the rebuild raises, no refused shape is left valid, and after
+        an error that names no shape, no shape the rebuild touched is either.
         """
-        refused: dict[str, SourceTypeRefused] = {}
+        refused: dict[str, SourceTypeRefused] = dict(fetch_refused)
         for shape in pool.shapes:
-            if shape.name in names:
+            if shape.name in names and shape.name not in refused:
                 try:
                     self._require_join_provenance(shape)
                 except SourceTypeRefused as error:
                     refused[shape.name] = error
         try:
             result = rebuild()
-        except (SourceTypeRefused, ValueError):
-            # The pool's own seed check rejects float/bool join keys with a
-            # ValueError; when provenance already refused a shape, that
-            # refusal is the one reported.
-            if not refused:
-                raise
+        except BaseException as error:
+            by_shape = getattr(error, "refused_shapes", None)
+            if isinstance(error, SourceTypeRefused) and by_shape:
+                # Refused by their own rebuild (the pool emptied them); the
+                # siblings rebuilt.
+                for name, shape_error in by_shape.items():
+                    refused.setdefault(name, shape_error)
+            else:
+                # Nothing says which shapes it left stale: none stays valid.
+                pool._drop_shapes(sorted(names - refused.keys()), error)
+                # The pool's own seed check rejects float/bool join keys with
+                # a ValueError; when a shape was already refused, that
+                # refusal is the one reported.
+                if not refused or not isinstance(
+                    error, (SourceTypeRefused, ValueError)
+                ):
+                    for name in sorted(refused):
+                        pool._drop_shapes([name], refused[name])
+                    raise
             result = None
         if refused:
-            pool.refuse_shapes(sorted(refused), next(iter(refused.values())))
+            # Each refused shape keeps its own reason.
+            for name in sorted(refused):
+                pool._drop_shapes([name], refused[name])
+            raise _pool_refusal(refused)
         return result
 
     def rebuild_pool_shape(
@@ -3253,13 +3903,16 @@ class ColdRebuildSubstrate:
             raise KeyError(f"Unknown shape {name!r}")
         self.cold_rebuild_count += 1
         with self._read_snapshot():
-            tables = self._pool_tables(sorted(target_shape.all_relations))
+            tables, fetch_refused = self._pool_tables(
+                pool, sorted(target_shape.all_relations)
+            )
             rebuilt: AggregateCache = self._rebuild_pool_checked(
                 pool,
                 {name},
                 lambda: pool.rebuild_shape(
                     target_shape, tables, preserve_telemetry=preserve_telemetry
                 ),
+                fetch_refused,
             )
         return rebuilt
 
@@ -3354,7 +4007,7 @@ class ColdRebuildSubstrate:
         self.cold_rebuild_count += 1
         try:
             with self._read_snapshot():
-                return self._rebuild_extremum_cache(ext_cache)
+                self._rebuild_extremum_cache(ext_cache)
         except BaseException:
             ext_cache.values.clear()
             ext_cache._windows.clear()
@@ -3363,6 +4016,10 @@ class ColdRebuildSubstrate:
             ext_cache._truncation_bound.clear()
             ext_cache.is_invalidated = True
             raise
+        # Clean on either path (the SQL window path does not go through
+        # ``ext_cache.rebuild``): an earlier refusal no longer holds.
+        ext_cache.uncacheable_reason = None
+        return ext_cache
 
     def _rebuild_extremum_cache(
         self, ext_cache: SortedMultisetExtremumCache
@@ -3374,6 +4031,7 @@ class ColdRebuildSubstrate:
         self._require_verified_source(
             rel, shape.required_evidence() | shape.predicate_cols
         )
+        self._require_catalog_columns(rel, shape.required_evidence())
         agg_col = (shape.agg_col or "").lower()
         # Outside a verified decimal column a text value is compared by SQL
         # as text; the fold would read numeric text as a number.
@@ -3391,6 +4049,9 @@ class ColdRebuildSubstrate:
             if text_values:
                 for row in rows:
                     _refuse_numeric_text(row.get(agg_col))
+                _refuse_mixed_extremum(
+                    (shape.extract_group_key(row), row.get(agg_col)) for row in rows
+                )
             ext_cache.rebuild(rows)
             return ext_cache
 
@@ -3411,11 +4072,13 @@ class ColdRebuildSubstrate:
         num_g = len(group_col_keys)
         k_limit = ext_cache.max_window_per_group
 
+        # Every value is converted and checked before any is compared.
+        windows: list[tuple[Any, Any, Any, int, int]] = []
         for raw in fetched:
             group_row: dict[str, Any] = {}
             for c_name, val in zip(group_col_keys, raw[:num_g]):
                 if val is not None and c_name in dec_cols:
-                    group_row[c_name] = Decimal(str(val))
+                    group_row[c_name] = _stored_decimal(val)
                 else:
                     group_row[c_name] = self._normalize_group_val(
                         val, is_float_col=c_name in float_cols
@@ -3434,12 +4097,17 @@ class ColdRebuildSubstrate:
                 raise FloatNotExact("Boolean and float extremum values are unsupported")
             if raw_agg is not None and agg_col in dec_cols:
                 # A verified decimal read back through NUMERIC affinity.
-                comp_v = _comparable_extremum_val(Decimal(str(raw_agg)))
+                comp_v = _comparable_extremum_val(_stored_decimal(raw_agg))
             else:
                 # A genuine float is refused (float_not_exact), as the exact
                 # fold and the event path refuse it, never made a Decimal.
                 comp_v = _comparable_extremum_val(raw_agg)
-
+            windows.append((g_key, raw_agg, comp_v, rn, grp_cnt))
+        if text_values:
+            # A verified decimal column reads back as numbers and as text
+            # (NUMERIC affinity): _stored_decimal converted each value.
+            _refuse_mixed_extremum((g_key, raw_agg) for g_key, raw_agg, *_ in windows)
+        for g_key, _, comp_v, rn, grp_cnt in windows:
             ext_cache._group_counts[g_key] = grp_cnt
             win = ext_cache._windows.setdefault(g_key, [])
             if k_limit is not None and rn > k_limit:

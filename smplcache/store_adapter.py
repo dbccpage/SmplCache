@@ -45,9 +45,12 @@ from smplcache.smplcache import (
     Decision,
     DecisionKind,
     FloatKey,
+    FloatNotExact,
     NULL_GROUP_KEY,
     QueryShape,
     SourceTypeRefused,
+    UNCACHEABLE_FLOAT_AGGREGATE,
+    UNCACHEABLE_SOURCE_TYPE,
     WriteEvent,
     certify_event,
     normalize_relation,
@@ -124,7 +127,9 @@ def _encode_typed_item(val: Any) -> dict[str, Any]:
     if isinstance(val, float):
         return {"t": "float", "v": val}
     if isinstance(val, FloatKey):
-        return {"t": "float_key", "v": val.value}
+        # The production wire's guard: a non-finite key is refused, never
+        # written as nonstandard JSON NaN/Infinity.
+        return {"t": "float_key", "v": val.finite_wire_value()}
     if isinstance(val, Decimal):
         return {"t": "decimal", "v": str(val)}
     if isinstance(val, str):
@@ -143,10 +148,20 @@ def _encode_typed_item(val: Any) -> dict[str, Any]:
     raise TypeError(f"Unsupported cache wire type: {type(val).__name__}")
 
 
+def _refuse_json_constant(token: str) -> Any:
+    raise ValueError(f"nonfinite_json:{token}")
+
+
 def _decode_typed_item(item: Any) -> Any:
     if not isinstance(item, dict) or "t" not in item:
         return item
     t, v = item.get("t"), item.get("v")
+    if t == "float_key":
+        # Exactly what the encoder writes: a finite JSON float (never null, an
+        # int or a string). ``-0.0`` is read as its one spelling, ``0.0``.
+        if type(v) is not float:
+            raise ValueError("invalid_float_key")
+        return FloatKey(FloatKey(v).finite_wire_value())
     if t == "null_group":
         return NULL_GROUP_KEY
     if t == "null" or v is None:
@@ -157,8 +172,6 @@ def _decode_typed_item(item: Any) -> Any:
         return int(v)  # type: ignore[arg-type]
     if t == "float":
         return float(v)  # type: ignore[arg-type]
-    if t == "float_key":
-        return FloatKey(float(v))  # type: ignore[arg-type]
     if t == "decimal":
         return Decimal(str(v))
     if t == "str":
@@ -226,6 +239,31 @@ def _extract_runtime_values(
     if isinstance(runtime_state, JoinCacheManager):
         return dict(runtime_state.cache.values)
     return dict(runtime_state.values)
+
+
+def _is_servable(
+    runtime_state: (
+        AggregateCache
+        | JoinCacheManager
+        | SortedMultisetExtremumCache
+        | TopKCache
+        | SetCache
+    ),
+) -> bool:
+    """Whether the state's values are an answer a reader may be served."""
+    if isinstance(runtime_state, JoinCacheManager):
+        return (
+            not runtime_state.aux_state.is_invalidated
+            and runtime_state.cache.uncacheable_reason is None
+        )
+    if isinstance(runtime_state, AggregateCache):
+        return runtime_state.uncacheable_reason is None
+    if isinstance(runtime_state, SortedMultisetExtremumCache):
+        return (
+            not runtime_state.is_invalidated
+            and runtime_state.uncacheable_reason is None
+        )
+    return not runtime_state.is_invalidated
 
 
 class SmplCacheStore(ABC):
@@ -520,7 +558,9 @@ class RedisStoreAdapter(SmplCacheStore):
             return None
         if isinstance(value, bytes):
             value = value.decode("utf-8")
-        parsed = json.loads(value)
+        # The writer never emits NaN/Infinity (allow_nan=False); a stored one
+        # was planted, and is refused rather than read as a value.
+        parsed = json.loads(value, parse_constant=_refuse_json_constant)
         if isinstance(parsed, dict) and parsed.get("__v") == 1 and "entries" in parsed:
             return _deserialize_cache_values(parsed)
         return parsed
@@ -533,9 +573,9 @@ class RedisStoreAdapter(SmplCacheStore):
             and not key.startswith("smpl:")
         ):
             payload = _serialize_cache_values(value)
-            raw = json.dumps(payload)
+            raw = json.dumps(payload, allow_nan=False)
         else:
-            raw = json.dumps(value)
+            raw = json.dumps(value, allow_nan=False)
         if self.redis is not None:
             self.redis.set(key, raw)
         else:
@@ -882,6 +922,10 @@ class RegisteredShapesRegistry:
             self.store = InMemoryStoreAdapter(max_certificates=max_certificates)
         self.stream_id = stream_id
         self._applied_events: dict[tuple[str, str], dict[str, Any]] = {}
+        # Each shape's last refused rebuild, as its result reported it. Kept
+        # so a duplicate replay still tells the consumer the cache cannot
+        # serve; a clean rebuild removes it.
+        self._rebuild_refusals: dict[str, dict[str, Any]] = {}
         self._applied_event_ids: set[str] = set()
         self._current_batch_lsn: str | None = None
         self.decision_counts: dict[str, int] = {
@@ -948,9 +992,16 @@ class RegisteredShapesRegistry:
         ):
             raise ValueError("membership_shape_mismatch")
         self.shapes[shape.name] = shape
+        self._rebuild_refusals.pop(shape.name, None)
         if runtime_state is not None:
             self.runtime_states[shape.name] = runtime_state
-            self.store.set(shape.name, _extract_runtime_values(runtime_state))
+            if _is_servable(runtime_state):
+                self.store.set(shape.name, _extract_runtime_values(runtime_state))
+            else:
+                # A stored ``{}`` reads as a cached empty answer. An unbuilt,
+                # invalidated or refused state has no answer: readers must
+                # find no key and go to origin, as after an INVALIDATE.
+                self.store.delete(shape.name)
         else:
             self.runtime_states.pop(shape.name, None)
             if initial_value is not _UNSET:
@@ -1052,7 +1103,13 @@ class RegisteredShapesRegistry:
             | SetCache
         ),
         substrate: ColdRebuildSubstrate,
-    ) -> None:
+    ) -> SourceTypeRefused | None:
+        """Rebuild and publish the shape; return the refusal if it was refused.
+
+        A refusal leaves the runtime state emptied and invalidated and nothing
+        published. A set rebuild's refusal is raised instead of returned;
+        ``process_write_event`` records it as that shape's result either way.
+        """
         try:
             self._rebuild_runtime_state(shape, runtime_state, substrate)
         except SourceTypeRefused as refused:
@@ -1068,10 +1125,23 @@ class RegisteredShapesRegistry:
                 if isinstance(runtime_state, JoinCacheManager)
                 else runtime_state
             )
-            if isinstance(cache, AggregateCache):
+            if isinstance(cache, (AggregateCache, SortedMultisetExtremumCache)):
                 cache.uncacheable_reason = refused.reason
-            return
+            if isinstance(runtime_state, SetCache):
+                # Set rebuilds keep their established contract: the refusal
+                # propagates (the state is already invalidated above).
+                raise
+            return refused
+        rebuilt = (
+            runtime_state.cache
+            if isinstance(runtime_state, JoinCacheManager)
+            else runtime_state
+        )
+        if isinstance(rebuilt, (AggregateCache, SortedMultisetExtremumCache)):
+            # A clean rebuild is what makes a refused query cacheable again.
+            rebuilt.uncacheable_reason = None
         self.store.set(shape.name, _extract_runtime_values(runtime_state))
+        return None
 
     def _rebuild_runtime_state(
         self,
@@ -1137,6 +1207,51 @@ class RegisteredShapesRegistry:
                 )
                 old_aux.__dict__.update(new_aux.__dict__)
                 self.aux_states[shape.name] = old_aux
+
+    @staticmethod
+    def _refusal_fields(refused: SourceTypeRefused) -> dict[str, Any]:
+        """A refused rebuild's outcome, reported beside the event's decision:
+        the source was refused, nothing is cached, the query is answered from
+        origin."""
+        return {
+            "rebuild_decision": DecisionKind.UNSUPPORTED.value,
+            "rebuild_reason": (
+                UNCACHEABLE_FLOAT_AGGREGATE
+                if isinstance(refused, FloatNotExact)
+                else UNCACHEABLE_SOURCE_TYPE
+            ),
+            "uncacheable_reason": refused.reason,
+        }
+
+    def _current_refusal_fields(self, name: str) -> dict[str, Any]:
+        """The shape's eligibility now: the refusal fields if it cannot serve.
+
+        A cache that carries ``uncacheable_reason`` is its own record (it is
+        also cleared by rebuilds made outside the registry, and checkpointed);
+        a top-k or set state is refused while it stays invalidated after a
+        refused rebuild. That record lives in this registry only: a new
+        registry over the same state reports no refusal (telemetry only, as
+        nothing is published for an invalidated state).
+        """
+        runtime_state = self.runtime_states.get(name)
+        cache = (
+            runtime_state.cache
+            if isinstance(runtime_state, JoinCacheManager)
+            else runtime_state
+        )
+        if isinstance(cache, (AggregateCache, SortedMultisetExtremumCache)):
+            reason = cache.uncacheable_reason
+            if reason is None:
+                return {}
+            return self._refusal_fields(
+                FloatNotExact(reason)
+                if reason == FloatNotExact.reason
+                else SourceTypeRefused(reason, reason=reason)
+            )
+        recorded = self._rebuild_refusals.get(name)
+        if recorded is None or not getattr(runtime_state, "is_invalidated", True):
+            return {}
+        return dict(recorded)
 
     @staticmethod
     def _event_payload_signature(event: WriteEvent) -> tuple[Any, ...]:
@@ -1208,10 +1323,15 @@ class RegisteredShapesRegistry:
                             "reason": "duplicate_lsn_skipped",
                             "proposed_decision": DecisionKind.PRESERVE.value,
                             "certificate": asdict(dup_cert),
+                            # Nothing was applied, but a consumer reading the
+                            # rebuild fields must still see a refused shape.
+                            **self._current_refusal_fields(shape.name),
                         }
                     )
                     continue
 
+                refused: SourceTypeRefused | None = None
+                rebuilt = False
                 runtime_state = self.runtime_states.get(shape.name)
                 if runtime_state is not None:
                     staged_runtime = deepcopy(runtime_state)
@@ -1275,9 +1395,17 @@ class RegisteredShapesRegistry:
                     ):
                         substrate = self.substrates.get(shape.name)
                         if substrate is not None:
-                            self._rebuild_from_substrate(
-                                shape, runtime_state, substrate
-                            )
+                            rebuilt = True
+                            try:
+                                refused = self._rebuild_from_substrate(
+                                    shape, runtime_state, substrate
+                                )
+                            except SourceTypeRefused as set_refused:
+                                # A refused set rebuild is this shape's
+                                # outcome, like any other: raising here would
+                                # lose the other shapes' results and stall the
+                                # stream on every later event.
+                                refused = set_refused
                         else:
                             self._invalidate_runtime_state(
                                 runtime_state,
@@ -1300,6 +1428,16 @@ class RegisteredShapesRegistry:
                     "proposed_decision": dec.kind.value,
                     "certificate": asdict(cert),
                 }
+                if refused is not None:
+                    # "decision"/"reason" stay the event's certified decision:
+                    # it is what the store applied and its receipt must not
+                    # depend on the substrate's contents. The rebuild's own
+                    # outcome is reported beside it.
+                    fields = self._refusal_fields(refused)
+                    res_entry.update(fields)
+                    self._rebuild_refusals[shape.name] = fields
+                elif rebuilt:
+                    self._rebuild_refusals.pop(shape.name, None)
                 if is_known_evt_id:
                     self._applied_events[applied_key] = {
                         "sig": evt_sig,

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from .predicates import FloatNotExact, SourceTypeRefused
+
 AGGREGATE_VALUE = "__smpl_aggregate_value"
 POSTGRES_C_PROFILE = "postgres_c"
 """PostgreSQL 16 text/varchar under the built-in "C" collation, UTF-8 database."""
@@ -32,7 +34,14 @@ def exact_value_key(value: Any, text_profile: str | None = None) -> tuple[str, A
         # code point order of a Python str is that byte order (UTF-8 is order
         # preserving), and str equality is exact, so the value is its own key.
         return ("text", value)
-    raise TypeError("stateful_value_type_or_collation_unverified")
+    if isinstance(value, float):
+        # A binary float is not an exact key; refuse it as a named outcome.
+        # The message is the reason code: top-k and set handlers report it.
+        raise FloatNotExact("float_not_exact")
+    raise SourceTypeRefused(
+        "stateful_value_type_or_collation_unverified",
+        reason="stateful_value_type_or_collation_unverified",
+    )
 
 
 def _utf8(value: str) -> bool:

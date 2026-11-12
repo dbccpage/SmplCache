@@ -67,32 +67,60 @@ class Limits:
 
 
 CONTROL_ORIGIN_PREFIX = "smplcache_control_v1_"
+# Control writes run under one of a FIXED pool of replication origins per
+# database. PostgreSQL keeps one replication-state slot (out of
+# ``max_replication_slots``, cluster-wide) for every origin that has ever been
+# set up in a session, until that origin is dropped. An origin per namespace
+# would therefore exhaust the cluster after a handful of namespaces, and one
+# origin per database would serialize every namespace's control writes. A pool
+# bounds the cost at ``CONTROL_ORIGIN_POOL`` states per database (plus one for
+# the pre-pool per-database origin ``smplcache_control_v1_<dboid>`` if an older
+# release created it), independent of the number of namespaces, so creating or
+# deleting a namespace never allocates or needs to release an origin.
+CONTROL_ORIGIN_POOL = 4
 
 
 def _namespace_hash(namespace: str) -> bytes:
     return hashlib.sha256(b"smplcache.control.v1:" + namespace.encode()).digest()
 
 
-def advisory_lock_key(namespace: str) -> int:
-    """Stable per-namespace ``pg_advisory_lock`` key (signed int64).
+def control_origin_index(namespace: str) -> int:
+    """The namespace's fixed position in the control-origin pool."""
+    return int.from_bytes(_namespace_hash(namespace)[:8], "big") % CONTROL_ORIGIN_POOL
 
-    The first 8 bytes of SHA-256 over a fixed domain tag plus the namespace,
-    read big-endian and signed, so the key is deterministic across processes
-    and releases, always inside PostgreSQL's bigint range, and namespaces
-    contend only when their hashes collide (probability about 2**-64).
+
+def advisory_lock_key(namespace: str) -> int:
+    """Stable ``pg_advisory_lock(bigint)`` key for a namespace's control writes.
+
+    PostgreSQL allows one active session per replication origin, so the lock
+    must cover exactly the origin a write selects: the key is a function of
+    the namespace's pool position, and two namespaces contend only when they
+    share a pool origin (never across databases: advisory locks are
+    per-database, like the origin names).
+
+    Key space: the single-``bigint`` advisory lock form, with the key being
+    the first 8 bytes (big-endian, signed) of
+    ``SHA-256("smplcache.control.v1.origin-lock:" + <pool index>)``. Any other
+    advisory lock in the same database must use a different SHA-256 domain
+    tag (or the two-``int4`` form, which PostgreSQL keeps separate), so it
+    cannot coincide with these ``CONTROL_ORIGIN_POOL`` keys except by a
+    64-bit hash collision.
     """
-    return int.from_bytes(_namespace_hash(namespace)[:8], "big", signed=True)
+    digest = hashlib.sha256(
+        b"smplcache.control.v1.origin-lock:%d" % control_origin_index(namespace)
+    ).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
 
 
 def control_origin_name(database_oid: int | str, namespace: str) -> str:
-    """Per-namespace replication origin name within one database.
+    """The pool origin (within one database) for a namespace's control writes.
 
-    PostgreSQL allows one active session per origin, so isolating the lock per
-    namespace requires isolating the origin too; both derive from one hash.
+    ``<prefix><dboid>_p<index>``: the ``_`` after the OID keeps another
+    database whose OID merely starts with the same digits out of the
+    source's origin filter, which matches ``<prefix><dboid>_*`` and the
+    pre-pool ``<prefix><dboid>``.
     """
-    return (
-        f"{CONTROL_ORIGIN_PREFIX}{database_oid}_{_namespace_hash(namespace)[:8].hex()}"
-    )
+    return f"{CONTROL_ORIGIN_PREFIX}{database_oid}_p{control_origin_index(namespace)}"
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -421,7 +449,10 @@ class Authority:
 
         PostgreSQL 16 permits one active session per replication origin, so
         origin setup is serialized by a session advisory lock that is held only
-        for the duration of one write and released afterwards. With
+        for the duration of one write and released afterwards. The origin is
+        the namespace's member of a fixed per-database pool and the lock key
+        covers exactly that origin (``advisory_lock_key``), so namespaces on
+        different pool origins never wait for each other. With
         ``persistent=True`` (one worker process), the same connection is reused
         across calls; any non-refusal failure discards it.
         """

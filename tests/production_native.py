@@ -42,19 +42,6 @@ from smplcache.production_postgres import PostgresSource, PostgresWorker
 from smplcache.production_runtime import Binding, RuntimeCatalog
 
 
-def drop_control_origin(conn, namespace):
-    """Per-namespace control origins hold a replication-state slot until dropped."""
-    from smplcache.production import control_origin_name
-
-    oid = conn.execute(
-        "SELECT oid::text FROM pg_database WHERE datname=current_database()"
-    ).fetchone()[0]
-    conn.execute(
-        "SELECT pg_replication_origin_drop(roname) FROM pg_replication_origin WHERE roname=%s",
-        (control_origin_name(oid, namespace),),
-    )
-
-
 @contextmanager
 def native(*, cluster=False, limits=Limits(), prepare=None, bootstrap=True):
     if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
@@ -177,7 +164,6 @@ def native(*, cluster=False, limits=Limits(), prepare=None, bootstrap=True):
                     "SELECT 1 FROM pg_replication_slots WHERE slot_name=%s", (slot,)
                 ).fetchone():
                     cleanup.execute("SELECT pg_drop_replication_slot(%s)", (slot,))
-                drop_control_origin(cleanup, namespace)
                 cleanup.execute(f'DROP SCHEMA "{schema}" CASCADE')
                 cleanup.execute(
                     "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
@@ -1832,20 +1818,63 @@ def test_production_native_slot_lag_guard_refuses_with_a_named_reason():
             source.health(s["identity"], offset)
 
 
-def test_production_native_lock_and_origin_are_per_namespace():
-    """SUC-2: namespaces contend only on their own hashed key and origin."""
+def _pool_namespace(base, index):
+    """A namespace derived from ``base`` that lands on pool origin ``index``."""
+    from smplcache.production import control_origin_index
+
+    return next(
+        name
+        for name in (f"{base}-pool{i}" for i in range(10_000))
+        if control_origin_index(name) == index
+    )
+
+
+def _pool_origins(conn):
+    oid = conn.execute(
+        "SELECT oid::text FROM pg_database WHERE datname=current_database()"
+    ).fetchone()[0]
+    from smplcache.production import CONTROL_ORIGIN_PREFIX
+
+    return oid, sorted(
+        r[0]
+        for r in conn.execute(
+            "SELECT roname FROM pg_replication_origin WHERE roname LIKE %s",
+            (CONTROL_ORIGIN_PREFIX + oid + "\\_p%",),
+        ).fetchall()
+    )
+
+
+def test_production_native_lock_and_origin_follow_the_namespace_pool_position():
+    """SUC-2: a namespace waits only for namespaces on its own pool origin,
+    and the lock key covers exactly the origin its writes select."""
     import threading
 
     import psycopg
 
-    from smplcache.production import _namespace_hash, advisory_lock_key
+    from smplcache.production import (
+        CONTROL_ORIGIN_POOL,
+        advisory_lock_key,
+        control_origin_index,
+        control_origin_name,
+    )
 
     with native() as s:
-        other = s["source"].authority(s["namespace"] + "-other")
+        index = control_origin_index(s["namespace"])
+        elsewhere = _pool_namespace(s["namespace"], (index + 1) % CONTROL_ORIGIN_POOL)
+        sharing = _pool_namespace(s["namespace"], index)
+        other = s["source"].authority(elsewhere)
+        same = s["source"].authority(sharing)
         try:
-            key_a = advisory_lock_key(s["namespace"])
-            assert key_a != advisory_lock_key(s["namespace"] + "-other")
-            assert -(2**63) <= key_a < 2**63
+            key = advisory_lock_key(s["namespace"])
+            assert key == advisory_lock_key(sharing) != advisory_lock_key(elsewhere)
+            assert -(2**63) <= key < 2**63 and key != 734981206
+            oid, _ = _pool_origins(s["conn"])
+            assert (
+                control_origin_name(oid, s["namespace"])
+                == control_origin_name(oid, sharing)
+                == f"smplcache_control_v1_{oid}_p{index}"
+                != control_origin_name(oid, elsewhere)
+            )
             done = []
 
             def write_other():
@@ -1854,32 +1883,99 @@ def test_production_native_lock_and_origin_are_per_namespace():
                 done.append(True)
 
             with psycopg.connect(s["dsn"], autocommit=True) as holder:
-                holder.execute("SELECT pg_advisory_lock(%s)", (key_a,))
+                holder.execute("SELECT pg_advisory_lock(%s)", (key,))
                 thread = threading.Thread(target=write_other)
                 thread.start()
                 thread.join(4)
-                # The same namespace does wait on its own key (lock_timeout 5s).
-                with pytest.raises(
-                    (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled)
-                ):
-                    with s["authority"]._connection(True):
-                        pass
-                holder.execute("SELECT pg_advisory_unlock(%s)", (key_a,))
-            assert done == [True]
-            names = [
-                r[0]
-                for r in s["conn"]
-                .execute(
-                    "SELECT roname FROM pg_replication_origin WHERE roname LIKE %s",
-                    ("%\\_" + _namespace_hash(s["namespace"])[:8].hex(),),
-                )
-                .fetchall()
-            ]
-            assert len(names) == 1 and names[0].startswith("smplcache_control_v1_")
+                assert done == [True], "another pool origin must not wait"
+                # The namespace itself and one sharing its origin do wait
+                # (lock_timeout 5s): the origin admits one session at a time.
+                for waiter in (s["authority"], same):
+                    with pytest.raises(
+                        (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled)
+                    ):
+                        with waiter._connection(True):
+                            pass
+                holder.execute("SELECT pg_advisory_unlock(%s)", (key,))
         finally:
             other.close()
+            same.close()
+            s["conn"].execute(
+                "DELETE FROM smplcache_control WHERE namespace = ANY(%s)",
+                ([elsewhere, sharing],),
+            )
+
+
+def test_production_native_control_origins_are_a_bounded_pool():
+    """SUC-2 regression: an origin per namespace exhausted PostgreSQL's
+    replication-origin states (``max_replication_slots``, cluster-wide) after
+    a handful of namespaces and never released them. Any number of namespaces
+    must be able to write, using at most ``CONTROL_ORIGIN_POOL`` origins."""
+    import psycopg
+
+    from smplcache.production import CONTROL_ORIGIN_POOL, control_origin_name
+
+    with native() as s:
+        limit = int(s["conn"].execute("SHOW max_replication_slots").fetchone()[0])
+        names = [f'{s["namespace"]}-many-{i}' for i in range(limit + 6)]
+        oid, _ = _pool_origins(s["conn"])
+        try:
+            for name in names:
+                authority = s["source"].authority(name)
+                # A write selects the namespace's origin in its session.
+                with authority._connection(True) as conn:
+                    conn.execute("SELECT 1")
+                authority.close()
+            oid, pool = _pool_origins(s["conn"])
+            assert {control_origin_name(oid, name) for name in names} <= set(pool)
+            assert len(pool) <= CONTROL_ORIGIN_POOL
+            assert set(pool) <= {
+                f"smplcache_control_v1_{oid}_p{i}" for i in range(CONTROL_ORIGIN_POOL)
+            }
+            # The worker's own namespace still publishes and filters its
+            # control writes (no generation per control transaction).
+            s["conn"].execute(f'INSERT INTO "{s["schema"]}".items VALUES (70, 1, 5)')
+            catch_up(s)
+            assert_oracle(s)
+        finally:
             with psycopg.connect(s["dsn"], autocommit=True) as cleanup:
-                drop_control_origin(cleanup, s["namespace"] + "-other")
+                cleanup.execute(
+                    "DELETE FROM smplcache_control WHERE namespace = ANY(%s)",
+                    (names,),
+                )
+
+
+def test_production_native_namespaces_sharing_a_pool_origin_write_concurrently():
+    """Sessions of two namespaces on one pool origin never collide on it."""
+    import threading
+
+    from smplcache.production import control_origin_index
+
+    with native() as s:
+        index = control_origin_index(s["namespace"])
+        names = [_pool_namespace(s["namespace"] + tag, index) for tag in "ab"]
+        errors: list[BaseException] = []
+
+        def writer(name):
+            try:
+                authority = s["source"].authority(name)
+                for _ in range(25):
+                    with authority._connection(True) as conn:
+                        conn.execute("SELECT 1")
+            except BaseException as exc:  # reported by the assertion below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(n,)) for n in names]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+            assert errors == []
+        finally:
+            s["conn"].execute(
+                "DELETE FROM smplcache_control WHERE namespace = ANY(%s)", (names,)
+            )
 
 
 def test_production_native_unbound_relation_writes_are_not_decoded():
@@ -1991,4 +2087,177 @@ def test_production_native_post_commit_bootstrap_failure_keeps_the_slot():
         assert _slot_exists(s)
         s["publisher"].fault = lambda _: None
         s["worker"].recover()
+        assert_oracle(s)
+
+
+@pytest.mark.parametrize("failure", ["mirror_driver_error", "after_commit_fault"])
+def test_production_native_bootstrap_driver_failure_after_commit_keeps_the_slot(
+    failure,
+):
+    """SUC-1: a raw driver error after the bootstrap commit is not a
+    ``PostCommitError``, yet the generation is durable and needs its slot."""
+    import redis
+
+    with native(bootstrap=False) as s:
+        client = s["publisher"].mirror.client
+        real_set = client.set
+        if failure == "mirror_driver_error":
+
+            def down(*args, **kwargs):
+                raise redis.exceptions.ConnectionError("redis restarting")
+
+            client.set = down
+            expected: type[BaseException] = redis.exceptions.ConnectionError
+        else:
+
+            def fault(point):
+                if point == "after_commit":
+                    raise RuntimeError("process fault after commit")
+
+            s["publisher"].fault = fault
+            expected = RuntimeError
+        with pytest.raises(expected):
+            s["worker"].bootstrap()
+        client.set = real_set
+        s["publisher"].fault = lambda _: None
+        doc = s["authority"].view()[0]
+        assert doc["manifest"] is not None and doc["status"] == "ready"
+        assert _slot_exists(s)
+        s["worker"].recover()
+        s["conn"].execute(f'INSERT INTO "{s["schema"]}".items VALUES (60, 1, 5)')
+        catch_up(s)
+        assert_oracle(s)
+
+
+def test_production_native_bootstrap_failure_with_unreadable_authority_keeps_the_slot():
+    """Without proof that nothing committed, the slot is left for recovery."""
+    with native(bootstrap=False) as s:
+        authority = s["publisher"].authority
+
+        def refuse(*args, **kwargs):
+            def unreadable():
+                raise RuntimeError("control database unreachable")
+
+            authority.view = unreadable
+            raise ProductionError("injected_publish_refusal")
+
+        s["catalog"].bootstrap = refuse
+        with pytest.raises(ProductionError, match="injected_publish_refusal"):
+            s["worker"].bootstrap()
+        del authority.view
+        assert _slot_exists(s)
+
+
+def test_production_native_snapshot_without_authority_never_drops_the_slot():
+    """A direct caller that names no authority keeps the pre-cleanup contract."""
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        with pytest.raises(RuntimeError, match="caller failure"):
+            with source.snapshot(s["identity"]):
+                raise RuntimeError("caller failure")
+        assert _slot_exists(s)
+
+
+def test_production_native_slot_created_but_reply_unread_is_dropped():
+    """SUC-1: the slot exists as soon as CREATE_REPLICATION_SLOT succeeds,
+    even if reading its reply then fails."""
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        real_connect = source.connect
+
+        class Reply:
+            def fetchone(self):
+                raise RuntimeError("reply lost")
+
+        class Replication:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, query, *args, **kwargs):
+                result = self._conn.execute(query, *args, **kwargs)
+                if "CREATE_REPLICATION_SLOT" in getattr(
+                    query, "as_string", lambda _: str(query)
+                )(self._conn):
+                    return Reply()
+                return result
+
+            def close(self):
+                self._conn.close()
+
+        def connect(dsn, **kwargs):
+            conn = real_connect(dsn, **kwargs)
+            return Replication(conn) if "replication" in kwargs else conn
+
+        source.connect = connect
+        try:
+            with pytest.raises(RuntimeError, match="reply lost"):
+                s["worker"].bootstrap()
+        finally:
+            source.connect = real_connect
+        assert not _slot_exists(s)
+        s["worker"].bootstrap()
+        assert_oracle(s)
+
+
+def test_production_native_slot_lag_withholds_reads_but_never_blocks_the_worker():
+    """SUC-1: retained WAL past the bound (here pinned by an unrelated open
+    transaction) refuses reads with a named reason; the worker keeps draining,
+    the namespace stays ``ready`` and reads return once the slot catches up."""
+    import psycopg
+
+    with native() as s:
+        source, items = s["worker"].source, f'"{s["schema"]}".items'
+        s["source"].max_slot_lag_bytes = source.max_slot_lag_bytes = 256 * 1024
+        other = psycopg.connect(s["dsn"])
+        try:
+            other.execute(f'CREATE TABLE "{s["schema"]}".unbound (id INT, pad TEXT)')
+            other.commit()
+            # An open transaction with an xid pins the slot's restart_lsn.
+            other.execute(f"INSERT INTO \"{s['schema']}\".unbound VALUES (0, 'x')")
+            s["conn"].execute(
+                f"INSERT INTO \"{s['schema']}\".unbound"
+                " SELECT g, repeat('y', 200) FROM generate_series(1, 5000) g"
+            )
+            s["conn"].execute(f"INSERT INTO {items} VALUES (50, 1, 5)")
+            offset = s["authority"].view()[0]["manifest"]["offset"]
+            with pytest.raises(ProductionError, match="source_slot_lag_exceeded"):
+                source.health(s["identity"], offset)
+            # The worker still drains the backlog and publishes the new row.
+            catch_up(s)
+            doc = s["authority"].view()[0]
+            assert doc["status"] == "ready"
+            assert doc["manifest"]["outputs"]["tenant-1"]["value"] == {(): Decimal(15)}
+            s["worker"].recover()
+            refused = s["reader"].read("tenant-1", grant(s, 1))
+            assert not refused.hit and refused.reason == "source_slot_lag_exceeded"
+            other.commit()
+        finally:
+            other.close()
+        deadline = time.monotonic() + 30
+        while True:
+            s["conn"].execute(f"UPDATE {items} SET amount=amount WHERE id=50")
+            catch_up(s)
+            result = s["reader"].read("tenant-1", grant(s, 1))
+            if result.hit or time.monotonic() > deadline:
+                break
+            time.sleep(0.2)
+        assert result.hit and result.value == {(): Decimal(15)}, result
+        assert s["authority"].view()[0]["status"] == "ready"
+
+
+def test_production_native_slot_lag_refusal_during_poll_is_transient():
+    """A lag refusal reaching the poll loop must not write ``blocked``."""
+    with native() as s:
+        source = s["worker"].source
+
+        def lagging(identity, offset):
+            raise ProductionError("source_slot_lag_exceeded")
+
+        source.drain_health = lagging
+        s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+2')
+        with pytest.raises(ProductionError, match="source_slot_lag_exceeded"):
+            s["worker"].poll()
+        assert s["authority"].view()[0]["status"] == "ready"
+        del source.drain_health
+        catch_up(s)
         assert_oracle(s)

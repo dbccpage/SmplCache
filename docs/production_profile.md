@@ -12,8 +12,21 @@ document is an implementation contract, not a production certification.
 
 PostgreSQL holds one durable control row per namespace. A row lock serializes
 lease acquisition, fence allocation, revocation, and generation publication.
-Control sessions also serialize the per-database replication origin, because
-PostgreSQL 16 allows only one active session per origin. Control locks/statements
+Control writes run under a replication origin so the source slot can filter
+them out. PostgreSQL 16 allows only one active session per origin and keeps one
+replication-state entry (out of `max_replication_slots`, cluster-wide) for every
+origin ever used, until it is dropped. SmplCache therefore uses a fixed pool of
+`CONTROL_ORIGIN_POOL` (4) origins per database, named
+`smplcache_control_v1_<dboid>_p<0..3>`; a namespace always uses the pool origin
+chosen by its SHA-256 hash, and a session advisory lock keyed on that origin
+serializes only the namespaces that share it. The cost is at most four state
+entries per database (five where an older release left the per-database origin
+`smplcache_control_v1_<dboid>`, which stays filtered) however many namespaces
+exist; size `max_replication_slots` for that plus the replication slots.
+Creating or deleting a namespace never creates or releases an origin. The lock
+uses the single-`bigint` advisory form with keys
+`SHA-256("smplcache.control.v1.origin-lock:<index>")[:8]`; other advisory locks
+in the database must use a different hash domain. Control locks/statements
 time out after five seconds; timeouts force origin fallback or worker recovery.
 The fixed control table lives in `public`, independent of the role's search path.
 The source and control row reside on the **same PostgreSQL primary**. The source
@@ -51,7 +64,13 @@ older source positions cannot be applied as new work.
 replication protocol's exported snapshot. The SQL reconstruction imports that
 snapshot while the exporter remains open. The exact consistent-point LSN is
 published with its state, then native transactions after that point are applied.
-Existing slots are never silently dropped or reseeded. Slot loss, retention loss,
+Existing slots are never silently dropped or reseeded. The one exception is a
+slot that the failing bootstrap attempt itself created: it is dropped once the
+control row proves no generation at or past its creation LSN is durable, so an
+aborted bootstrap cannot pin WAL. Reads and head attestation refuse with
+`source_slot_lag_exceeded` while the slot retains more than `max_slot_lag_bytes`
+of WAL (1 GiB by default, measured from `restart_lsn`); the worker keeps
+draining and the refusal clears by itself. Slot loss, retention loss,
 an upstream acknowledgement ahead of durable state, incompatible identity or
 schema change gates reads and requires operator recovery.
 

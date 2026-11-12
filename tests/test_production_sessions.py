@@ -542,14 +542,39 @@ def test_publisher_block_survives_redis_failure(tmp_path):
     assert s.authority.view()[0]["status"] == "blocked"
 
 
-def test_advisory_lock_key_is_stable_per_namespace_and_int64():
-    from smplcache.production import advisory_lock_key
+def test_advisory_lock_key_is_stable_int64_and_covers_exactly_the_pool_origin():
+    from smplcache.production import (
+        CONTROL_ORIGIN_POOL,
+        advisory_lock_key,
+        control_origin_index,
+        control_origin_name,
+    )
 
-    keys = {advisory_lock_key(f"ns-{i}") for i in range(200)}
-    assert len(keys) == 200
+    names = [f"ns-{i}" for i in range(200)]
+    keys = {advisory_lock_key(name) for name in names}
+    # One key per pool origin, however many namespaces there are: the number
+    # of origins (and of PostgreSQL replication-origin states) is bounded.
+    assert len(keys) == CONTROL_ORIGIN_POOL == 4
+    assert {control_origin_index(name) for name in names} == set(range(4))
+    assert len({control_origin_name(5, name) for name in names}) == 4
     assert all(-(2**63) <= k < 2**63 for k in keys)
-    assert advisory_lock_key("a") == advisory_lock_key("a")
-    assert advisory_lock_key("a") != 734981206
+    assert 734981206 not in keys
+    for a in names[:40]:
+        for b in names[:40]:
+            # Same lock exactly when the same origin: an origin admits one
+            # session, and nothing else needs to wait.
+            assert (advisory_lock_key(a) == advisory_lock_key(b)) == (
+                control_origin_name(5, a) == control_origin_name(5, b)
+            )
+    # Frozen values: these are a cross-process, cross-release protocol.
+    assert control_origin_name(16384, "ns") == "smplcache_control_v1_16384_p%d" % (
+        control_origin_index("ns")
+    )
+    assert [advisory_lock_key(n) for n in ("ns-0", "ns-1", "ns-2")] == [
+        -4650704917393049701,
+        -4650704917393049701,
+        -477553948584428026,
+    ]
 
 
 def test_origin_session_reset_failure_discards_the_connection():

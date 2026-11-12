@@ -73,8 +73,10 @@ class PostgresSource:
         persistent: bool = False,
         max_slot_lag_bytes: int = DEFAULT_MAX_SLOT_LAG_BYTES,
     ) -> None:
-        """``max_slot_lag_bytes`` bounds the WAL the slot may pin: ``health``
-        refuses with ``source_slot_lag_exceeded`` past it."""
+        """``max_slot_lag_bytes`` bounds the WAL the slot may pin: past it,
+        reads and head attestation refuse with ``source_slot_lag_exceeded``
+        (an operator alert). The worker's own peek/recover path is exempt, so
+        it keeps draining and the refusal clears once the slot catches up."""
         require(bool(re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", slot)), "invalid_slot_name")
         require(
             type(max_slot_lag_bytes) is int and max_slot_lag_bytes > 0,
@@ -282,26 +284,41 @@ class PostgresSource:
 
     @contextmanager
     def snapshot(
-        self, identity: Identity
+        self, identity: Identity, *, authority: Authority | None = None
     ) -> Iterator[tuple[dict[str, list[dict[str, Any]]], int]]:
         """Create a NEW persistent slot and read its exact exported snapshot.
 
         The replication connection stays open until the snapshot transaction has
-        finished. If this attempt created the slot and then fails before the
-        bootstrap generation is durably committed, the slot is dropped (it pins
-        WAL forever otherwise) once its replication connection is closed and it
-        is inactive. A slot this attempt did not create, or one whose bootstrap
-        may have committed (``PostCommitError``), is never dropped.
+        finished. ``authority`` is the control authority the caller publishes
+        the bootstrap generation to. If this attempt created the slot and then
+        fails, the slot is dropped (it pins WAL forever otherwise) once its
+        replication connection is closed and it is inactive, but only after
+        re-reading ``authority`` proves that no generation at or past the
+        slot's creation LSN is durable. The exception type alone cannot prove
+        that: a driver error or an ambiguous COMMIT can follow a commit.
+
+        Never dropped: a slot this attempt did not create; a slot whose
+        bootstrap committed or may have (``PostCommitError``, a durable
+        manifest at its LSN, or an authority that cannot be read); and any
+        slot when no ``authority`` is given, as before this cleanup existed.
         """
-        created: list[bool] = []
+        created: list[int | None] = []
         try:
             with self._snapshot(identity, created) as opened:
                 yield opened
         except PostCommitError:
             raise
         except BaseException:
-            if created:
-                self._drop_orphan_slot()
+            if created and authority is not None:
+                try:
+                    manifest = authority.view()[0]["manifest"]
+                    orphan = created[-1] is None or (
+                        manifest is None or manifest["offset"] < created[-1]
+                    )
+                except Exception:
+                    orphan = False
+                if orphan:
+                    self._drop_orphan_slot()
             raise
 
     def _drop_orphan_slot(self) -> None:
@@ -327,8 +344,10 @@ class PostgresSource:
 
     @contextmanager
     def _snapshot(
-        self, identity: Identity, made: list[bool]
+        self, identity: Identity, made: list[int | None]
     ) -> Iterator[tuple[dict[str, list[dict[str, Any]]], int]]:
+        """``made`` receives ``None`` as soon as this attempt has created the
+        slot, then the slot's creation LSN once it is known."""
         from psycopg import ClientCursor, sql
 
         with self.connection(
@@ -344,14 +363,18 @@ class PostgresSource:
                 str(system[0]) == identity.incarnation.split(":")[0],
                 "source_incarnation_changed",
             )
-            slot_row = replication.execute(
+            creation = replication.execute(
                 sql.SQL(
                     "CREATE_REPLICATION_SLOT {} LOGICAL wal2json (SNAPSHOT 'export')"
                 ).format(sql.Identifier(self.slot))
-            ).fetchone()
-            made.append(True)
+            )
+            # The command succeeded, so the slot exists and is this attempt's,
+            # whatever happens while its reply is read.
+            made.append(None)
+            slot_row = creation.fetchone()
             offset = parse_postgres_lsn(slot_row[1])
             require(offset is not None and slot_row[2], "exported_snapshot_required")
+            made.append(offset)
             with self.connection() as conn:
                 conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 conn.execute(
@@ -418,6 +441,13 @@ class PostgresSource:
                 conn.commit()
 
     def health(self, identity: Identity, durable_offset: int) -> None:
+        """Refuse unless the slot can serve ``durable_offset`` without a gap
+        and retains at most ``max_slot_lag_bytes`` of WAL.
+
+        The retained-WAL bound is deliberately the LAST check: a
+        ``source_slot_lag_exceeded`` refusal therefore means every other
+        check passed, which ``drain_health`` relies on.
+        """
         self.assert_identity(identity)
         with self.connection(autocommit=True) as conn:
             row = conn.execute(
@@ -434,11 +464,6 @@ class PostgresSource:
             )
             require(not row[3], "source_slot_competing_consumer")
             require(row[6] in ("reserved", "extended"), "source_retention_gap")
-            # Retained WAL is current - restart_lsn (numeric, exact: no float).
-            require(
-                row[7] is not None and Decimal(row[7]) <= self.max_slot_lag_bytes,
-                "source_slot_lag_exceeded",
-            )
             restart, confirmed = parse_postgres_lsn(row[4]), parse_postgres_lsn(row[5])
             require(
                 restart is not None
@@ -447,6 +472,25 @@ class PostgresSource:
                 and confirmed <= durable_offset,
                 "source_offset_gap",
             )
+            # Retained WAL is current - restart_lsn (numeric, exact: no float).
+            require(
+                row[7] is not None and Decimal(row[7]) <= self.max_slot_lag_bytes,
+                "source_slot_lag_exceeded",
+            )
+
+    def drain_health(self, identity: Identity, durable_offset: int) -> None:
+        """``health`` for the worker's own consume path (peek, recover).
+
+        Everything ``health`` refuses is refused here except the retained-WAL
+        bound: refusing to consume could never shrink the lag, so that bound
+        is enforced where it protects (reads and head attestation) while the
+        worker keeps draining.
+        """
+        try:
+            self.health(identity, durable_offset)
+        except ProductionError as exc:
+            if str(exc) != "source_slot_lag_exceeded":
+                raise
 
     def peek(
         self, identity: Identity, durable_offset: int
@@ -473,7 +517,7 @@ class PostgresSource:
             type(max_transactions) is int and 1 <= max_transactions <= 1024,
             "invalid_coalesce_limit",
         )
-        self.health(identity, durable_offset)
+        self.drain_health(identity, durable_offset)
         with self.connection(autocommit=True) as conn:
             frontier = conn.execute(
                 "SELECT pg_current_wal_flush_lsn()::text"
@@ -699,6 +743,10 @@ TRANSIENT_POLL_REASONS = frozenset(
         "heartbeat_generation_changed",
         "generation_conflict",
         "stale_or_expired_owner",
+        # Retained WAL past ``max_slot_lag_bytes`` (a long transaction or a
+        # worker outage) withholds reads until the slot catches up; blocking
+        # would stop the only process that can shrink the lag.
+        "source_slot_lag_exceeded",
     }
 )
 
@@ -731,7 +779,10 @@ class PostgresWorker:
         # Read before the slot is created: every commit before this instant
         # is inside the exported snapshot, so it is a sound freshness mark.
         _, observed_at = p.authority.view()
-        with self.source.snapshot(p.identity) as (tables, offset):
+        with self.source.snapshot(p.identity, authority=p.authority) as (
+            tables,
+            offset,
+        ):
             # The exported SQL snapshot is still open during construction. Its
             # relation data and boundary enter the same durable generation.
             receipt = self.catalog.bootstrap(
@@ -747,7 +798,7 @@ class PostgresWorker:
     def recover(self) -> dict[str, Any]:
         p = self.publisher
         manifest = p.recover()
-        self.source.health(p.identity, manifest["offset"])
+        self.source.drain_health(p.identity, manifest["offset"])
         self.source.acknowledge(p.authority, p.identity, manifest["offset"])
         return manifest
 

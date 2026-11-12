@@ -49,6 +49,8 @@ CUSTOMERS = [("c1", "gold"), ("c2", "silver")]
 
 
 class _Result:
+    """A result whose every read is logged against the statement it reads."""
+
     def __init__(self, inner, log, index):
         self._inner = inner
         self._log = log
@@ -65,43 +67,85 @@ class _Result:
         self._fetched()
         return self._inner.fetchone()
 
-    def __iter__(self):
+    def fetchmany(self, *args):
         self._fetched()
-        return iter(self._inner.fetchall())
+        return self._inner.fetchmany(*args)
+
+    def __iter__(self):
+        while True:
+            self._fetched()
+            row = self._inner.fetchone()
+            if row is None:
+                return
+            yield row
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
 
 
 class _Recording:
-    """A connection that records each statement and each read of a result."""
+    """A connection that records each statement and each read of a result.
 
-    def __init__(self, conn):
+    ``execute``, ``executemany`` and ``executescript`` are recorded on the
+    connection and on every cursor ``cursor()`` makes from it.
+    """
+
+    def __init__(self, conn, log=None):
         self._conn = conn
-        self.log = []
+        self.log = [] if log is None else log
 
-    def execute(self, sql, *args):
+    def _run(self, method, sql, *args):
         index = len(self.log)
         self.log.append(("execute", sql))
-        return _Result(self._conn.execute(sql, *args), self.log, index)
+        result = getattr(self._conn, method)(sql, *args)
+        return _Result(result, self.log, index)
+
+    def execute(self, sql, *args):
+        return self._run("execute", sql, *args)
+
+    def executemany(self, sql, *args):
+        return self._run("executemany", sql, *args)
+
+    def executescript(self, sql):
+        return self._run("executescript", sql)
+
+    def cursor(self, *args):
+        return _Recording(self._conn.cursor(*args), self.log)
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
 
     def interleaved(self):
-        """Statements run between a result's statement and its first read."""
+        """Statements run between a result's statement and its last read."""
         found = []
-        first_read = {}
+        last_read = {}
         for position, (kind, value) in enumerate(self.log):
             if kind == "fetch":
-                first_read.setdefault(value, position)
-        for index, position in first_read.items():
+                last_read[value] = position
+        for index, position in last_read.items():
             between = [
                 sql for kind, sql in self.log[index + 1 : position] if kind == "execute"
             ]
             if between:
                 found.append((self.log[index][1], between))
         return found
+
+
+def test_the_recording_sees_every_statement_and_every_read():
+    import sqlite3
+
+    recording = _Recording(sqlite3.connect(":memory:"))
+    recording.executescript("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2)")
+    recording.executemany("INSERT INTO t VALUES (?)", [(3,)])
+    cursor = recording.cursor()
+    result = cursor.execute("SELECT a FROM t ORDER BY a")
+    assert result.fetchone() == (1,)
+    recording.execute("SELECT 1").fetchall()
+    assert list(result) == [(2,), (3,)]
+    kinds = [kind for kind, _ in recording.log]
+    assert kinds.count("execute") == 4
+    # Read once, then another statement, then read to the end.
+    assert recording.interleaved() == [("SELECT a FROM t ORDER BY a", ["SELECT 1"])]
 
 
 def _unseeded(backend):
@@ -275,6 +319,16 @@ def _hidden(variant):
         schema, statement = "temp", (
             "CREATE TEMP VIEW amounts AS SELECT 1 AS id, 0.1 + 0 AS amount"
         )
+    elif variant == "upper-case temp view":
+        # The engine folds AMOUNTS to the seeded table's name.
+        schema, statement = "temp", (
+            "CREATE TEMP VIEW AMOUNTS AS SELECT 1 AS id, 0.1 + 0 AS amount"
+        )
+    elif variant == "exact temp view":
+        # Exact values: nothing but the definition tells it apart.
+        schema, statement = "temp", (
+            "CREATE TEMP VIEW amounts AS SELECT 1 AS id, 7 AS amount"
+        )
     elif variant == "temp trigger":
         schema, statement = "temp", (
             "CREATE TEMP TRIGGER t AFTER INSERT ON amounts BEGIN "
@@ -293,20 +347,33 @@ def _hidden(variant):
     return sub
 
 
-@pytest.mark.parametrize("variant", ["temp view", "temp trigger", "main trigger"])
+_HIDDEN = [
+    "temp view",
+    "upper-case temp view",
+    "exact temp view",
+    "temp trigger",
+    "main trigger",
+]
+
+
+@pytest.mark.parametrize("variant", _HIDDEN)
 def test_a_schema_counter_reset_hides_nothing_put_in_a_tables_place(variant):
+    # The seeded decimal column holds REAL values, so a definition the
+    # adapter did not make refuses it as float evidence that is not exact.
     sub = _hidden(variant)
-    if variant != "temp view":
+    if "trigger" in variant:
         # A trigger rewrites values inside the adapter's next write.
         sub.apply_write_event(
             WriteEvent("amounts", new={"id": 2, "amount": Decimal("0.25")}),
             pk_col="id",
         )
-    with pytest.raises(SourceTypeRefused):
+    with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
+    assert raised.value.reason == "float_not_exact"
     sub = _hidden(variant)
-    with pytest.raises(SourceTypeRefused):
+    with pytest.raises(SourceTypeRefused) as raised:
         sub.fetch_table_rows("amounts")
+    assert raised.value.reason == "float_not_exact"
 
 
 def test_unchanged_tables_still_skip_the_content_scan():
@@ -327,7 +394,12 @@ def test_unchanged_tables_still_skip_the_content_scan():
 # --- M2, L1, L2. one resolver for a shape's column names ------------------
 
 
-def _plain(*statements):
+def _plain(*statements, backend="sqlite"):
+    if backend == "duckdb":
+        sub = ColdRebuildSubstrate(backend="duckdb")
+        for statement in statements:
+            sub.conn.execute(statement)
+        return sub
     conn = sqlite3.connect(":memory:")
     for statement in statements:
         conn.execute(statement)
@@ -336,16 +408,33 @@ def _plain(*statements):
 
 
 _COLLIDING = [
-    'CREATE TABLE amounts(id, "unit-price" REAL, unit_price)',
-    'CREATE TABLE amounts(id, "unit price" REAL, unit_price)',
-    'CREATE TABLE amounts(id, "unit-price", unit_price)',
+    ("sqlite", 'CREATE TABLE amounts(id, "unit-price" REAL, unit_price)'),
+    ("sqlite", 'CREATE TABLE amounts(id, "unit price" REAL, unit_price)'),
+    ("sqlite", 'CREATE TABLE amounts(id, "unit-price", unit_price)'),
+    # VARCHAR converts nothing: only the collision refuses these.
+    pytest.param(
+        "duckdb",
+        'CREATE TABLE amounts(id INTEGER, "unit-price" VARCHAR, unit_price VARCHAR)',
+        marks=duckdb_only,
+    ),
+    pytest.param(
+        "duckdb",
+        'CREATE TABLE amounts(id INTEGER, "unit price" VARCHAR, unit_price VARCHAR)',
+        marks=duckdb_only,
+    ),
+    pytest.param(
+        "duckdb",
+        'CREATE TABLE amounts(id INTEGER, "unit-price" DOUBLE, unit_price VARCHAR)',
+        marks=duckdb_only,
+    ),
 ]
 
 
-@pytest.mark.parametrize("ddl", _COLLIDING)
-def test_a_name_two_stored_columns_answer_to_is_refused_on_every_path(ddl):
+@pytest.mark.parametrize("backend, ddl", _COLLIDING)
+def test_a_name_two_stored_columns_answer_to_is_refused_on_every_path(backend, ddl):
     def make():
-        return _plain(ddl, "INSERT INTO amounts VALUES (1, 0.1, 7)")
+        values = "(1, 0.1, 7)" if backend == "sqlite" else "(1, '0.1', '7')"
+        return _plain(ddl, f"INSERT INTO amounts VALUES {values}", backend=backend)
 
     def reason(call):
         with pytest.raises(SourceTypeRefused) as raised:
@@ -372,6 +461,16 @@ def test_a_name_two_stored_columns_answer_to_is_refused_on_every_path(ddl):
     ) == ("unknown_source_provenance")
     grouped = QueryShape(relation="amounts", agg_fn="count", group_cols=("unit-price",))
     assert reason(lambda: make().query_group_state(grouped)) == (
+        "unknown_source_provenance"
+    )
+    # Whole-row reads: rows keyed by names the adapter's SQL reads alike.
+    assert reason(lambda: make().fetch_table_rows("amounts")) == (
+        "unknown_source_provenance"
+    )
+    assert reason(lambda: make().fetch_table_rows("amounts", preserve_types=True)) == (
+        "unknown_source_provenance"
+    )
+    assert reason(lambda: make().oracle_tables_provider(["amounts"])()) == (
         "unknown_source_provenance"
     )
 

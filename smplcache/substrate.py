@@ -73,12 +73,51 @@ def _quote_ident(name: str) -> str:
     return f'"{cleaned.lower()}"'
 
 
+_ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _fold_ident(name: Any) -> str:
+    """``name`` folded as SQLite and DuckDB fold an identifier: ASCII only.
+
+    Both engines treat ``K`` and KELVIN SIGN, ``É`` and ``é`` as different
+    identifiers (tests/test_float_refusal_review6.py pins it); Python's
+    ``str.lower`` would fold them together.
+    """
+    return str(name).translate(_ASCII_FOLD)
+
+
+def _folds_alike(name: Any) -> bool:
+    """Whether Python's ``str.lower`` folds ``name`` as the engines do."""
+    return str(name).lower() == _fold_ident(name)
+
+
+def _name_keys(name: Any) -> set[str]:
+    """Every name the adapter may read ``name`` as: folded, lowered, stored."""
+    return {_fold_ident(name), str(name).lower(), _stored_column_name(name)}
+
+
+def _refuse_another_spelling(column: str, known: Iterable[str]) -> None:
+    """Refuse a new column of a seeded table stored under a known column.
+
+    ``unit_price`` beside the adapter's ``unit-price`` (both stored as
+    ``unit_price``): no column can be added under it, and it is not the
+    adapter's name for the stored one.
+    """
+    stored = _stored_column_name(column)
+    if any(_stored_column_name(name) == stored for name in known):
+        raise SourceTypeRefused(
+            "Column is named by another spelling than the adapter's "
+            "(unverified_column_type)",
+            reason="unverified_column_type",
+        )
+
+
 def _stored_column_name(name: Any) -> str:
     """The column ``name`` reads in the adapter's SQL (``_quote_ident``)."""
     try:
         return _quote_ident(name)[1:-1]
     except ValueError:
-        return str(name).lower()
+        return _fold_ident(name)
 
 
 def _format_sql_literal(val: Any) -> str:
@@ -309,6 +348,9 @@ class ColdRebuildSubstrate:
       over integer 1). The definition (DDL, columns, the table's triggers)
       and a content fingerprint are compared too. Not detected: a writer
       that also rewrites ``_smpl_write_audit``, or edits the file below SQL.
+      Incremental BLOB I/O (``sqlite3_blob_write``, ``Connection.blobopen``)
+      on the adapter's own connection is such a write below SQL: it moves no
+      change token, so a same-length TEXT/BLOB overwrite is not detected.
     - DuckDB: no triggers and no change counter. Drift in stored content or
       DDL is detected; a foreign write whose stored result is identical is
       not. The adapter must be the only writer of its DuckDB tables.
@@ -939,7 +981,7 @@ class ColdRebuildSubstrate:
                     f"DESCRIBE {_quote_ident(rel)}"
                 ).fetchall()
                 return {
-                    str(row[0]).lower()
+                    _fold_ident(row[0])
                     for row in described
                     if _duckdb_numeric_type(str(row[1]))
                 }
@@ -959,7 +1001,7 @@ class ColdRebuildSubstrate:
             ).fetchall()
         except Exception:
             return None
-        return {str(row[1]).lower() for row in info if _sqlite_coerces(str(row[2]))}
+        return {_fold_ident(row[1]) for row in info if _sqlite_coerces(str(row[2]))}
 
     def _require_verified_source(self, rel: str, columns: Iterable[str]) -> None:
         """Refuse to certify from columns whose written types are unknown.
@@ -977,13 +1019,19 @@ class ColdRebuildSubstrate:
         values (``_require_exact_aggregate``).
         """
         rel = normalize_relation(rel)
-        # Each column as the adapter's SQL names it: ``unit-price`` reads
-        # the stored ``unit_price``.
-        used = {_stored_column_name(column) for column in columns}
+        # Each column under both spellings, on both sides: as the engine
+        # folds it (``unit-price``, the name rows are keyed by) and as it is
+        # stored (``unit_price``, what the adapter's SQL reads). A whole-row
+        # read names each column as it is stored.
+        used = {_fold_ident(c) for c in columns} | {
+            _stored_column_name(c) for c in columns
+        }
         if not used:
             return
         if rel not in self._table_columns:
             coercing = self._coercing_columns(rel)
+            if coercing is not None:
+                coercing = coercing | {_stored_column_name(c) for c in coercing}
             unknown = coercing is None or bool(used & coercing)
         else:
             unknown = False
@@ -996,7 +1044,7 @@ class ColdRebuildSubstrate:
         if rel not in self._unverified_tables:
             return
         floats = self._table_float_cols.get(rel, set())
-        if used & {_stored_column_name(column) for column in floats}:
+        if used & (floats | {_stored_column_name(column) for column in floats}):
             raise FloatNotExact(
                 "Float evidence is not exact after an unobserved write "
                 "(float_not_exact)"
@@ -1019,43 +1067,87 @@ class ColdRebuildSubstrate:
         rel = normalize_relation(rel)
         seeded = self._table_columns.get(rel)
         if seeded is not None:
-            self._resolve_columns(columns, seeded, missing_ok=True)
+            self._resolve_columns(columns, seeded, missing_ok=True, own_names=True)
             return
         names = [name for name, _ in self._catalog_columns(rel)]
         self._resolve_columns(columns, names, missing_ok=False)
 
     @staticmethod
     def _resolve_columns(
-        columns: Iterable[str], names: Iterable[str], *, missing_ok: bool
+        columns: Iterable[str],
+        names: Iterable[str],
+        *,
+        missing_ok: bool,
+        own_names: bool = False,
+        by_row_key: bool = False,
     ) -> None:
-        """Map each shape column to the one stored column the SQL reads.
+        """Map each shape column to the one stored column that is read.
 
-        The one resolver for every path: a shape column reads the stored
-        column ``_stored_column_name`` names. A name that more than one
-        stored column answers to (``"unit-price"`` beside ``unit_price``) is
-        ambiguous, so whichever is read is not evidence of the other
-        (``unknown_source_provenance``). A name no stored column answers to
-        is missing (``unverified_column_type``) unless ``missing_ok``.
+        The one resolver for every path. Names are folded as the engines
+        fold them (``_fold_ident``, ASCII only); a shape name Python's
+        ``str.lower`` folds otherwise (KELVIN SIGN, ``É``) is refused
+        (``unverified_column_type``), since the folds downstream lower names
+        with it. A stored name answers to a shape name when any of the names
+        the adapter may read either as (``_name_keys``: folded, lowered,
+        sanitised) meet; more than one answering is ambiguous, so whichever
+        is read is not evidence of the other (``unknown_source_provenance``).
+
+        ``names`` are the relation's stored names, or with ``own_names`` the
+        adapter's own spellings of a table it seeded, where a shape that
+        names the column another way (``unit_price`` for ``unit-price``) is
+        refused (``unverified_column_type``). Otherwise the SQL reads the
+        sanitised name and, with ``by_row_key``, the row folds read the
+        folded one: each must be stored, unless ``missing_ok``.
         """
-        answering: dict[str, int] = {}
-        for name in names:
-            stored = _stored_column_name(name)
-            answering[stored] = answering.get(stored, 0) + 1
-        present = {str(name).lower() for name in names}
+        names = [str(name) for name in names]
+        folded = {_fold_ident(name) for name in names}
         for column in columns:
-            stored = _stored_column_name(column)
-            if answering.get(stored, 0) > 1:
+            if not _folds_alike(column):
+                raise SourceTypeRefused(
+                    "Column name does not fold as the engine folds it "
+                    "(unverified_column_type)",
+                    reason="unverified_column_type",
+                )
+            keys = _name_keys(column)
+            matches = [name for name in names if _name_keys(name) & keys]
+            if len(matches) > 1:
                 raise SourceTypeRefused(
                     "More than one stored column answers to this name "
                     "(unknown_source_provenance)",
                     reason="unknown_source_provenance",
                 )
-            if not missing_ok and stored not in present:
+            if own_names:
+                if matches and _fold_ident(matches[0]) != _fold_ident(column):
+                    raise SourceTypeRefused(
+                        "Column is named by another spelling than the adapter's "
+                        "(unverified_column_type)",
+                        reason="unverified_column_type",
+                    )
+                if matches or missing_ok:
+                    continue
+            reads = {_stored_column_name(column)}
+            if by_row_key:
+                reads.add(_fold_ident(column))
+            if not missing_ok and not reads <= folded:
                 raise SourceTypeRefused(
                     "Column is not in the relation; its type cannot be verified "
                     "(unverified_column_type)",
                     reason="unverified_column_type",
                 )
+
+    @staticmethod
+    def _require_distinct_names(names: Sequence[str]) -> None:
+        """Refuse rows keyed by names the adapter may read alike."""
+        seen: set[str] = set()
+        for name in names:
+            keys = _name_keys(name)
+            if keys & seen:
+                raise SourceTypeRefused(
+                    "Two stored columns may be read under one name "
+                    "(unknown_source_provenance)",
+                    reason="unknown_source_provenance",
+                )
+            seen |= keys
 
     def _shape_columns(
         self, shape: QueryShape | MultiTableJoinShape
@@ -1135,9 +1227,10 @@ class ColdRebuildSubstrate:
     )
 
     def _declared_column_types(self, rel: str) -> dict[str, str]:
-        """Declared types of the relation's columns, keyed by lowercased name."""
+        """Declared types of the relation's columns, keyed by folded name."""
         return {
-            name.lower(): type_name for name, type_name in self._catalog_columns(rel)
+            _fold_ident(name): type_name
+            for name, type_name in self._catalog_columns(rel)
         }
 
     def _catalog_columns(self, rel: str) -> list[tuple[str, str]]:
@@ -1250,7 +1343,11 @@ class ColdRebuildSubstrate:
                 return
             elif (
                 declared == "VARCHAR"
-                and stored in self._table_untyped_null_cols.get(seeded, set())
+                and stored
+                in {
+                    _stored_column_name(c)
+                    for c in self._table_untyped_null_cols.get(seeded, set())
+                }
                 and not self._stored_value_kinds(rel, stored)
             ):
                 return
@@ -1710,8 +1807,9 @@ class ColdRebuildSubstrate:
         col_types = self._table_col_types.setdefault(rel, {})
         changed = False
         for c_raw in cols:
-            c = str(c_raw).lower()
+            c = _fold_ident(c_raw)
             if c and c not in known_cols:
+                _refuse_another_spelling(c, known_cols)
                 if self._snapshot_depth and not self._write_depth:
                     self._snapshot_saved.setdefault(rel, self._save_table_state(rel))
                 self._table_ddl(
@@ -1749,6 +1847,7 @@ class ColdRebuildSubstrate:
 
         for c, v in row.items():
             if known_cols is not None and c not in known_cols:
+                _refuse_another_spelling(c, known_cols)
                 if v is None:
                     new_t = "TEXT"
                     untyped_null_cols.add(c)
@@ -2044,29 +2143,44 @@ class ColdRebuildSubstrate:
         self._audit_unobserved_writes((rel,))
         q_table = _quote_ident(rel)
         cur = self.conn.execute(f"SELECT * FROM {q_table}")
-        col_names = [str(desc[0]).lower() for desc in cur.description]
+        described = [str(desc[0]) for desc in cur.description]
         # Read the rows now: a DuckDB connection holds one pending result,
         # and the checks below run catalog statements on it.
         raw_rows = cur.fetchall()
+        own = self._table_columns.get(rel)
+        if own is not None:
+            # A seeded table's rows are keyed by the adapter's own spellings,
+            # which its kinds, decimal marks and shapes use.
+            spelled = {_stored_column_name(name): name for name in own}
+            col_names = [
+                spelled.get(_fold_ident(name), _fold_ident(name)) for name in described
+            ]
+        else:
+            col_names = [_fold_ident(name) for name in described]
+        # Each row is a dict by these names: two the adapter may read alike
+        # would overwrite or stand in for each other.
+        self._require_distinct_names(col_names)
         dec_cols = self._table_decimal_cols.get(rel, set())
-        relevant = set(col_names) if typed_columns is None else set(typed_columns)
+        relevant = (
+            set(col_names)
+            if typed_columns is None
+            else {_fold_ident(c) for c in typed_columns}
+        )
         kinds = self._predicate_kinds.get(rel, {})
         # Every read refuses a table written behind the adapter: its rows
         # are only ever read to be folded into a certified answer.
         self._require_verified_source(rel, relevant)
         if typed_columns is not None:
-            seeded = rel in self._table_columns
-            self._resolve_columns(typed_columns, col_names, missing_ok=seeded)
-            if not seeded and not {str(c).lower() for c in typed_columns} <= set(
-                col_names
-            ):
-                # The rows are keyed by stored names and folded by the
-                # shape's own: a name only the SQL resolves is not read here.
-                raise SourceTypeRefused(
-                    "Column is not in the relation; its type cannot be verified "
-                    "(unverified_column_type)",
-                    reason="unverified_column_type",
-                )
+            # The rows are folded by the shape's own names: a name only the
+            # SQL resolves is not read here (by_row_key).
+            seeded = own is not None
+            self._resolve_columns(
+                typed_columns,
+                col_names,
+                missing_ok=seeded,
+                own_names=seeded,
+                by_row_key=True,
+            )
         if preserve_types:
             for column in relevant:
                 seen_kinds = kinds.get(column, set()) - {"null"}

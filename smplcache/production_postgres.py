@@ -12,6 +12,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
+import hashlib
 import json
 import re
 import threading
@@ -22,6 +23,7 @@ from smplcache.debezium import parse_postgres_lsn
 from smplcache.production import (
     Authority,
     Identity,
+    Lease,
     Limits,
     PostCommitError,
     ProductionError,
@@ -54,10 +56,10 @@ class PeekedBatch(list[tuple[dict[str, Any], int]]):
         self.exhausted = exhausted
 
 
-def _context_scopes(catalog: RuntimeCatalog | None) -> dict[str, frozenset[str]]:
+def _context_scopes(catalog: RuntimeCatalog) -> dict[str, frozenset[str]]:
     """Context digest -> the relations of the bindings that carry it."""
     scopes: dict[str, frozenset[str]] = {}
-    for binding in catalog.bindings if catalog is not None else ():
+    for binding in catalog.bindings:
         digest_ = binding.context.digest
         scopes[digest_] = scopes.get(digest_, frozenset()) | frozenset(
             binding.relations
@@ -66,8 +68,39 @@ def _context_scopes(catalog: RuntimeCatalog | None) -> dict[str, frozenset[str]]
 
 
 def owner_application_name(owner: str) -> str:
-    """The session tag of a lease owner's source backend (63-byte limit safe)."""
+    """A diagnostic session tag for a lease owner's source backend.
+
+    Any role can read it from ``pg_stat_activity`` and set it on its own
+    session, so it identifies nothing: ``health`` never trusts it. Ownership
+    of the slot's active backend is proven by :func:`owner_lock_key`.
+    """
     return "smplcache-" + digest(owner)[:40]
+
+
+# Advisory-lock key space of the owner lock. It is the two-``int4`` form,
+# ``pg_advisory_lock(classid, objid)``, which PostgreSQL records in ``pg_locks``
+# with ``objsubid = 2``. The control-row locks use the single-``bigint`` form
+# (``objsubid = 1``), so no value of either can ever equal the other, whatever
+# the hashes are. ``OWNER_LOCK_CLASS`` separates it from other two-int users.
+OWNER_LOCK_CLASS = 0x534D4F4C
+
+
+def owner_lock_key(slot: str, lease: Lease) -> tuple[int, int]:
+    """``(classid, objid)`` of the session lock that proves a slot's owner.
+
+    The live lease holder's persistent source session holds this exclusive
+    session advisory lock for as long as it is connected. The key is public
+    (``pg_locks`` is world-readable); what cannot be copied is holding it,
+    because the lock is exclusive. It is bound to the slot and to one lease
+    (owner and fence), so a fenced-out worker reusing an owner name holds a
+    different lock. ``objid`` is a non-negative ``int4``.
+    """
+    material = f"smplcache.owner-lock.v1\0{slot}\0{lease.owner}\0{lease.fence}"
+    blob = hashlib.sha256(material.encode()).digest()
+    return OWNER_LOCK_CLASS, int.from_bytes(blob[:4], "big") & 0x7FFFFFFF
+
+
+OWNER_LOCK_WAIT_SECONDS = 2.0
 
 
 class PostgresSource:
@@ -98,7 +131,7 @@ class PostgresSource:
         self.relations, self.limits = frozenset(relations), limits
         self.persistent = persistent
         self._session: Any = None
-        self._app_name: str | None = None
+        self._lease: Lease | None = None
         self._guard = threading.RLock()
 
     @contextmanager
@@ -126,11 +159,12 @@ class PostgresSource:
                 self._session = self.connect(
                     self.dsn, connect_timeout=5, autocommit=True
                 )
-                if self._app_name is not None:
-                    self._session.execute(
-                        "SELECT set_config('application_name', %s, false)",
-                        (self._app_name,),
-                    ).fetchone()
+                if self._lease is not None:
+                    try:
+                        self._claim_owner(self._session, self._lease)
+                    except BaseException:
+                        self._discard()
+                        raise
             conn = self._session
             try:
                 yield conn
@@ -384,27 +418,49 @@ class PostgresSource:
                 yield tables, offset
                 conn.commit()
 
-    def bind_owner(self, owner: str) -> None:
-        """Tag this worker's persistent session with its lease owner.
+    def bind_owner(self, lease: Lease) -> None:
+        """Make this worker's persistent session provably the lease owner's.
 
-        ``health`` then recognizes the owner's own backend (it holds the slot
-        while peeking) and does not mistake it for a competing consumer.
+        Every persistent session opened from now on takes the exclusive
+        session advisory lock :func:`owner_lock_key` before it is used, and
+        keeps it until it disconnects. ``health`` then recognizes the owner's
+        own backend (it holds the slot while peeking) and does not mistake it
+        for a competing consumer.
+
+        Only a ``persistent=True`` source is ever exempt. A fresh connection
+        per call would hold the lock only during that call, and whoever took
+        it in between would be exempted in the owner's place.
         """
-        self._app_name = owner_application_name(owner)
         with self._guard:
+            self._lease = lease
             if self._session is not None:
-                self._session.execute(
-                    "SELECT set_config('application_name', %s, false)",
-                    (self._app_name,),
-                ).fetchone()
+                # Reconnect: the lock of a previous lease dies with its session.
+                self._discard()
+
+    def _claim_owner(self, conn: Any, lease: Lease) -> None:
+        conn.execute(
+            "SELECT set_config('application_name', %s, false)",
+            (owner_application_name(lease.owner),),
+        ).fetchone()
+        key = owner_lock_key(self.slot, lease)
+        # A session this worker just lost may still be exiting on the server,
+        # so the lock can lag behind a reconnect by a moment.
+        deadline = time.monotonic() + OWNER_LOCK_WAIT_SECONDS
+        while True:
+            if conn.execute("SELECT pg_try_advisory_lock(%s, %s)", key).fetchone()[0]:
+                return
+            # Someone else holds it. Running without it would let that holder
+            # pass as this owner, so the worker stops and its lease lapses.
+            require(time.monotonic() < deadline, "source_owner_lock_unavailable")
+            time.sleep(0.05)
 
     def health(
         self,
         identity: Identity,
         durable_offset: int,
-        owner: str | None = None,
+        owner: Lease | None = None,
     ) -> None:
-        """``owner`` is the live lease owner; its own slot holder is not a rival."""
+        """``owner`` is the live lease; its own slot holder is not a rival."""
         self.assert_identity(identity)
         with self.connection(autocommit=True) as conn:
             row = conn.execute(
@@ -420,18 +476,20 @@ class PostgresSource:
                 "foreign_slot_database",
             )
             if row[3]:
-                holder = (
-                    conn.execute(
-                        "SELECT application_name FROM pg_stat_activity WHERE pid=%s AND datname=current_database()",
-                        (row[7],),
-                    ).fetchone()
-                    if owner is not None and row[7] is not None
-                    else None
-                )
+                # The slot's backend is the owner's only if that very backend
+                # holds the owner's exclusive session lock. Names and tags in
+                # pg_stat_activity can be copied by any role and prove nothing.
                 require(
-                    holder is not None
-                    and owner is not None
-                    and holder[0] == owner_application_name(owner),
+                    owner is not None
+                    and row[7] is not None
+                    and conn.execute(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = %s"
+                        " AND locktype = 'advisory' AND granted AND mode = 'ExclusiveLock'"
+                        " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+                        " AND classid = %s::oid AND objid = %s::oid AND objsubid = 2)",
+                        (row[7], *owner_lock_key(self.slot, owner)),
+                    ).fetchone()[0]
+                    is True,
                     "source_slot_competing_consumer",
                 )
             require(row[6] in ("reserved", "extended"), "source_retention_gap")
@@ -610,14 +668,15 @@ class PostgresSource:
         identity: Identity,
         grants: Mapping[str, frozenset[str]],
         authority: Authority,
-        catalog: RuntimeCatalog | None = None,
+        catalog: RuntimeCatalog,
     ) -> Callable[..., bool]:
         """Each read checks current PostgreSQL SELECT privilege and source catalog.
 
         ``grants`` is trusted server configuration mapping a database role to the
         context digests it may use. It is never supplied by the requesting client.
-        With ``catalog``, a context is checked only against the relations of the
-        bindings that carry it, not every relation the source replicates.
+        A context is checked only against the relations of the ``catalog``
+        bindings that carry it, not every relation the source replicates. A
+        context no binding carries is checked against all of them.
         """
         allowed = {subject: frozenset(contexts) for subject, contexts in grants.items()}
         scopes = _context_scopes(catalog)
@@ -633,7 +692,11 @@ class PostgresSource:
             # against; a second read could straddle a publication.
             state, now = view if view is not None else authority.view()
             require(state["manifest"] is not None, "aligned_snapshot_required")
-            owner = state["owner"] if state["expires"] > now else None
+            owner = (
+                Lease(state["owner"], state["fence"])
+                if state["expires"] > now
+                else None
+            )
             self.health(identity, state["manifest"]["offset"], owner)
             with self.connection(autocommit=True) as conn:
                 return all(
@@ -651,7 +714,7 @@ class PostgresSource:
         self,
         identity: Identity,
         grants: Mapping[str, frozenset[str]],
-        catalog: RuntimeCatalog | None = None,
+        catalog: RuntimeCatalog,
     ) -> Callable[[dict[str, Any]], dict[str, frozenset[str]]]:
         """Worker-side permission reconciliation for signed heads.
 
@@ -705,6 +768,7 @@ TRANSIENT_POLL_REASONS = frozenset(
     {
         "mirror_publication_unconfirmed",
         "source_slot_competing_consumer",
+        "source_owner_lock_unavailable",
         "invalid_freshness_observation",
         "heartbeat_generation_changed",
         "generation_conflict",
@@ -735,7 +799,7 @@ class PostgresWorker:
         require(source.limits == publisher.authority.limits, "source_limit_mismatch")
         source.validate_catalog(catalog)
         self.source, self.catalog, self.publisher = source, catalog, publisher
-        source.bind_owner(publisher.lease.owner)
+        source.bind_owner(publisher.lease)
 
     def bootstrap(self) -> dict[str, Any]:
         p = self.publisher

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -117,7 +118,7 @@ def native(*, cluster=False, limits=Limits(), prepare=None, bootstrap=True):
         identity,
         tokens,
         mirror,
-        source.authorizer(identity, grants, authority),
+        source.authorizer(identity, grants, authority, catalog),
     )
     started = time.monotonic()
     stack: dict = {}
@@ -615,7 +616,7 @@ def bounded(stack, grants=None, policy=HEAD_TEST_POLICY, *, recover=True):
         identity=stack["identity"],
         lease=stack["publisher"].lease,
         signer=signer,
-        attest=stack["source"].attestation(stack["identity"], grants),
+        attest=stack["source"].attestation(stack["identity"], grants, stack["catalog"]),
         policy=policy,
     )
     stack["publisher"].mirror = mirror
@@ -1258,6 +1259,7 @@ def test_production_native_authorization_revocation():
                 s["identity"],
                 {role: frozenset({s["contexts"][0].digest})},
                 s["authority"],
+                s["catalog"],
             )
             reader = Reader(
                 s["authority"],
@@ -1757,18 +1759,27 @@ def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms)
     assert type(now) is int
 
 
-def _hold_slot(stack, application_name):
-    """A walsender that streams the slot (without acknowledging) under a name."""
+def _hold_slot(stack, application_name, *, dsn=None, lock=None):
+    """A walsender that streams the slot (without acknowledging) under a name.
+
+    With ``lock``, it first tries that two-int advisory lock on its own session
+    and reports whether it got it as ``holder.locked``.
+    """
     import psycopg
     from psycopg import ClientCursor
 
     holder = psycopg.connect(
-        stack["dsn"],
+        dsn or stack["dsn"],
         autocommit=True,
         replication="database",
         application_name=application_name,
         cursor_factory=ClientCursor,
     )
+    holder.locked = None
+    if lock is not None:
+        holder.locked = holder.execute(
+            "SELECT pg_try_advisory_lock(%s, %s)", lock
+        ).fetchone()[0]
     holder.execute(f'START_REPLICATION SLOT {stack["slot"]} LOGICAL 0/0')
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
@@ -1788,40 +1799,120 @@ def _hold_slot(stack, application_name):
 
 
 def test_production_native_lease_owner_backend_is_not_a_competing_consumer():
-    from smplcache.production_postgres import owner_application_name
+    from smplcache.production import Lease
+    from smplcache.production_postgres import OWNER_LOCK_CLASS, owner_lock_key
 
     with native() as s:
         offset = s["authority"].view()[0]["manifest"]["offset"]
-        tag = owner_application_name("native-owner")
-        # The worker tags its own persistent session once the lease is bound.
-        assert (
-            s["conn"]
-            .execute(
-                "SELECT count(*) FROM pg_stat_activity WHERE application_name=%s",
-                (tag,),
-            )
-            .fetchone()[0]
-            >= 1
-        )
-        holder = _hold_slot(s, tag)
+        lease = s["publisher"].lease
+        key = owner_lock_key(s["slot"], lease)
+        # The worker's persistent session holds the owner lock, in the two-int
+        # key space (objsubid 2) that a bigint control lock can never equal.
+        assert s["conn"].execute(
+            "SELECT count(*), min(objsubid) FROM pg_locks WHERE locktype='advisory'"
+            " AND granted AND classid=%s::oid AND objid=%s::oid",
+            key,
+        ).fetchone() == (1, 2)
+        assert key[0] == OWNER_LOCK_CLASS
+        # A backend that holds another lease's lock while it holds the slot is
+        # that lease's own backend, and only that lease's.
+        other = Lease("another-owner", lease.fence)
+        holder = _hold_slot(s, "anything", lock=owner_lock_key(s["slot"], other))
         try:
-            s["source"].health(s["identity"], offset, "native-owner")
-            # A different lease owner, no live owner, or a foreign consumer
-            # holding the slot are still refused.
-            for owner in ("someone-else", None):
+            assert holder.locked is True
+            s["source"].health(s["identity"], offset, other)
+            for owner in (lease, Lease(other.owner, other.fence + 1), None):
                 with pytest.raises(
                     ProductionError, match="source_slot_competing_consumer"
                 ):
                     s["source"].health(s["identity"], offset, owner)
-        finally:
-            holder.close()
-        stranger = _hold_slot(s, "pg_recvlogical")
-        try:
-            with pytest.raises(ProductionError, match="source_slot_competing_consumer"):
-                s["source"].health(s["identity"], offset, "native-owner")
             assert not s["reader"].read("tenant-1", grant(s)).hit
         finally:
-            stranger.close()
+            holder.close()
+
+
+def test_production_native_copied_owner_tag_does_not_exempt_a_foreign_consumer():
+    """A REPLICATION role cannot pass as the lease owner by copying its tag."""
+    import psycopg
+    from smplcache.production_postgres import owner_application_name, owner_lock_key
+
+    with native() as s:
+        conn = s["conn"]
+        rival = "smpl_rival_" + uuid.uuid4().hex[:10]
+        conn.execute(f"CREATE ROLE \"{rival}\" LOGIN REPLICATION PASSWORD 'rival'")
+        try:
+            info = psycopg.conninfo.conninfo_to_dict(s["dsn"])
+            info.update(user=rival, password="rival")
+            lease = s["publisher"].lease
+            offset = s["authority"].view()[0]["manifest"]["offset"]
+            assert s["reader"].read("tenant-1", grant(s)).hit
+            # Everything the rival can copy: the tag and the (public) lock key.
+            holder = _hold_slot(
+                s,
+                owner_application_name(lease.owner),
+                dsn=psycopg.conninfo.make_conninfo(**info),
+                lock=owner_lock_key(s["slot"], lease),
+            )
+            try:
+                # The lock is exclusive and the worker's session holds it.
+                assert holder.locked is False
+                with pytest.raises(
+                    ProductionError, match="source_slot_competing_consumer"
+                ):
+                    s["source"].health(s["identity"], offset, lease)
+                result = s["reader"].read("tenant-1", grant(s))
+                assert not result.hit
+                assert result.reason == "source_slot_competing_consumer"
+            finally:
+                holder.close()
+        finally:
+            conn.execute(f'DROP ROLE "{rival}"')
+
+
+def test_production_native_reads_hit_while_the_owner_polls_continuously():
+    """The worker's own peeks hold the slot; they must not refuse its readers."""
+    with native() as s:
+        stop = threading.Event()
+        failures: list = []
+
+        def poller():
+            while not stop.is_set():
+                try:
+                    s["worker"].poll()
+                except Exception as exc:  # reported below, not swallowed
+                    failures.append(repr(exc))
+                    return
+
+        def writer():
+            import psycopg
+
+            with psycopg.connect(s["dsn"], autocommit=True) as conn:
+                n = 1000
+                while not stop.is_set():
+                    conn.execute(
+                        f'INSERT INTO "{s["schema"]}".items VALUES (%s,1,1)', (n,)
+                    )
+                    n += 1
+                    time.sleep(0.02)
+
+        threads = [threading.Thread(target=poller), threading.Thread(target=writer)]
+        for thread in threads:
+            thread.start()
+        reasons: dict = {}
+        try:
+            token = grant(s)
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                result = s["reader"].read("tenant-1", token)
+                reason = "hit" if result.hit else result.reason
+                reasons[reason] = reasons.get(reason, 0) + 1
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+        assert failures == []
+        assert "source_slot_competing_consumer" not in reasons, reasons
+        assert reasons.get("hit", 0) >= 1, reasons
 
 
 def test_production_native_strict_read_uses_one_authority_snapshot():

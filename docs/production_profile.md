@@ -99,7 +99,15 @@ subject, context digest, revocation epoch, expiry and minimum source offset.
 Tokens are not arbitrary JWTs or caller-supplied `ReadContext` objects.
 
 `PostgresSource.authorizer()` additionally checks the current native SELECT
-privileges, source/slot health and catalog on **every read**. Its role-to-context
+privileges, source/slot health and catalog on **every read**. Privileges are
+checked on the relations of the catalog bindings that carry the grant's context.
+An active slot refuses the read unless its backend is the live lease owner's:
+the worker's persistent source session holds an exclusive session advisory lock,
+`pg_advisory_lock(OWNER_LOCK_CLASS, hash(slot, owner, fence))`, and the reader
+requires the slot's `active_pid` to hold it in `pg_locks`. The two-`int4` form
+(`objsubid = 2`) cannot collide with the `bigint` control locks. Session names
+in `pg_stat_activity` are not trusted. A worker that cannot take the lock stops
+with `source_owner_lock_unavailable`. Its role-to-context
 grant map is trusted server configuration. Native privilege revocation, an
 explicit durable policy revocation, foreign context, or expired grant prevents a
 cache hit. A read-your-writes offset beyond the published source offset causes an
@@ -210,8 +218,8 @@ never give clients the worker credential or the token signing key. Keep worker
 and reader packages at the same binary fingerprint.
 
 Applications construct `Reader(authority, identity, tokens, mirror,
-source.authorizer(identity, trusted_role_context_grants, authority))`. Only the
-trusted authenticated login boundary calls `tokens.issue(...)` with the validated
+source.authorizer(identity, trusted_role_context_grants, authority, catalog))`.
+Only the trusted authenticated login boundary calls `tokens.issue(...)` with the validated
 subject, registered context digest, current policy epoch and required minimum
 LSN. On `reader.read(key, grant).hit == False`, execute the original parameterized
 query under that user's origin authorization. The worker does not expose an

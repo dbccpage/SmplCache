@@ -794,43 +794,70 @@ class Authority:
             self.last_committed = doc
             return {"duplicate": False, **receipt}
 
-    def _raw_document(self) -> str | None:
-        """The stored document text, undecoded; ``None`` if there is no row."""
+    def _raw_document(self) -> bytes | None:
+        """The stored document bytes, undecoded; ``None`` if there is no row."""
+        # SQLite stores any value in a TEXT column: a BLOB, or text that is
+        # not UTF-8, cannot be fetched as ``str``. Its driver's decode error
+        # also quotes the stored text, so the bytes are read as a BLOB.
+        column = "document" if self.postgres else "CAST(document AS BLOB)"
         with self._connection(write=False) as conn:
             conn.execute("BEGIN")
             try:
                 row = conn.execute(
-                    f"SELECT document FROM smplcache_control WHERE namespace = {self.marker}",
+                    f"SELECT {column} FROM smplcache_control WHERE namespace = {self.marker}",
                     (self.namespace,),
                 ).fetchone()
             finally:
                 conn.rollback()
-        return None if row is None else row[0]
+        if row is None or row[0] is None:
+            return None
+        raw = row[0]
+        return (
+            raw.encode("utf-8", "surrogateescape") if type(raw) is str else bytes(raw)
+        )
 
     def incident(self) -> dict[str, Any]:
         """Bounded diagnostics without SQL results, credentials or tenant claims.
 
         An uninitialized or corrupt control row is exactly when an operator needs
-        this report, so it yields a redacted bundle (the error code and a SHA-256
-        of the stored bytes, never the document) instead of raising.
+        this report, so it yields a redacted bundle (an error code and a SHA-256
+        of the stored bytes, never the document) instead of raising. The code is
+        a fixed refusal reason or an exception class name. An exception message
+        is never reported: a driver's decode error can quote the stored text.
         """
         try:
             doc, now = self.view()
+            return self._incident_report(doc, now)
         except ProductionError as exc:
             if str(exc) == "authority_is_replica":
                 raise
-            raw = self._raw_document()
-            return {
-                "version": 1,
-                "namespace_digest": digest(self.namespace),
-                "status": "unreadable",
-                "error": str(exc),
-                "document_sha256": (
-                    None if raw is None else hashlib.sha256(raw.encode()).hexdigest()
-                ),
-                "document_bytes": None if raw is None else len(raw.encode()),
-                "limits": asdict(self.limits),
-            }
+            error = str(exc)
+        except Exception as exc:
+            error = type(exc).__name__
+        # Outside the handler, so a failure here (an unreachable authority)
+        # does not carry the first exception and its message as context.
+        raw = self._raw_document()
+        return {
+            "version": 1,
+            "namespace_digest": digest(self.namespace),
+            "status": "unreadable",
+            "error": error,
+            "document_sha256": None if raw is None else hashlib.sha256(raw).hexdigest(),
+            "document_bytes": None if raw is None else len(raw),
+            "limits": asdict(self.limits),
+        }
+
+    def _incident_report(self, doc: dict[str, Any], now: int) -> dict[str, Any]:
+        # ``view`` checks the counters, the status and the manifest. The other
+        # reported fields are checked here so a decodable but malformed document
+        # is an ``unreadable`` bundle, not a crash or a copy of what it holds.
+        require(
+            type(doc["identity"]) is dict
+            and type(doc["reason"]) is str
+            and len(doc["reason"]) <= 256
+            and type(doc["history"]) is list,
+            "invalid_authority_schema",
+        )
         return {
             "version": 1,
             "namespace_digest": digest(self.namespace),

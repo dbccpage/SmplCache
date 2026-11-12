@@ -356,6 +356,8 @@ class ColdRebuildSubstrate:
             "UINTEGER",
             "UBIGINT",
             "UHUGEINT",
+            "BIGNUM",
+            "VARINT",
         }
     )
 
@@ -373,7 +375,8 @@ class ColdRebuildSubstrate:
                 rows = [
                     (row[1], row[2])
                     for row in self.conn.execute(
-                        f"PRAGMA table_info({table})"
+                        # table_xinfo also lists generated columns.
+                        f"PRAGMA table_xinfo({table})"
                     ).fetchall()
                 ]
             else:
@@ -391,6 +394,25 @@ class ColdRebuildSubstrate:
             ) from exc
         return {str(name).lower(): str(type_name or "") for name, type_name in rows}
 
+    def _stored_value_kinds(self, rel: str, stored: str) -> set[str]:
+        """``typeof`` of the column's non-NULL values, over the whole relation.
+
+        Used where the declared type says nothing. A relation that cannot be
+        read verifies nothing, so that is a refusal.
+        """
+        try:
+            rows = self.conn.execute(
+                f'SELECT DISTINCT typeof("{stored}") '
+                f"FROM {_quote_ident(normalize_relation(rel))} "
+                f'WHERE "{stored}" IS NOT NULL'
+            ).fetchall()
+        except Exception as exc:
+            raise SourceTypeRefused(
+                "Column types cannot be verified (unverified_column_type)",
+                reason="unverified_column_type",
+            ) from exc
+        return {str(row[0]).lower() for row in rows}
+
     def _require_exact_declared_type(self, rel: str, column: str) -> None:
         """Refuse a SUM/AVG column whose declared type cannot hold exact sums.
 
@@ -407,27 +429,35 @@ class ColdRebuildSubstrate:
 
         DuckDB is strictly typed, so any other non-exact type (VARCHAR, BLOB,
         BOOLEAN, nested types) is refused by name here rather than left to
-        fail in the engine's binder.
+        fail in the engine's binder. The one exception is the adapter's own
+        placeholder for a column that has only ever held NULL: a VARCHAR
+        column that still holds no value.
 
-        A column that declares no type on a relation the adapter did not seed
-        (a view's expression column such as ``a + 0`` over a REAL column, or
-        an untyped external column) is verified by nothing and is refused.
+        A SQLite column that declares no type on a relation the adapter did
+        not seed (an untyped column, or a view or CREATE TABLE AS expression)
+        stores each value as it was produced, so its values are the only
+        evidence. If any of them, anywhere in the relation, is a float, the
+        column is a float column (``a + 0`` over a REAL column whose floats
+        the shape's predicate happens to exclude). If it holds no value at
+        all, nothing verifies it. Otherwise the strict per-value sum judges
+        the exact values it holds.
         """
         stored = _quote_ident(column)[1:-1]
         declared = self._declared_column_types(rel).get(stored)
         if declared is None:
             return
         declared = declared.strip().upper()
+        seeded = normalize_relation(rel)
         if self.backend != "sqlite":
             if declared in self._DUCKDB_FLOAT_TYPES:
                 is_float = True
             elif declared in self._DUCKDB_EXACT_TYPES or declared.startswith("DECIMAL"):
                 return
-            elif stored in self._table_untyped_null_cols.get(
-                normalize_relation(rel), set()
+            elif (
+                declared == "VARCHAR"
+                and stored in self._table_untyped_null_cols.get(seeded, set())
+                and not self._stored_value_kinds(rel, stored)
             ):
-                # An adapter column that has only ever held NULL is kept as
-                # an untyped placeholder until a value gives it a type.
                 return
             else:
                 raise SourceTypeRefused(
@@ -435,12 +465,15 @@ class ColdRebuildSubstrate:
                     "(invalid_evidence_type)"
                 )
         elif not declared:
-            if normalize_relation(rel) in self._table_columns:
+            if seeded in self._table_columns:
                 return
-            raise SourceTypeRefused(
-                "Column types cannot be verified (unverified_column_type)",
-                reason="unverified_column_type",
-            )
+            kinds = self._stored_value_kinds(rel, stored)
+            if not kinds:
+                raise SourceTypeRefused(
+                    "Column types cannot be verified (unverified_column_type)",
+                    reason="unverified_column_type",
+                )
+            is_float = "real" in kinds
         else:
             is_float = not any(
                 t in declared for t in ("INT", "CHAR", "CLOB", "TEXT", "BLOB")
@@ -450,9 +483,10 @@ class ColdRebuildSubstrate:
 
     def _require_exact_aggregate(self, rel: str, column: str) -> None:
         kinds = self._observed_kinds(rel, column)
-        self._require_exact_declared_type(rel, column)
+        # An observed float wins over every other refusal, on both backends.
         if "float" in kinds:
             raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
+        self._require_exact_declared_type(rel, column)
         if kinds - {"number"}:
             raise SourceTypeRefused(
                 "Non-numeric SUM/AVG evidence is unsupported (invalid_evidence_type)"

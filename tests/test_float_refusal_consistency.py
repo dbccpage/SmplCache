@@ -222,7 +222,7 @@ class _NoPragma:
         self._conn = conn
 
     def execute(self, sql, *args):
-        if sql.lstrip().upper().startswith("PRAGMA TABLE_INFO"):
+        if sql.lstrip().upper().startswith("PRAGMA TABLE_"):
             raise sqlite3.OperationalError("not authorized")
         return self._conn.execute(sql, *args)
 
@@ -637,10 +637,203 @@ def test_sqlite_view_over_an_all_null_real_column_is_refused(expression):
     assert cache.uncacheable_reason == expected
 
 
-def test_sqlite_untyped_external_column_is_unverified():
+_INT_B = ("CREATE TABLE b(id INT, q INT, p INT)", "INSERT INTO b VALUES (1, 2, 3)")
+
+
+@pytest.mark.parametrize(
+    "statements, expected",
+    [
+        (
+            (
+                "CREATE TABLE amounts(id, amount)",
+                "INSERT INTO amounts VALUES (1, 2), (2, 3)",
+            ),
+            (Decimal(5), 2, 2),
+        ),
+        (
+            (
+                "CREATE TABLE amounts(id INTEGER PRIMARY KEY, amount)",
+                "INSERT INTO amounts VALUES (1, 2), (2, 3)",
+            ),
+            (Decimal(5), 2, 2),
+        ),
+        (("CREATE TABLE amounts AS SELECT 1 AS id, 2 AS amount",), (Decimal(2), 1, 1)),
+        (
+            (*_INT_B, "CREATE TABLE amounts AS SELECT id, q * p AS amount FROM b"),
+            (Decimal(6), 1, 1),
+        ),
+        (
+            (
+                *_INT_B,
+                "INSERT INTO b VALUES (2, 4, 5)",
+                "CREATE VIEW amounts AS SELECT id, q * p AS amount FROM b",
+            ),
+            (Decimal(26), 2, 2),
+        ),
+        (
+            (
+                *_INT_B,
+                "INSERT INTO b VALUES (2, NULL, NULL)",
+                "CREATE VIEW amounts AS SELECT id, COALESCE(q, 0) AS amount FROM b",
+            ),
+            (Decimal(2), 2, 2),
+        ),
+        (
+            (
+                "CREATE TABLE b(c INT, a INT)",
+                "INSERT INTO b VALUES (1, 2), (1, 3), (2, 4)",
+                "CREATE VIEW amounts AS SELECT c AS id, SUM(a) AS amount FROM b GROUP BY c",
+            ),
+            (Decimal(9), 2, 2),
+        ),
+    ],
+)
+def test_untyped_external_column_holding_exact_values_is_still_certified(
+    statements, expected
+):
+    sub = _sqlite(*statements)
+    assert sub.query_group_state(SUM) == {(): expected}
+    cache = AggregateCache(SUM)
+    decision, cache, rebuilt = sub.process_or_rebuild(SUM, cache, _amount_event("e1"))
+    assert rebuilt is True and cache.uncacheable_reason is None
+    assert cache.values == {(): expected[0]}
+
+
+def test_join_over_an_untyped_aggregate_side_is_still_certified():
     sub = _sqlite(
-        "CREATE TABLE amounts(id, amount)", "INSERT INTO amounts VALUES (1, 5)"
+        "CREATE TABLE orders(id, customer_id INTEGER, amount)",
+        "CREATE TABLE customers(id INTEGER, tier TEXT)",
+        "INSERT INTO orders VALUES (1, 10, 2), (2, 10, 3)",
+        "INSERT INTO customers VALUES (10, 'gold')",
+    )
+    shape = parse_join_sql(FLOAT_JOIN).shape
+    assert sub.query_group_state(shape) == {"gold": (Decimal(5), 2, 2)}
+
+
+def test_untyped_external_column_holding_a_float_is_float_not_exact():
+    sub = _sqlite(
+        "CREATE TABLE amounts(id, amount)", "INSERT INTO amounts VALUES (1, 2.5)"
+    )
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(SUM)
+    cache = AggregateCache(SUM)
+    decision, cache, rebuilt = sub.process_or_rebuild(SUM, cache, _amount_event("e1"))
+    assert decision.reason == "uncacheable_float_aggregate"
+    assert cache.uncacheable_reason == "float_not_exact"
+
+
+def test_untyped_external_column_with_no_value_is_unverified():
+    sub = _sqlite(
+        "CREATE TABLE amounts(id, amount)", "INSERT INTO amounts VALUES (1, NULL)"
     )
     with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
     assert raised.value.reason == "unverified_column_type"
+
+
+def test_expression_view_float_outside_the_predicate_is_still_refused():
+    # Only NULLs match the predicate, but the column demonstrably holds floats.
+    sub = _sqlite(
+        "CREATE TABLE base(id INT, a REAL)",
+        "INSERT INTO base VALUES (1, NULL), (9, 0.5)",
+        "CREATE VIEW amounts AS SELECT id, a + 0 AS amount FROM base",
+    )
+    shape = parse_sql("SELECT SUM(amount) FROM amounts WHERE id < 5").shape
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(shape)
+
+
+# --- generated columns ----------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["VIRTUAL", "STORED"])
+def test_all_null_real_generated_column_is_refused(kind):
+    sub = _sqlite(
+        "CREATE TABLE amounts(id INT, a INT,"
+        f" amount REAL GENERATED ALWAYS AS (a * 1.0) {kind})",
+        "INSERT INTO amounts(id, a) VALUES (1, NULL)",
+    )
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(SUM)
+
+
+# --- DuckDB precedence, exact types and the NULL placeholder --------------
+
+
+@duckdb_only
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+def test_float_wins_over_text_in_an_adapter_column_on_both_backends(backend):
+    sub = ColdRebuildSubstrate(backend=backend)
+    try:
+        sub.create_and_seed_table(
+            "amounts", [{"id": 1, "amount": 1.5}, {"id": 2, "amount": "x"}]
+        )
+        with pytest.raises(FloatNotExact):
+            sub.query_group_state(SUM)
+        sub.create_and_seed_table("amounts", [{"id": 1, "amount": 1}])
+        for row_id, value in ((2, 1.5), (3, "x")):
+            sub.apply_write_event(
+                WriteEvent("amounts", new={"id": row_id, "amount": value}), pk_col="id"
+            )
+        with pytest.raises(FloatNotExact):
+            sub.query_group_state(SUM)
+    finally:
+        sub.close()
+
+
+@duckdb_only
+@pytest.mark.parametrize("declared", ["BIGNUM", "VARINT"])
+def test_duckdb_bignum_is_an_exact_type(declared):
+    big = 123456789012345678901234567890123456789012345
+    sub = ColdRebuildSubstrate(backend="duckdb")
+    try:
+        sub.conn.execute(f"CREATE TABLE amounts(id INTEGER, amount {declared})")
+        sub.conn.execute(f"INSERT INTO amounts VALUES (1, {big}), (2, 1)")
+        assert sub.query_group_state(SUM) == {(): (Decimal(big + 1), 2, 2)}
+    finally:
+        sub.close()
+
+
+def _duckdb_placeholder():
+    sub = ColdRebuildSubstrate(backend="duckdb")
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": None}])
+    return sub
+
+
+@duckdb_only
+def test_duckdb_null_placeholder_is_exempt_only_while_it_holds_nothing():
+    sub = _duckdb_placeholder()
+    try:
+        assert sub.query_group_state(SUM) == {(): (Decimal(0), 0, 1)}
+        # The adapter giving it a type is unchanged.
+        sub.apply_write_event(
+            WriteEvent("amounts", new={"id": 2, "amount": Decimal("0.5")}), pk_col="id"
+        )
+        assert sub.query_group_state(SUM) == {(): (Decimal("0.5"), 1, 2)}
+    finally:
+        sub.close()
+
+
+@duckdb_only
+@pytest.mark.parametrize(
+    "statements",
+    [
+        ("UPDATE amounts SET amount = '0.00000000001'",),
+        ("UPDATE amounts SET amount = 'abc'",),
+        (
+            "ALTER TABLE amounts ALTER amount TYPE BOOLEAN",
+            "UPDATE amounts SET amount = true",
+        ),
+        ("ALTER TABLE amounts ALTER amount TYPE BOOLEAN",),
+    ],
+)
+def test_duckdb_placeholder_changed_behind_the_adapter_is_refused(statements):
+    sub = _duckdb_placeholder()
+    try:
+        for statement in statements:
+            sub.conn.execute(statement)
+        with pytest.raises(SourceTypeRefused) as raised:
+            sub.query_group_state(SUM)
+        assert raised.value.reason == "invalid_evidence_type"
+    finally:
+        sub.close()

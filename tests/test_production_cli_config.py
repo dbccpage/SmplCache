@@ -118,4 +118,4 @@ def test_check_reports_the_namespaces_blocking_the_pool_cutover(
     assert cli.main(["check", "--config", str(_write(tmp_path))]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["control_origin_cutover_blockers"] == ["old-a", "old-b"]
-    assert out["owner_backend_visible"] is True
+    assert out["dsn_role_sees_all_backend_start"] is True

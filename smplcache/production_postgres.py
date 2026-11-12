@@ -101,9 +101,11 @@ def _context_scopes(catalog: RuntimeCatalog) -> dict[str, frozenset[str]]:
 
 
 BACKEND_START_HIDDEN_WARNING = (
-    "this PostgreSQL role cannot see other roles' backend_start, so strict"
-    " reads refuse with source_owner_backend_unverifiable while the worker"
-    " peeks the slot; GRANT pg_read_all_stats (or pg_monitor) to it"
+    "this PostgreSQL role is neither a superuser nor has pg_read_all_stats,"
+    " so backend_start of the worker's session may be hidden from it (it is"
+    " shown only to the worker's own role and roles that inherit it): strict"
+    " reads may then refuse with source_owner_backend_unverifiable while the"
+    " worker peeks the slot; GRANT pg_read_all_stats (or pg_monitor) to it"
 )
 
 
@@ -1071,12 +1073,15 @@ class PostgresSource:
         return _context_scopes(catalog)
 
     def backend_start_visible(self) -> bool | None:
-        """Whether this role can see another role's ``backend_start``.
+        """Whether this role sees ``backend_start`` of every other role.
 
-        PostgreSQL shows it to a superuser and to a role with the privileges
-        of ``pg_read_all_stats`` (``pg_monitor`` includes it). A catalog
-        question about the current role, so no secret is involved. ``None``
-        when it cannot be answered.
+        True for a superuser and a role with the privileges of
+        ``pg_read_all_stats`` (``pg_monitor`` includes it). PostgreSQL also
+        shows it for sessions of the role's own role and of roles it inherits,
+        so False means "not for every role", not "never": a reader running as
+        the worker's role still sees the worker's session. Conservative, so
+        never True wrongly. A catalog question about the current role, so no
+        secret is involved. ``None`` when it cannot be answered.
         """
         try:
             with self.connection(autocommit=True) as conn:

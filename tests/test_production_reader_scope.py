@@ -701,6 +701,7 @@ class _SlotServer:
     def __init__(self, holder, backends, after_statement=lambda server: None):
         self.holder, self.backends = holder, dict(backends)
         self.after_statement, self.statements = after_statement, []
+        self.lag = "0"  # unconfirmed WAL bytes, as PostgreSQL's numeric text
 
     def source(self):
         from contextlib import contextmanager
@@ -755,7 +756,7 @@ class _SlotServer:
                 answer = "owner" if visible else "hidden"
         slot = ("wal2json", "logical", "db", self.holder is not None, "0/1", "0/1")
         # The last column is the unconfirmed WAL the lag guard bounds.
-        return slot + ("reserved", answer, "0")
+        return slot + ("reserved", answer, self.lag)
 
 
 def _owner_backend(**changes):
@@ -1373,6 +1374,9 @@ def _async_shapes():
         async def __call__(self, subject, context, view):
             return False
 
+    async def generator(subject, context, view):
+        yield False
+
     @functools.wraps(deny3)
     def wrapped(*args, **kwargs):
         return deny3(*args, **kwargs)
@@ -1383,6 +1387,8 @@ def _async_shapes():
         "deny2": deny2,
         "callable_object": AsyncCall(),
         "partial": functools.partial(deny3, "alice"),
+        "async_generator": generator,
+        "partial_of_callable_object": functools.partial(AsyncCall(), "alice"),
         "wraps": wrapped,
     }
 
@@ -1628,7 +1634,10 @@ def test_production_cli_check_reports_backend_start_visibility(
     authority.close = lambda: None
     authority.cutover_blockers = lambda: []
     assert production_cli.main(["check", "--config", "unused"]) == 0
-    assert json.loads(capsys.readouterr().out)["owner_backend_visible"] == printed
+    assert (
+        json.loads(capsys.readouterr().out)["dsn_role_sees_all_backend_start"]
+        == printed
+    )
 
 
 # --- Merge with main: the pool fields of a PostgreSQL document -------------
@@ -1681,6 +1690,7 @@ def test_a_postgres_document_with_pool_fields_is_read(changes):
         lambda d: d.update(origin_ids={"a": True}),
         lambda d: d.update(origin_ids={"a": Decimal("1")}),
         lambda d: d.update(origin_ids={"a": None}),
+        lambda d: d.update(origin_ids={1: 5}),
         lambda d: d.update(extra="SECRET"),
     ],
 )
@@ -1762,3 +1772,72 @@ def test_the_catalog_scope_check_follows_the_postgres_c_profile():
         source.authorizer(identity, grants, None, plain)
     with pytest.raises(ProductionError, match="^authorization_catalog_mismatch$"):
         source.attestation(identity, grants, plain)
+
+
+# --- Review 4: the last gaps ------------------------------------------------
+
+
+@pytest.mark.parametrize("stored", ["small_blob", "oversized_zeroblob"])
+def test_incident_reads_a_without_rowid_control_table(tmp_path, stored):
+    """No rowid, so no incremental BLOB I/O: the chunk path still reports it."""
+    limits = Limits(max_bytes=4096)
+    path = str(tmp_path / "c.db")
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE smplcache_control (namespace TEXT PRIMARY KEY,"
+            " document TEXT NOT NULL) WITHOUT ROWID"
+        )
+    authority = Authority.sqlite(path, "ns", limits=limits)
+    size = 2 if stored == "small_blob" else 3 * _incident_cap(limits)
+    with sqlite3.connect(path) as conn:
+        if stored == "small_blob":
+            conn.execute("INSERT INTO smplcache_control VALUES ('ns', x'0001')")
+        else:
+            conn.execute(
+                "INSERT INTO smplcache_control VALUES ('ns', zeroblob(?))", (size,)
+            )
+    bundle = authority.incident()
+    expected = b"\x00\x01" if stored == "small_blob" else bytes(size)
+    assert bundle["status"] == "unreadable"
+    assert bundle["error"] == (
+        "invalid_state_text" if stored == "small_blob" else "state_bytes_limit"
+    )
+    assert bundle["oversized"] is (stored != "small_blob")
+    assert bundle["document_bytes"] == len(expected)
+    assert bundle["document_sha256"] == hashlib.sha256(expected).hexdigest()
+
+
+def _incident_cap(limits):
+    from smplcache.production import INCIDENT_DOCUMENT_CAP
+
+    return INCIDENT_DOCUMENT_CAP * limits.max_bytes
+
+
+@pytest.mark.parametrize(
+    ("lag", "refused"), [(0, False), (999, False), (1000, False), (1001, True)]
+)
+def test_the_slot_lag_bound_is_inclusive(lag, refused):
+    server = _SlotServer(None, {})
+    server.lag = str(lag)
+    source = server.source()
+    source.max_slot_lag_bytes = 1000
+    if refused:
+        with pytest.raises(ProductionError, match="^source_slot_lag_exceeded$"):
+            source.health(IDENTITY, 5)
+    else:
+        source.health(IDENTITY, 5)
+    source.health(IDENTITY, 5, enforce_lag=False)  # the worker's own peek
+
+
+def test_attestation_enforces_the_slot_lag_bound():
+    """A consumer past the bound withdraws every head grant (PR #58's guard)."""
+    server = _SlotServer(None, {})
+    source = server.source()
+    source.max_slot_lag_bytes = 1000
+    source._scopes = lambda identity, catalog: {}
+    attest = source.attestation(IDENTITY, {}, None)
+    server.lag = "1000"
+    assert attest({"offset": 5}) == {}
+    server.lag = "1001"
+    with pytest.raises(ProductionError, match="^source_slot_lag_exceeded$"):
+        attest({"offset": 5})

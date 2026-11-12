@@ -1426,22 +1426,12 @@ class Authority:
                 # what Python receives (SQLite loads the value for each one).
                 blobopen = getattr(conn, "blobopen", None)
                 if callable(blobopen):
-                    found = conn.execute(f"SELECT rowid {where}", (self.namespace,))
-                    row = found.fetchone()
-                    if row is None:
-                        return None
-                    with blobopen(
-                        "smplcache_control", "document", row[0], readonly=True
-                    ) as blob:
-                        length = len(blob)
-                        if length <= cap:
-                            data = bytes(blob.read())
-                            return hashlib.sha256(data).hexdigest(), len(data), data
-                        hasher = hashlib.sha256()
-                        chunk = min(INCIDENT_HASH_CHUNK, cap)
-                        while piece := blob.read(chunk):
-                            hasher.update(piece)
-                        return hasher.hexdigest(), length, None
+                    try:
+                        return self._blob_document(conn, blobopen, where, cap)
+                    except sqlite3.Error:
+                        # No rowid (a WITHOUT ROWID table made beforehand) or
+                        # no incremental I/O for this value: read by chunks.
+                        pass
                 row = conn.execute(
                     f"SELECT length(CAST(document AS BLOB)) {where}", (self.namespace,)
                 ).fetchone()
@@ -1467,6 +1457,24 @@ class Authority:
                 return hasher.hexdigest(), length, None
             finally:
                 conn.rollback()
+
+    def _blob_document(
+        self, conn: Any, blobopen: Any, where: str, cap: int
+    ) -> tuple[str, int, bytes | None] | None:
+        """``_raw_document`` on SQLite by incremental BLOB I/O."""
+        row = conn.execute(f"SELECT rowid {where}", (self.namespace,)).fetchone()
+        if row is None:
+            return None
+        with blobopen("smplcache_control", "document", row[0], readonly=True) as blob:
+            length = len(blob)
+            if length <= cap:
+                data = bytes(blob.read())
+                return hashlib.sha256(data).hexdigest(), len(data), data
+            hasher = hashlib.sha256()
+            chunk = min(INCIDENT_HASH_CHUNK, cap)
+            while piece := blob.read(chunk):
+                hasher.update(piece)
+            return hasher.hexdigest(), length, None
 
     def incident(self) -> dict[str, Any]:
         """Bounded diagnostics without SQL results, credentials or tenant claims.

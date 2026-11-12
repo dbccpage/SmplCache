@@ -4171,3 +4171,17 @@ def test_production_native_repeated_ambiguous_bootstraps_stay_bounded():
             s["conn"].execute(
                 "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
             )
+
+
+def test_production_native_a_new_lease_keeps_the_origin_binding():
+    """A worker restart re-acquires the lease; the origin binding made at
+    bootstrap survives it, so a replaced control origin is still refused
+    rather than silently rebound to the current identifiers."""
+    with native() as s:
+        authority, lease = s["publisher"].authority, s["publisher"].lease
+        bound = dict(s["authority"].view()[0]["origin_ids"])
+        assert bound
+        authority.release(lease)
+        authority.acquire(s["identity"], "restarted-owner", 300_000)
+        doc = s["authority"].view()[0]
+        assert doc["control_origins"] == "pool-v1" and doc["origin_ids"] == bound

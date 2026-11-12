@@ -212,9 +212,10 @@ def main(argv: list[str] | None = None) -> int:
                         "control_origin_cutover_blockers": (
                             authority.cutover_blockers()
                         ),
-                        # Readers whose role cannot see it refuse strict reads
-                        # while the worker peeks (pg_read_all_stats fixes it).
-                        "owner_backend_visible": _visibility(
+                        # About the role of this DSN (the worker's), not a
+                        # separate reader role: whether it sees backend_start
+                        # of every role (superuser or pg_read_all_stats).
+                        "dsn_role_sees_all_backend_start": _visibility(
                             source.backend_start_visible()
                         ),
                     }

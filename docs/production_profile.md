@@ -238,10 +238,17 @@ that cannot see it refuses the owner's backend with
 `pg_read_all_stats` (or `pg_monitor`). Measured natively, strict reads by a
 reader role without it while the worker polls continuously: 1 of 126 reads
 (0.8%) refused as unverifiable when idle, 7 of 58 (12%) under 50 writes/s;
-with the grant, and for a superuser, none. `production_cli check` reports
-`owner_backend_visible` (`true`, `false` or `unknown`) for its configured
-role, and `PostgresSource.authorizer()` logs one WARNING at setup, never per
-read, when its role cannot see it. Because every claim uses a fresh nonce,
+with the grant, and for a superuser, none. PostgreSQL also shows
+`backend_start` to the worker's own role and to roles that inherit it, so a
+reader running as the worker's role needs no grant. `production_cli check`
+reports `dsn_role_sees_all_backend_start` (`true`, `false` or `unknown`) for
+the role of the DSN `check` runs with, which is the worker's, not a separate
+reader role: `true` means superuser or `pg_read_all_stats`; `false` means
+neither, and a reader of that role may still see the worker's sessions if it
+is the worker's role or inherits it. To check a reader role, run `check` with
+the reader's DSN. `PostgresSource.authorizer()` logs one WARNING at setup,
+never per read, when its role is neither a superuser nor has
+`pg_read_all_stats`, saying that the start time may be hidden from it. Because every claim uses a fresh nonce,
 squatting an earlier claim's key cannot stop a reconnect. A worker that loses
 three draws in a row stops with `source_owner_lock_unavailable`; treat a
 repeated `source_owner_lock_unavailable` as a security event. The authorizer's

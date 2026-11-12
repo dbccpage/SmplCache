@@ -32,12 +32,35 @@ from smplcache.production import (
     Publisher,
     RedisMirror,
     _unique,
+    control_origin_names,
     digest,
     encode,
     postgres_incarnation,
     require,
 )
 from smplcache.production_runtime import RuntimeCatalog, event_units, lsn_text
+
+# How long a bootstrap waits for its slot's claim lock (another bootstrap of
+# the same slot name holds it) before it refuses.
+BOOTSTRAP_SLOT_LOCK_WAIT_MS = 5000
+
+
+def bootstrap_slot_lock_key(slot: str) -> int:
+    """Session advisory key every bootstrap of ``slot`` holds from before it
+    checks for the slot until its cleanup has finished.
+
+    Single-``bigint`` form: the first 8 bytes (big-endian, signed) of
+    ``SHA-256("smplcache.bootstrap.v1.slot-lock:" + slot)``, a domain apart
+    from the control init and pool keys and from any two-``int4`` key.
+    Advisory locks are per database, as a logical slot is.
+    """
+    return int.from_bytes(
+        hashlib.sha256(b"smplcache.bootstrap.v1.slot-lock:" + slot.encode()).digest()[
+            :8
+        ],
+        "big",
+        signed=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -58,6 +81,14 @@ class PeekedBatch(list[tuple[dict[str, Any], int]]):
         self.exhausted = exhausted
 
 
+# One GiB of WAL the worker has not yet confirmed: far above a healthy
+# worker's lag, far below a typical disk, so reads stop trusting an abandoned
+# or stuck consumer long before its slot fills the primary's volume.
+DEFAULT_MAX_SLOT_LAG_BYTES = 1 << 30
+
+_log = logging.getLogger(__name__)
+
+
 def _context_scopes(catalog: RuntimeCatalog) -> dict[str, frozenset[str]]:
     """Context digest -> the relations of the bindings that carry it."""
     scopes: dict[str, frozenset[str]] = {}
@@ -68,8 +99,6 @@ def _context_scopes(catalog: RuntimeCatalog) -> dict[str, frozenset[str]]:
         )
     return scopes
 
-
-LOG = logging.getLogger(__name__)
 
 BACKEND_START_HIDDEN_WARNING = (
     "this PostgreSQL role cannot see other roles' backend_start, so strict"
@@ -111,8 +140,20 @@ class PostgresSource:
         limits: Limits = Limits(),
         connect: Callable[..., Any] | None = None,
         persistent: bool = False,
+        max_slot_lag_bytes: int = DEFAULT_MAX_SLOT_LAG_BYTES,
     ) -> None:
+        """``max_slot_lag_bytes`` bounds how far the slot's consumer may be
+        behind (WAL past ``confirmed_flush_lsn``): past it, reads and head
+        attestation refuse with ``source_slot_lag_exceeded`` (an operator
+        alert). The worker's own peek/recover path is exempt, so it keeps
+        draining and the refusal clears once it has caught up. WAL held back
+        by ``restart_lsn`` alone (a long transaction anywhere) is reported by
+        ``slot_lag`` and never refuses a read."""
         require(bool(re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", slot)), "invalid_slot_name")
+        require(
+            type(max_slot_lag_bytes) is int and max_slot_lag_bytes > 0,
+            "invalid_slot_lag_limit",
+        )
         require(
             bool(relations)
             and all(
@@ -128,10 +169,12 @@ class PostgresSource:
         self.connect, self.dsn, self.slot = connect, dsn, slot
         self.relations, self.limits = frozenset(relations), limits
         self.persistent = persistent
+        self.max_slot_lag_bytes = max_slot_lag_bytes
         self._session: Any = None
         self._lease: Lease | None = None
         self._authority: Authority | None = None
         self._guard = threading.RLock()
+        self._control_origins: list[str] | None = None
         self._visibility_warned = False
 
     @contextmanager
@@ -323,15 +366,191 @@ class PostgresSource:
 
     @contextmanager
     def snapshot(
-        self, identity: Identity
+        self, identity: Identity, *, authority: Authority | None = None
     ) -> Iterator[tuple[dict[str, list[dict[str, Any]]], int]]:
         """Create a NEW persistent slot and read its exact exported snapshot.
 
         The replication connection stays open until the snapshot transaction has
-        finished. A failed bootstrap leaves its slot for explicit recovery/cleanup;
-        this method never drops a possibly used slot or silently reseeds one.
+        finished. ``authority`` is the control authority the caller publishes
+        the bootstrap generation to. If this attempt created the slot and then
+        fails, the slot is dropped (it pins WAL forever otherwise) once its
+        replication connection is closed and it is inactive, but only when
+        the authority proves that this bootstrap did not commit. The
+        exception type alone cannot prove that: a driver error or an
+        ambiguous COMMIT can follow a commit, and the server may still be
+        completing a COMMIT whose reply was lost. So the authority is read
+        under its row lock (``Authority.settled``), which waits for any such
+        transaction to end, and the slot is an orphan unless the document
+        then carries this bootstrap's identity and a manifest at or past the
+        slot's creation LSN.
+
+        Never dropped: a slot this attempt did not provably create (a
+        ``CREATE_REPLICATION_SLOT`` that failed is ownership-unknown even if
+        the slot exists afterwards: another creator may have made it); a
+        slot whose bootstrap committed or may have (``PostCommitError``, a
+        durable manifest of this identity at its LSN, or an authority whose
+        outcome cannot be settled in time); a slot that is no longer the
+        incarnation this attempt created (the drop is one statement that
+        also requires the slot's ``confirmed_flush_lsn`` to equal the
+        consistent point creation returned, so a slot dropped and recreated
+        under the name, or advanced since, is kept); and any slot when no
+        ``authority`` is given, as before this cleanup existed. The one
+        exception is a control row that the authority refuses to read
+        because the source incarnation changed (``_settle_failed_bootstrap``):
+        that generation is unusable whether or not it committed, and its slot
+        is dropped. A slot this attempt created or may have created and
+        kept, or could not drop, is reported as a ``bootstrap_slot_leaked``
+        warning. Only ``Exception`` triggers the cleanup: an interrupt or
+        process exit propagates at once.
+
+        Every bootstrap of this slot name holds its claim lock
+        (``bootstrap_slot_lock_key``) on a session of its own from before it
+        checks for the slot until its cleanup is over, so compliant
+        bootstraps of one slot never interleave. One that cannot get the
+        claim within ``BOOTSTRAP_SLOT_LOCK_WAIT_MS`` refuses with
+        ``bootstrap_slot_lock_timeout`` before touching the slot.
         """
-        from psycopg import ClientCursor, sql
+        created: list[int | None] = []
+        claim = self._claim_slot()
+        try:
+            try:
+                with self._snapshot(identity, created) as opened:
+                    yield opened
+            except PostCommitError:
+                raise
+            except Exception:
+                if created and authority is not None:
+                    self._settle_failed_bootstrap(identity, authority, created[-1])
+                elif created:
+                    self._leaked("no_authority")
+                raise
+        finally:
+            try:
+                claim.close()
+            except Exception:
+                pass
+
+    def _claim_slot(self) -> Any:
+        """A fresh session holding this slot's bootstrap claim lock.
+
+        The lock is polled, not waited for, so a refusal is a named one.
+        Closing the session releases it."""
+        key = bootstrap_slot_lock_key(self.slot)
+        conn: Any = self.connect(self.dsn, connect_timeout=5, autocommit=True)
+        try:
+            deadline = time.monotonic_ns() + BOOTSTRAP_SLOT_LOCK_WAIT_MS * 1_000_000
+            while not conn.execute(
+                "SELECT pg_try_advisory_lock(%s)", (key,)
+            ).fetchone()[0]:
+                require(time.monotonic_ns() < deadline, "bootstrap_slot_lock_timeout")
+                time.sleep(0.02)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _settle_failed_bootstrap(
+        self, identity: Identity, authority: Authority, offset: int | None
+    ) -> None:
+        """Drop the slot this attempt created unless its bootstrap is durable
+        or the outcome cannot be established. Never raises."""
+        if offset is None:
+            # Created, but its reply (and so the consistent point that
+            # identifies this incarnation of the slot) was never read. A
+            # drop could not be bound to it: keep the slot.
+            self._leaked("slot_incarnation_unknown")
+            return
+        try:
+            doc: dict[str, Any] | None = authority.settled()[0]
+        except ProductionError as exc:
+            # The settled row and the live source disagree on the source
+            # incarnation (a restore or promotion; the timeline part
+            # changes at the first checkpoint after a promotion, which
+            # can fall inside a bootstrap). Whether or not this bootstrap
+            # committed, that generation is unusable: every read and
+            # write of the row refuses it the same way, and only a new
+            # bootstrap, which needs this slot name free, recovers. So
+            # the slot is dropped even if its generation is durable.
+            if str(exc) != "source_failover_requires_new_snapshot":
+                self._leaked("bootstrap_outcome_unknown", exc)
+                return
+            doc = None
+        except Exception as exc:
+            self._leaked("bootstrap_outcome_unknown", exc)
+            return
+        if (
+            doc is not None
+            and doc["identity"] == identity.__dict__
+            and doc["manifest"] is not None
+            and doc["manifest"]["offset"] >= offset
+        ):
+            return
+        self._drop_orphan_slot(offset)
+
+    def _slot_exists(self) -> bool:
+        with self.connection(autocommit=True) as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM pg_replication_slots WHERE slot_name=%s",
+                    (self.slot,),
+                ).fetchone()
+                is not None
+            )
+
+    def _leaked(self, reason: str, exc: BaseException | None = None) -> None:
+        # Never the driver's message (it can carry connection details).
+        _log.warning(
+            "bootstrap_slot_leaked slot=%s reason=%s error=%s",
+            self.slot,
+            reason,
+            "none" if exc is None else type(exc).__name__,
+        )
+
+    def _drop_orphan_slot(self, offset: int) -> None:
+        """Drop the slot this attempt created; never masks the original
+        failure. ``offset`` is the consistent point its creation returned,
+        which an unused logical slot keeps as ``confirmed_flush_lsn``: the
+        drop is one statement that requires both that and an inactive slot,
+        so a slot replaced under the same name (or advanced since) is never
+        dropped and is reported instead. Waits briefly for a walsender to
+        release the slot, and reports a slot it could not drop."""
+        lsn = lsn_text(offset)
+        try:
+            for _ in range(50):
+                with self.connection(autocommit=True) as conn:
+                    if (
+                        conn.execute(
+                            "SELECT pg_drop_replication_slot(slot_name)"
+                            " FROM pg_replication_slots WHERE slot_name=%s"
+                            " AND NOT active AND confirmed_flush_lsn = %s::pg_lsn",
+                            (self.slot, lsn),
+                        ).fetchone()
+                        is not None
+                    ):
+                        return
+                    row = conn.execute(
+                        "SELECT active, confirmed_flush_lsn = %s::pg_lsn"
+                        " FROM pg_replication_slots WHERE slot_name=%s",
+                        (lsn, self.slot),
+                    ).fetchone()
+                if row is None:
+                    return
+                if row[1] is not True:
+                    self._leaked("slot_replaced")
+                    return
+                time.sleep(0.1)
+        except Exception as exc:
+            self._leaked("drop_failed", exc)
+            return
+        self._leaked("slot_still_active")
+
+    @contextmanager
+    def _snapshot(
+        self, identity: Identity, made: list[int | None]
+    ) -> Iterator[tuple[dict[str, list[dict[str, Any]]], int]]:
+        """``made`` receives ``None`` as soon as this attempt has created the
+        slot, then the slot's creation LSN once it is known."""
+        from psycopg import ClientCursor, OperationalError, sql
 
         with self.connection(
             autocommit=True, replication="database", cursor_factory=ClientCursor
@@ -346,18 +565,39 @@ class PostgresSource:
                 str(system[0]) == identity.incarnation.split(":")[0],
                 "source_incarnation_changed",
             )
-            created = replication.execute(
-                sql.SQL(
-                    "CREATE_REPLICATION_SLOT {} LOGICAL wal2json (SNAPSHOT 'export')"
-                ).format(sql.Identifier(self.slot))
-            ).fetchone()
-            offset = parse_postgres_lsn(created[1])
-            require(offset is not None and created[2], "exported_snapshot_required")
+            existed = self._slot_exists()
+            try:
+                creation = replication.execute(
+                    sql.SQL(
+                        "CREATE_REPLICATION_SLOT {} LOGICAL wal2json (SNAPSHOT 'export')"
+                    ).format(sql.Identifier(self.slot))
+                )
+            except OperationalError:
+                # The connection can fail after the server created the slot,
+                # but a slot that was not there before and is there now does
+                # not prove that: another creator (one that does not take
+                # the claim lock) may have made it, and this command's
+                # duplicate-object reply may be what was lost. A slot
+                # carries no creator identity, so ownership is unknown and
+                # the slot is never dropped here; it is reported.
+                try:
+                    if not existed and self._slot_exists():
+                        self._leaked("slot_creation_unknown")
+                except Exception as exc:
+                    self._leaked("slot_creation_unknown", exc)
+                raise
+            # The command succeeded, so the slot exists and is this attempt's,
+            # whatever happens while its reply is read.
+            made.append(None)
+            slot_row = creation.fetchone()
+            offset = parse_postgres_lsn(slot_row[1])
+            require(offset is not None and slot_row[2], "exported_snapshot_required")
+            made.append(offset)
             with self.connection() as conn:
                 conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 conn.execute(
                     sql.SQL("SET TRANSACTION SNAPSHOT {}").format(
-                        sql.Literal(created[2])
+                        sql.Literal(slot_row[2])
                     )
                 )
                 metadata = self._catalog(conn)
@@ -462,16 +702,53 @@ class PostgresSource:
             {"pid": pid, "started_us": started_us, "role": role, "nonce": nonce},
         )
 
+    _SLOT_SQL = (
+        "SELECT plugin, slot_type, database, active, restart_lsn::text,"
+        " confirmed_flush_lsn::text, wal_status,"
+        " pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::text,"
+        " pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::text"
+        " FROM pg_replication_slots WHERE slot_name=%s"
+    )
+
+    # The slot, whether its active backend is the recorded owner's, and its
+    # unconfirmed WAL, in one statement: the backend is judged against the
+    # same ``active_pid`` this row reports, so the slot cannot change hands
+    # between two reads, and a read pays one round trip for all of it.
+    _HEALTH_SQL = (
+        "SELECT s.plugin, s.slot_type, s.database, s.active, s.restart_lsn::text,"
+        " s.confirmed_flush_lsn::text, s.wal_status,"
+        # 'owner': the recorded backend; 'hidden': the recorded pid, role and
+        # lock, but this role may not see its start time. pg_locks is
+        # scanned only while the slot is active.
+        " CASE WHEN s.active THEN (SELECT CASE WHEN a.backend_start IS NULL"
+        " THEN 'hidden' ELSE 'owner' END"
+        " FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid"
+        " WHERE l.pid = s.active_pid AND l.pid = %s AND a.usesysid = %s::oid"
+        " AND (a.backend_start IS NULL OR"
+        " (extract(epoch FROM a.backend_start) * 1000000)::bigint = %s)"
+        " AND l.locktype = 'advisory' AND l.granted AND l.mode = 'ExclusiveLock'"
+        " AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+        " AND l.classid = %s::oid AND l.objid = %s::oid AND l.objsubid = 2"
+        " LIMIT 1) END,"
+        " pg_wal_lsn_diff(pg_current_wal_lsn(), s.confirmed_flush_lsn)::text"
+        " FROM pg_replication_slots s WHERE s.slot_name = %s"
+    )
+
     def health(
         self,
         identity: Identity,
         durable_offset: int,
         holder: Mapping[str, Any] | None = None,
+        *,
+        enforce_lag: bool = True,
     ) -> None:
-        """``holder`` is the live lease's recorded source backend, if any.
+        """Refuse unless the slot can serve ``durable_offset`` without a gap,
+        no foreign consumer holds it, and its consumer is at most
+        ``max_slot_lag_bytes`` behind.
 
-        An active slot is refused unless its backend is that one: the same
-        pid, the same role, the same start time, and holding the lock of the
+        ``holder`` is the live lease's recorded source backend, if any. An
+        active slot is refused unless its backend is that one: the same pid,
+        the same role, the same start time, and holding the lock of the
         recorded nonce. The start time separates it from a later backend that
         reuses the pid. PostgreSQL hides ``backend_start`` of other roles'
         sessions from a role without ``pg_read_all_stats``: a reader that
@@ -484,30 +761,19 @@ class PostgresSource:
         and any role can take it once the owner's session is gone. The
         recorded pid, role and start time are what another backend cannot
         copy.
+
+        The lag bound is on WAL past ``confirmed_flush_lsn``: how stale the
+        consumer is. WAL retained behind ``restart_lsn`` is not staleness (a
+        long-running transaction anywhere holds it back while the worker is
+        fully caught up); ``slot_lag`` reports it and nothing refuses on it.
+        ``enforce_lag=False`` skips only that bound. The worker's own peek
+        and recovery use it: refusing to consume could never shrink the lag.
         """
         self.assert_identity(identity)
         with self.connection(autocommit=True) as conn:
-            # One statement: the slot's current backend is judged against the
-            # same ``active_pid`` this row reports, so the slot cannot change
-            # hands between two reads.
             key = owner_lock_key(self.slot, holder["nonce"]) if holder else (None, None)
             row = conn.execute(
-                "SELECT s.plugin, s.slot_type, s.database, s.active, s.restart_lsn::text,"
-                " s.confirmed_flush_lsn::text, s.wal_status,"
-                # 'owner': the recorded backend; 'hidden': the recorded pid,
-                # role and lock, but this role may not see its start time.
-                # pg_locks is scanned only while the slot is active.
-                " CASE WHEN s.active THEN (SELECT CASE WHEN a.backend_start IS NULL"
-                " THEN 'hidden' ELSE 'owner' END"
-                " FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid"
-                " WHERE l.pid = s.active_pid AND l.pid = %s AND a.usesysid = %s::oid"
-                " AND (a.backend_start IS NULL OR"
-                " (extract(epoch FROM a.backend_start) * 1000000)::bigint = %s)"
-                " AND l.locktype = 'advisory' AND l.granted AND l.mode = 'ExclusiveLock'"
-                " AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())"
-                " AND l.classid = %s::oid AND l.objid = %s::oid AND l.objsubid = 2"
-                " LIMIT 1) END"
-                " FROM pg_replication_slots s WHERE s.slot_name = %s",
+                self._HEALTH_SQL,
                 (
                     holder["pid"] if holder else None,
                     holder["role"] if holder else None,
@@ -542,18 +808,85 @@ class PostgresSource:
                 and confirmed <= durable_offset,
                 "source_offset_gap",
             )
+            # Unconfirmed WAL is current - confirmed_flush_lsn (numeric,
+            # exact: no float).
+            require(
+                not enforce_lag
+                or (row[8] is not None and Decimal(row[8]) <= self.max_slot_lag_bytes),
+                "source_slot_lag_exceeded",
+            )
+
+    def slot_lag(self) -> dict[str, int | None]:
+        """Diagnostics only, never a refusal: ``unconfirmed_bytes`` is WAL
+        the consumer has not confirmed (what ``max_slot_lag_bytes`` bounds
+        for reads); ``retained_bytes`` is WAL the slot keeps on disk behind
+        ``restart_lsn``, which also grows under a long-running transaction.
+        Both are ``None`` when the slot does not exist."""
+        with self.connection(autocommit=True) as conn:
+            row = conn.execute(self._SLOT_SQL, (self.slot,)).fetchone()
+        return {
+            "unconfirmed_bytes": None if row is None or row[7] is None else int(row[7]),
+            "retained_bytes": None if row is None or row[8] is None else int(row[8]),
+        }
 
     def peek(
-        self, identity: Identity, durable_offset: int
+        self,
+        identity: Identity,
+        durable_offset: int,
+        *,
+        origins: Mapping[str, int] | None,
     ) -> tuple[dict[str, Any], int] | IdleBoundary:
         """The next committed transaction after the slot, or the idle frontier."""
-        batch = self.peek_many(identity, durable_offset, 1)
+        batch = self.peek_many(identity, durable_offset, 1, origins=origins)
         return batch if isinstance(batch, IdleBoundary) else batch[0]
 
+    def _origin_names(self, conn: Any) -> list[str]:
+        if self._control_origins is None:
+            self._control_origins = control_origin_names(
+                conn.execute(
+                    "SELECT oid::text FROM pg_database"
+                    " WHERE datname=current_database()"
+                ).fetchone()[0]
+            )
+        return self._control_origins
+
+    def _current_origin_ids(self, conn: Any) -> dict[str, int]:
+        return {
+            str(name): int(ident)
+            for name, ident in conn.execute(
+                "SELECT roname, roident FROM pg_replication_origin"
+                " WHERE roname = ANY(%s)",
+                (self._origin_names(conn),),
+            ).fetchall()
+        }
+
+    def control_origin_ids(self) -> dict[str, int]:
+        """This database's control origins that exist now, by name."""
+        with self.connection(autocommit=True) as conn:
+            return self._current_origin_ids(conn)
+
     def peek_many(
-        self, identity: Identity, durable_offset: int, max_transactions: int
+        self,
+        identity: Identity,
+        durable_offset: int,
+        max_transactions: int,
+        *,
+        origins: Mapping[str, int] | None,
     ) -> PeekedBatch | IdleBoundary:
         """Up to ``max_transactions`` consecutive committed transactions.
+
+        ``origins`` is the namespace's origin binding (``origin_ids`` of its
+        control document): the numeric identifier of each control origin
+        when its slot was bootstrapped. The decode filters exactly those
+        identifiers, and refuses with ``control_origin_replaced`` unless the
+        control origins that exist now are exactly those names with exactly
+        those identifiers. A dropped and recreated origin can get another
+        identifier, and an identifier freed by a drop can be reused by an
+        unrelated origin; filtering by the current name alone would then
+        decode undecoded control writes under the old identifier as source
+        transactions, and filtering old identifiers could drop real source
+        changes. So the namespace stays refused until a new snapshot binds
+        again.
 
         wal2json format-version 1 emits one row per transaction, so the native
         ``upto_nchanges`` count is a transaction count. The rows are cut on the
@@ -568,15 +901,21 @@ class PostgresSource:
             type(max_transactions) is int and 1 <= max_transactions <= 1024,
             "invalid_coalesce_limit",
         )
-        self.health(identity, durable_offset)
+        self.health(identity, durable_offset, enforce_lag=False)
         with self.connection(autocommit=True) as conn:
             frontier = conn.execute(
                 "SELECT pg_current_wal_flush_lsn()::text"
             ).fetchone()[0]
-            origin = conn.execute(
-                "SELECT roident::text FROM pg_replication_origin WHERE roname='smplcache_control_v1_' || (SELECT oid::text FROM pg_database WHERE datname=current_database())"
-            ).fetchone()
-            require(origin is not None, "control_origin_required")
+            if origins is None:
+                raise ProductionError("control_origin_unbound")
+            # Exactly this database's control origins (pool and pre-pool),
+            # by the identifiers bound at bootstrap. Nothing is peeked unless
+            # they are all still there, unchanged, with no other one added.
+            require(
+                self._current_origin_ids(conn) == dict(origins),
+                "control_origin_replaced",
+            )
+            origin = ",".join(str(ident) for ident in sorted(origins.values()))
             frontier_lsn = parse_postgres_lsn(frontier)
             if frontier_lsn is None:
                 raise ProductionError("native_idle_lsn_required")
@@ -588,10 +927,17 @@ class PostgresSource:
             upto = frontier_lsn
             if max_transactions > 1:
                 upto = min(frontier_lsn, durable_offset + self.limits.max_bytes)
-            rows = self._peek_rows(conn, upto, max_transactions, origin[0])
+            rows = self._peek_rows(conn, upto, max_transactions, origin)
             if not rows and upto < frontier_lsn:
                 upto = frontier_lsn
-                rows = self._peek_rows(conn, upto, 1, origin[0])
+                rows = self._peek_rows(conn, upto, 1, origin)
+            # Checked again once decoded (a peek consumes nothing): a
+            # replacement between the check above and the decode, whose WAL
+            # the decode may already include, refuses the rows it produced.
+            require(
+                self._current_origin_ids(conn) == dict(origins),
+                "control_origin_replaced",
+            )
             if not rows:
                 return IdleBoundary(frontier_lsn)
             batch: list[tuple[dict[str, Any], int]] = []
@@ -741,7 +1087,7 @@ class PostgresSource:
         # Once per source, at setup: never a per-read cost.
         if not self._visibility_warned and self.backend_start_visible() is False:
             self._visibility_warned = True
-            LOG.warning(BACKEND_START_HIDDEN_WARNING)
+            _log.warning(BACKEND_START_HIDDEN_WARNING)
 
     def authorizer(
         self,
@@ -864,6 +1210,7 @@ TRANSIENT_POLL_REASONS = frozenset(
         "heartbeat_generation_changed",
         "generation_conflict",
         "stale_or_expired_owner",
+        "control_origin_cutover_incomplete",
     }
 )
 
@@ -900,7 +1247,15 @@ class PostgresWorker:
         # Read before the slot is created: every commit before this instant
         # is inside the exported snapshot, so it is a sound freshness mark.
         _, observed_at = p.authority.view()
-        with self.source.snapshot(p.identity) as (tables, offset):
+        # Also before the slot exists: the control origins its WAL can carry.
+        # The bootstrap publication binds the identifiers it reads; if they
+        # are not these, an origin was replaced while the slot was new, and
+        # control writes under the old identifier may be in its WAL.
+        before = self.source.control_origin_ids()
+        with self.source.snapshot(p.identity, authority=p.authority) as (
+            tables,
+            offset,
+        ):
             # The exported SQL snapshot is still open during construction. Its
             # relation data and boundary enter the same durable generation.
             receipt = self.catalog.bootstrap(
@@ -910,13 +1265,16 @@ class PostgresWorker:
                 lambda _: None,
                 observed_at=observed_at,
             )
+        if p.authority.view()[0].get("origin_ids") != before:
+            self._block("control_origin_replaced")
+            raise ProductionError("control_origin_replaced")
         self.source.acknowledge(p.authority, p.identity, offset)
         return receipt
 
     def recover(self) -> dict[str, Any]:
         p = self.publisher
         manifest = p.recover()
-        self.source.health(p.identity, manifest["offset"])
+        self.source.health(p.identity, manifest["offset"], enforce_lag=False)
         self.source.acknowledge(p.authority, p.identity, manifest["offset"])
         return manifest
 
@@ -924,9 +1282,17 @@ class PostgresWorker:
         p = self.publisher
         doc, observed_at = p.authority.view()
         require(doc["manifest"] is not None, "aligned_snapshot_required")
+        if doc.get("origin_ids") is None:
+            # A namespace an older release bootstrapped: it used only the
+            # pre-pool origin, so the pool is new and nothing in the slot
+            # can carry a pool origin's earlier identifier. Bind once.
+            p.authority.bind_control_origins(p.lease)
+            doc, observed_at = p.authority.view()
         previous = doc["manifest"]["offset"]
         try:
-            batch = self.source.peek_many(p.identity, previous, self.max_coalesce)
+            batch = self.source.peek_many(
+                p.identity, previous, self.max_coalesce, origins=doc["origin_ids"]
+            )
             if isinstance(batch, IdleBoundary):
                 # Batch idle metadata writes so the worker does not continuously
                 # chase its own control WAL. Every acknowledged frontier was

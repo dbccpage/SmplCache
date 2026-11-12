@@ -754,7 +754,8 @@ class _SlotServer:
             ):
                 answer = "owner" if visible else "hidden"
         slot = ("wal2json", "logical", "db", self.holder is not None, "0/1", "0/1")
-        return slot + ("reserved", answer)
+        # The last column is the unconfirmed WAL the lag guard bounds.
+        return slot + ("reserved", answer, "0")
 
 
 def _owner_backend(**changes):
@@ -828,7 +829,7 @@ def test_health_judges_the_slot_holder_in_one_statement():
 def test_health_does_not_accept_any_other_answer(answer):
     server = _SlotServer(41, {})
     server.answer = lambda sql, params: (
-        ("wal2json", "logical", "db", True, "0/1", "0/1", "reserved", answer)
+        ("wal2json", "logical", "db", True, "0/1", "0/1", "reserved", answer, "0")
         if "pg_replication_slots" in sql
         else ("db",)
     )
@@ -1625,5 +1626,95 @@ def test_production_cli_check_reports_backend_start_visibility(
         lambda config: (source, None, IDENTITY, authority, mirror),
     )
     authority.close = lambda: None
+    authority.cutover_blockers = lambda: []
     assert production_cli.main(["check", "--config", "unused"]) == 0
     assert json.loads(capsys.readouterr().out)["owner_backend_visible"] == printed
+
+
+# --- Merge with main: the pool fields of a PostgreSQL document -------------
+
+
+def _parse(doc, *, postgres):
+    from smplcache.production import encode
+
+    return Authority._parse_document(
+        SimpleNamespace(postgres=postgres, limits=Limits()), encode(doc)
+    )
+
+
+def _pool_document(**changes):
+    from smplcache.production import decode
+
+    doc = decode(_document())
+    doc.update(control_origins="pool-v1", origin_ids=None)
+    doc.update(changes)
+    return doc
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"origin_ids": {"smplcache_pool_0": 1, "smplcache_pool_1": 7}},
+        {"holder": HOLDER},
+        {"origin_ids": {"smplcache_pool_0": 1}, "holder": HOLDER},
+    ],
+)
+def test_a_postgres_document_with_pool_fields_is_read(changes):
+    doc = _pool_document(**changes)
+    assert _parse(doc, postgres=True) == doc
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: d.pop("control_origins"),
+        lambda d: d.pop("origin_ids"),
+        lambda d: d.update(control_origins="pool-v2"),
+        lambda d: d.update(control_origins=None),
+        lambda d: d.update(control_origins=1),
+        lambda d: d.update(origin_ids=[]),
+        lambda d: d.update(origin_ids="SECRET"),
+        lambda d: d.update(origin_ids={"a": 0}),
+        lambda d: d.update(origin_ids={"a": -1}),
+        lambda d: d.update(origin_ids={"a": "1"}),
+        lambda d: d.update(origin_ids={"a": True}),
+        lambda d: d.update(origin_ids={"a": Decimal("1")}),
+        lambda d: d.update(origin_ids={"a": None}),
+        lambda d: d.update(extra="SECRET"),
+    ],
+)
+def test_malformed_pool_fields_are_refused(mutate):
+    from smplcache.production import ControlDocumentError
+
+    doc = _pool_document()
+    mutate(doc)
+    with pytest.raises(ControlDocumentError, match="^invalid_authority_schema$"):
+        _parse(doc, postgres=True)
+
+
+def test_pool_fields_are_postgres_only():
+    from smplcache.production import ControlDocumentError
+
+    with pytest.raises(ControlDocumentError, match="^invalid_authority_schema$"):
+        _parse(_pool_document(), postgres=False)
+    legacy = {
+        k: v
+        for k, v in _pool_document().items()
+        if k not in ("control_origins", "origin_ids")
+    }
+    # An older release's document, without pool fields, reads on both.
+    assert _parse(legacy, postgres=True) == legacy
+    assert _parse(legacy, postgres=False) == legacy
+
+
+def test_pool_documents_survive_the_identity_manifest_and_receipt_fuzz(tmp_path):
+    """The same field-by-field fuzz, with pool fields present (PostgreSQL)."""
+    from smplcache.production import ControlDocumentError
+
+    doc = _published_document(tmp_path)
+    doc.update(control_origins="pool-v1", origin_ids={"smplcache_pool_0": 3})
+    assert _parse(doc, postgres=True) == doc
+    for name, mutated in _mutations(doc):
+        with pytest.raises(ControlDocumentError):
+            _parse(mutated, postgres=True)

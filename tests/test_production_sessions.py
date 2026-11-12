@@ -542,3 +542,293 @@ def test_publisher_block_survives_redis_failure(tmp_path):
     s.publisher.mirror.client.delete = down
     s.publisher.block("source_schema_changed")
     assert s.authority.view()[0]["status"] == "blocked"
+
+
+def test_advisory_lock_key_is_stable_int64_and_covers_exactly_the_pool_origin():
+    from smplcache.production import (
+        CONTROL_ORIGIN_POOL,
+        advisory_lock_key,
+        control_origin_index,
+        control_origin_name,
+    )
+
+    names = [f"ns-{i}" for i in range(200)]
+    keys = {advisory_lock_key(name) for name in names}
+    # One key per pool origin, however many namespaces there are: the number
+    # of origins (and of PostgreSQL replication-origin states) is bounded.
+    assert len(keys) == CONTROL_ORIGIN_POOL == 4
+    assert {control_origin_index(name) for name in names} == set(range(4))
+    assert len({control_origin_name(5, name) for name in names}) == 4
+    assert all(-(2**63) <= k < 2**63 for k in keys)
+    assert 734981206 not in keys
+    for a in names[:40]:
+        for b in names[:40]:
+            # Same lock exactly when the same origin: an origin admits one
+            # session, and nothing else needs to wait.
+            assert (advisory_lock_key(a) == advisory_lock_key(b)) == (
+                control_origin_name(5, a) == control_origin_name(5, b)
+            )
+    # Frozen values: these are a cross-process, cross-release protocol.
+    assert control_origin_name(16384, "ns") == "smplcache_control_v1_16384_p%d" % (
+        control_origin_index("ns")
+    )
+    assert [advisory_lock_key(n) for n in ("ns-0", "ns-1", "ns-2")] == [
+        -4650704917393049701,
+        -4650704917393049701,
+        -477553948584428026,
+    ]
+
+
+def test_origin_session_reset_failure_discards_the_connection():
+    from smplcache.production import advisory_lock_key
+
+    log: list[str] = []
+
+    class Conn:
+        closed = False
+
+        def __init__(self):
+            self.last = None
+
+        def execute(self, sql, params=()):
+            log.append(sql)
+            self.last, self.params = sql, params
+            if "session_reset" in sql and armed:
+                raise RuntimeError("reset failed")
+            return self
+
+        def fetchone(self):
+            if "oid::text" in (self.last or ""):
+                return ("16384",)
+            if "array_agg(roname)" in (self.last or ""):
+                return (list(self.params[0]),)
+            return (1,)
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    conns = []
+    armed = []
+
+    def connect():
+        conns.append(Conn())
+        return conns[-1]
+
+    authority = Authority(connect, "ns", postgres=True, persistent=True)
+    armed.append(True)
+    with pytest.raises(RuntimeError, match="reset failed"):
+        with authority._connection(True):
+            pass
+    assert conns[-1].closed and authority._session is None
+    assert any("pg_advisory_lock" in q for q in log)
+    assert advisory_lock_key("ns") != 734981206
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "1"])
+def test_slot_lag_limit_must_be_a_positive_int(bad):
+    with pytest.raises(ProductionError, match="invalid_slot_lag_limit"):
+        PostgresSource("dsn", "slot", {"public.items"}, max_slot_lag_bytes=bad)
+
+
+def test_control_origin_names_are_the_exact_pool_and_the_pre_pool_origin():
+    from smplcache.production import control_origin_name, control_origin_names
+
+    names = control_origin_names(16384)
+    assert names == [
+        "smplcache_control_v1_16384_p0",
+        "smplcache_control_v1_16384_p1",
+        "smplcache_control_v1_16384_p2",
+        "smplcache_control_v1_16384_p3",
+        "smplcache_control_v1_16384",
+    ]
+    assert {control_origin_name(16384, f"ns-{i}") for i in range(50)} == set(names[:4])
+    # A database whose OID merely starts with the same digits shares none.
+    assert not set(names) & set(control_origin_names(163847))
+
+
+def test_control_writes_resolve_the_origin_and_lock_key_once():
+    queries: list[str] = []
+
+    class Conn:
+        def __init__(self):
+            self.last = ""
+
+        def execute(self, sql, params=()):
+            queries.append(sql)
+            self.last, self.params = sql, params
+            return self
+
+        def fetchone(self):
+            if "array_agg(roname)" in self.last:
+                return (list(self.params[0]),)
+            return ("16384",) if "oid::text" in self.last else (1,)
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    authority = Authority(Conn, "ns", postgres=True, persistent=True)
+    for _ in range(5):
+        with authority._connection(True):
+            pass
+    assert sum("pg_database" in q for q in queries) == 1
+    # Start-up takes no lock when the table and the pool exist: one per write.
+    assert sum("advisory_lock" in q for q in queries) == 5
+
+
+class _ControlCatalog:
+    """A scripted PostgreSQL: a control table flag, origins, advisory locks."""
+
+    def __init__(self, table=True, origins=(), held=()):
+        self.table, self.origins, self.held = table, set(origins), set(held)
+        self.mine: set[int] = set()
+        self.log: list[tuple[str, tuple]] = []
+        self.result: tuple = (1,)
+        self.closed = False
+
+    def execute(self, sql, params=()):
+        self.log.append((sql, tuple(params)))
+        self.result = (1,)
+        if "oid::text" in sql:
+            self.result = ("16384",)
+        elif "to_regclass" in sql:
+            self.result = (self.table,)
+        elif "CREATE TABLE" in sql:
+            assert self.mine, "table created without the init lock"
+            self.table = True
+        elif "array_agg(roname)" in sql:
+            self.result = (sorted(self.origins & set(params[0])) or None,)
+        elif "FROM pg_replication_origin WHERE roname=" in sql:
+            self.result = (1,) if params[0] in self.origins else None
+        elif "pg_replication_origin_create" in sql:
+            assert len(self.mine) == 1, "origin created without exactly its lock"
+            assert params[0] not in self.origins
+            self.origins.add(params[0])
+        elif "pg_try_advisory_lock" in sql:
+            free = params[0] not in self.held
+            if free:
+                assert not self.mine, "two advisory locks held at once"
+                self.mine.add(params[0])
+            self.result = (free,)
+        elif "pg_advisory_unlock" in sql:
+            self.mine.remove(params[0])
+        elif "pg_advisory_lock" in sql:
+            raise AssertionError("blocking advisory lock at start")
+        return self
+
+    def fetchone(self):
+        return self.result
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def _control_pool():
+    from smplcache.production import control_origin_names
+
+    return control_origin_names(16384)[:4]
+
+
+def test_start_takes_no_lock_when_the_table_and_the_pool_exist():
+    """SUC-2: a held pool lock (every lock, here) cannot delay a start that
+    has nothing to create."""
+    from smplcache.production import CONTROL_INIT_LOCK_KEY, _origin_lock_key
+
+    keys = {CONTROL_INIT_LOCK_KEY, *(_origin_lock_key(i) for i in range(4))}
+    catalog = _ControlCatalog(origins=_control_pool(), held=keys)
+    Authority(lambda: catalog, "ns", postgres=True)
+    assert not any("advisory" in sql for sql, _ in catalog.log)
+
+
+def test_start_creates_only_what_is_missing_each_under_its_own_lock():
+    from smplcache.production import CONTROL_INIT_LOCK_KEY, _origin_lock_key
+
+    pool = _control_pool()
+    # Pool lock 1 is held elsewhere, and origin 1 exists: it is never asked for.
+    catalog = _ControlCatalog(
+        table=False, origins={pool[1]}, held={_origin_lock_key(1)}
+    )
+    Authority(lambda: catalog, "ns", postgres=True)
+    assert catalog.table and catalog.origins == set(pool) and not catalog.mine
+    locked = [p[0] for sql, p in catalog.log if "pg_try_advisory_lock" in sql]
+    assert locked == [CONTROL_INIT_LOCK_KEY, *(_origin_lock_key(i) for i in (0, 2, 3))]
+
+
+@pytest.mark.parametrize(
+    "table, missing, reason",
+    [
+        (False, None, "control_init_lock_timeout"),
+        (True, 2, "control_origin_lock_timeout"),
+    ],
+)
+@pytest.mark.parametrize("persistent", [False, True])
+def test_start_names_the_lock_it_could_not_get(
+    monkeypatch, persistent, table, missing, reason
+):
+    import smplcache.production as production
+
+    monkeypatch.setattr(production, "CONTROL_LOCK_WAIT_MS", 50)
+    pool = _control_pool()
+    held = (
+        production.CONTROL_INIT_LOCK_KEY
+        if missing is None
+        else production._origin_lock_key(missing)
+    )
+    catalog = _ControlCatalog(
+        table=table, origins=set(pool) - {pool[missing or 0]}, held={held}
+    )
+    with pytest.raises(ProductionError, match=f"^{reason}$"):
+        Authority(lambda: catalog, "ns", postgres=True, persistent=persistent)
+    # No lock is left held and no session is left open behind the refusal.
+    assert not catalog.mine and catalog.closed
+    assert (catalog.table, len(catalog.origins)) == (table, 3)
+
+
+def test_a_missing_origin_another_session_creates_meanwhile_needs_no_lock():
+    """The pool lock's holder is a writer, which creates its origin first: a
+    start waiting for that lock stops waiting once the origin is there."""
+    from smplcache.production import _origin_lock_key, ensure_control_origins
+
+    pool = _control_pool()
+    catalog = _ControlCatalog(origins=set(pool) - {pool[3]}, held={_origin_lock_key(3)})
+    polls = []
+    execute = catalog.execute
+
+    def racing(sql, params=()):
+        if "pg_try_advisory_lock" in sql:
+            polls.append(sql)
+            if len(polls) == 2:
+                catalog.origins.add(pool[3])
+        return execute(sql, params)
+
+    catalog.execute = racing
+    ensure_control_origins(catalog, pool, 5000)
+    assert len(polls) == 2 and catalog.origins == set(pool) and not catalog.mine
+
+
+def test_bootstrap_slot_claim_key_is_its_own_key_space():
+    from smplcache.production import CONTROL_INIT_LOCK_KEY, _origin_lock_key
+    from smplcache.production_postgres import bootstrap_slot_lock_key
+
+    keys = {bootstrap_slot_lock_key(f"slot_{i}") for i in range(64)}
+    assert len(keys) == 64
+    assert not keys & {CONTROL_INIT_LOCK_KEY, *(_origin_lock_key(i) for i in range(4))}
+    assert all(-(2**63) <= k < 2**63 for k in keys)
+    assert bootstrap_slot_lock_key("slot_0") == bootstrap_slot_lock_key("slot_0")

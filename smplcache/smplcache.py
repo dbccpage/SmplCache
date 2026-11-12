@@ -105,6 +105,11 @@ class FloatKey:
 
     value: float
 
+    def canonical_value(self) -> float:
+        """The one spelling of this key: ``-0.0`` equals ``0.0`` and hashes
+        alike, so wire forms write zero unsigned (a choice, not arithmetic)."""
+        return 0.0 if self.value == 0 else self.value
+
 
 def _to_decimal(val: Any) -> Decimal:
     if isinstance(val, bool):
@@ -1369,17 +1374,26 @@ def certify_event(shape: QueryShape, event: WriteEvent) -> Decision:
     return Decision.repair("delete", cert)
 
 
+def _keeps_refused_cache(uncacheable_reason: str | None, decision: Decision) -> bool:
+    """Whether ``decision`` would PRESERVE or REPAIR a refused cache.
+
+    A cache whose rebuild refused the source evidence holds nothing to
+    preserve or repair; only a clean rebuild may make the query cacheable
+    again, so the caller turns such a decision into an INVALIDATE naming the
+    refusal.
+    """
+    return uncacheable_reason is not None and decision.kind in (
+        DecisionKind.PRESERVE,
+        DecisionKind.REPAIR,
+    )
+
+
 def process_event(
     shape: QueryShape, cache: AggregateCache, event: WriteEvent
 ) -> Decision:
     decision = certify_event(shape, event)
-    if cache.uncacheable_reason is not None and decision.kind in (
-        DecisionKind.PRESERVE,
-        DecisionKind.REPAIR,
-    ):
-        # A refused cache holds nothing to preserve or repair; only a clean
-        # rebuild may make the query cacheable again.
-        return Decision.invalidate(cache.uncacheable_reason, decision.certificate)
+    if _keeps_refused_cache(cache.uncacheable_reason, decision):
+        return Decision.invalidate(str(cache.uncacheable_reason), decision.certificate)
     if decision.kind in (DecisionKind.PRESERVE, DecisionKind.REPAIR) and (
         shape.count_distinct
         or shape.having is not None

@@ -184,11 +184,12 @@ def encode(value: Any, limits: Limits = Limits()) -> str:
             return ["decimal", str(item)]
         if type(item) is FloatKey:
             # Exact: float.hex() is a lossless, canonical spelling of the
-            # binary value (sign of zero included); no float arithmetic.
+            # binary value; no float arithmetic. Keys compare by IEEE
+            # equality, so -0.0 and 0.0 are one key and share one spelling.
             # Non-finite values are never valid keys (JSON has no NaN/inf).
             require(type(item.value) is float, "invalid_float_key")
             require(math.isfinite(item.value), "nonfinite_float_key")
-            return ["float_key", item.value.hex()]
+            return ["float_key", item.canonical_value().hex()]
         if isinstance(item, (tuple, list)):
             return [
                 "tuple" if isinstance(item, tuple) else "list",
@@ -250,11 +251,12 @@ def decode(blob: str, limits: Limits = Limits()) -> Any:
                 number = float.fromhex(value)
             except (ValueError, OverflowError) as exc:
                 raise ProductionError("invalid_float_key") from exc
-            # Only the canonical spelling is accepted, so one key has one blob.
-            require(
-                math.isfinite(number) and number.hex() == value, "invalid_float_key"
-            )
-            return FloatKey(number)
+            # Only the canonical spelling is accepted, so one key has one blob
+            # (a negative zero is spelled as zero).
+            require(math.isfinite(number), "invalid_float_key")
+            key = FloatKey(number)
+            require(key.canonical_value().hex() == value, "invalid_float_key")
+            return key
         require(type(value) is list, "invalid_sequence")
         if tag in ("list", "tuple"):
             items = [visit(v, depth + 1) for v in value]

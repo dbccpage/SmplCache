@@ -34,6 +34,7 @@ from smplcache.join import (
     JoinCacheManager,
     MultiTableJoinShape,
     SharedJoinAuxPool,
+    _float_shapes_refused,
     _mark_uncacheable,
 )
 from smplcache.normal_forms import SortedMultisetExtremumCache, _comparable_extremum_val
@@ -122,6 +123,30 @@ def _uncacheable(decision: Decision, refused: SourceTypeRefused) -> Decision:
         else UNCACHEABLE_SOURCE_TYPE
     )
     return Decision.unsupported(outcome, decision.certificate)
+
+
+def _pool_refusal(refused: Mapping[str, SourceTypeRefused]) -> SourceTypeRefused:
+    """The one exception for a pool rebuild that refused ``refused`` shapes.
+
+    It depends only on which shapes were refused and why, never on the order
+    the pool lists them in. Any float refusal makes it a ``FloatNotExact``
+    naming the float shapes (as the pool's own float refusal does), so a
+    caller that treats float refusals as an outcome sees one whenever one
+    happened; the other shapes are listed with their reasons.
+    """
+    floats = [n for n in sorted(refused) if isinstance(refused[n], FloatNotExact)]
+    others = {n: refused[n].reason for n in sorted(refused) if n not in floats}
+    if floats:
+        error = _float_shapes_refused(floats)
+        if others:
+            error = FloatNotExact(f"{error}; also refused: {others}")
+        return error
+    if len(others) == 1:
+        return next(iter(refused.values()))
+    first = min(others)
+    return SourceTypeRefused(
+        f"Source evidence is refused for {others}", reason=others[first]
+    )
 
 
 class _SqliteDecimalSum:
@@ -315,38 +340,75 @@ class ColdRebuildSubstrate:
         }
         return {names[str(r[0])] for r in rows if str(r[0]) in names}
 
-    def _declares_real_affinity(self, rel: str, column: str) -> bool:
-        """Whether SQLite gives the column REAL affinity.
+    # DuckDB's binary float types as its catalog spells them (REAL and FLOAT4
+    # are reported as FLOAT, FLOAT8 and DOUBLE PRECISION as DOUBLE).
+    _DUCKDB_FLOAT_TYPES = frozenset({"DOUBLE", "FLOAT", "REAL", "FLOAT4", "FLOAT8"})
 
-        SQLite's rules apply in order: a declared type containing INT is
-        INTEGER; CHAR, CLOB or TEXT is TEXT; BLOB (or no type) is BLOB; only
-        then REAL, FLOA or DOUB make it REAL.
+    def _declared_column_types(self, rel: str) -> dict[str, list[str]]:
+        """Declared types of the relation's columns, as the engine reports them.
+
+        Keyed by the lowercased stored column name; DuckDB tables of the same
+        name in several schemas each contribute. Read from the catalog on
+        every call: a table re-created behind the adapter must not be judged
+        by the types the adapter remembers. A catalog that cannot be read
+        verifies nothing, so it is a refusal, never an empty answer.
         """
-        if self.backend != "sqlite":
-            return False
-        rel = normalize_relation(rel)
-        column = column.lower()
+        table = _quote_ident(normalize_relation(rel))
         try:
-            info = self.conn.execute(
-                f"PRAGMA table_info({_quote_ident(rel)})"
-            ).fetchall()
-        except Exception:
-            return False
-        for row in info:
-            if str(row[1]).lower() == column:
-                declared = str(row[2]).upper()
-                if any(t in declared for t in ("INT", "CHAR", "CLOB", "TEXT", "BLOB")):
-                    return False
-                return any(t in declared for t in ("REAL", "FLOA", "DOUB"))
+            if self.backend == "sqlite":
+                rows = [
+                    (row[1], row[2])
+                    for row in self.conn.execute(
+                        f"PRAGMA table_info({table})"
+                    ).fetchall()
+                ]
+            else:
+                rows = self.conn.execute(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE lower(table_name) = ?",
+                    [table[1:-1]],
+                ).fetchall()
+        except Exception as exc:
+            raise SourceTypeRefused(
+                "Column types cannot be verified (unverified_column_type)",
+                reason="unverified_column_type",
+            ) from exc
+        declared: dict[str, list[str]] = {}
+        for name, type_name in rows:
+            declared.setdefault(str(name).lower(), []).append(str(type_name or ""))
+        return declared
+
+    def _declares_float_column(self, rel: str, column: str) -> bool:
+        """Whether the engine stores the column as a binary float.
+
+        The column is resolved as the adapter's SQL resolves it: through
+        ``_quote_ident``, which maps ``unit-price`` to ``unit_price``.
+
+        SQLite's affinity rules apply in order: a declared type containing INT
+        is INTEGER; CHAR, CLOB or TEXT is TEXT; BLOB (or no type) is BLOB; only
+        then REAL, FLOA or DOUB make it REAL. DuckDB reports DOUBLE (FLOAT8)
+        or FLOAT (REAL, FLOAT4).
+        """
+        stored = _quote_ident(column)[1:-1]
+        for declared in self._declared_column_types(rel).get(stored, ()):
+            declared = declared.upper()
+            if self.backend != "sqlite":
+                if declared in self._DUCKDB_FLOAT_TYPES:
+                    return True
+            elif not any(
+                t in declared for t in ("INT", "CHAR", "CLOB", "TEXT", "BLOB")
+            ) and any(t in declared for t in ("REAL", "FLOA", "DOUB")):
+                return True
         return False
 
     def _require_exact_aggregate(self, rel: str, column: str) -> None:
         kinds = self._observed_kinds(rel, column)
-        if self._declares_real_affinity(rel, column):
-            # REAL affinity stores every numeric value as a binary float, so a
-            # REAL column is never a verified decimal column: no exact sum is
-            # certified over it, whatever it holds now (all NULL, no rows under
-            # the shape's predicate, or values the adapter wrote as Decimal).
+        if self._declares_float_column(rel, column):
+            # A REAL-affinity (SQLite) or DOUBLE/FLOAT (DuckDB) column stores
+            # every numeric value as a binary float, so it is never a verified
+            # decimal column: no exact sum is certified over it, whatever it
+            # holds now (all NULL, no rows under the shape's predicate, or
+            # values the adapter wrote as Decimal).
             raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
         if "float" in kinds:
             raise FloatNotExact("Float SUM/AVG evidence is not exact (float_not_exact)")
@@ -1564,16 +1626,10 @@ class ColdRebuildSubstrate:
                 raise
             result = None
         if refused:
-            first = next(iter(refused.values()))
-            if isinstance(first, FloatNotExact):
-                # Name the refused shapes, as the pool's own float refusal does.
-                floats = sorted(
-                    n for n, e in refused.items() if isinstance(e, FloatNotExact)
-                )
-                first = FloatNotExact(
-                    f"Float evidence is not exact for {floats} (float_not_exact)"
-                )
-            pool.refuse_shapes(sorted(refused), first)
+            # Each refused shape keeps its own reason.
+            for name in sorted(refused):
+                pool._drop_shapes([name], refused[name])
+            raise _pool_refusal(refused)
         return result
 
     def rebuild_pool_shape(
@@ -1702,7 +1758,7 @@ class ColdRebuildSubstrate:
     ) -> SortedMultisetExtremumCache:
         self.cold_rebuild_count += 1
         try:
-            return self._rebuild_extremum_cache(ext_cache)
+            self._rebuild_extremum_cache(ext_cache)
         except BaseException:
             ext_cache.values.clear()
             ext_cache._windows.clear()
@@ -1711,6 +1767,10 @@ class ColdRebuildSubstrate:
             ext_cache._truncation_bound.clear()
             ext_cache.is_invalidated = True
             raise
+        # Clean on either path (the SQL window path does not go through
+        # ``ext_cache.rebuild``): an earlier refusal no longer holds.
+        ext_cache.uncacheable_reason = None
+        return ext_cache
 
     def _rebuild_extremum_cache(
         self, ext_cache: SortedMultisetExtremumCache

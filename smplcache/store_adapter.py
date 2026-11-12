@@ -45,9 +45,12 @@ from smplcache.smplcache import (
     Decision,
     DecisionKind,
     FloatKey,
+    FloatNotExact,
     NULL_GROUP_KEY,
     QueryShape,
     SourceTypeRefused,
+    UNCACHEABLE_FLOAT_AGGREGATE,
+    UNCACHEABLE_SOURCE_TYPE,
     WriteEvent,
     certify_event,
     normalize_relation,
@@ -124,7 +127,7 @@ def _encode_typed_item(val: Any) -> dict[str, Any]:
     if isinstance(val, float):
         return {"t": "float", "v": val}
     if isinstance(val, FloatKey):
-        return {"t": "float_key", "v": val.value}
+        return {"t": "float_key", "v": val.canonical_value()}
     if isinstance(val, Decimal):
         return {"t": "decimal", "v": str(val)}
     if isinstance(val, str):
@@ -1052,7 +1055,12 @@ class RegisteredShapesRegistry:
             | SetCache
         ),
         substrate: ColdRebuildSubstrate,
-    ) -> None:
+    ) -> SourceTypeRefused | None:
+        """Rebuild and publish the shape; return the refusal if it was refused.
+
+        A refusal leaves the runtime state emptied and invalidated and nothing
+        published. A set rebuild's refusal is raised instead of returned.
+        """
         try:
             self._rebuild_runtime_state(shape, runtime_state, substrate)
         except SourceTypeRefused as refused:
@@ -1074,8 +1082,17 @@ class RegisteredShapesRegistry:
                 # Set rebuilds keep their established contract: the refusal
                 # propagates (the state is already invalidated above).
                 raise
-            return
+            return refused
+        rebuilt = (
+            runtime_state.cache
+            if isinstance(runtime_state, JoinCacheManager)
+            else runtime_state
+        )
+        if isinstance(rebuilt, (AggregateCache, SortedMultisetExtremumCache)):
+            # A clean rebuild is what makes a refused query cacheable again.
+            rebuilt.uncacheable_reason = None
         self.store.set(shape.name, _extract_runtime_values(runtime_state))
+        return None
 
     def _rebuild_runtime_state(
         self,
@@ -1181,6 +1198,9 @@ class RegisteredShapesRegistry:
 
         matched_any = False
         skipped_any = False
+        # A set rebuild's refusal propagates, but only once every shape has
+        # processed the event and the registry's bookkeeping is complete.
+        deferred_refusal: SourceTypeRefused | None = None
         for shape in self.shapes.values():
             if self._shape_matches_event(shape, event):
                 matched_any = True
@@ -1216,6 +1236,7 @@ class RegisteredShapesRegistry:
                     )
                     continue
 
+                refused: SourceTypeRefused | None = None
                 runtime_state = self.runtime_states.get(shape.name)
                 if runtime_state is not None:
                     staged_runtime = deepcopy(runtime_state)
@@ -1279,9 +1300,14 @@ class RegisteredShapesRegistry:
                     ):
                         substrate = self.substrates.get(shape.name)
                         if substrate is not None:
-                            self._rebuild_from_substrate(
-                                shape, runtime_state, substrate
-                            )
+                            try:
+                                refused = self._rebuild_from_substrate(
+                                    shape, runtime_state, substrate
+                                )
+                            except SourceTypeRefused as set_refused:
+                                refused = set_refused
+                                if deferred_refusal is None:
+                                    deferred_refusal = set_refused
                         else:
                             self._invalidate_runtime_state(
                                 runtime_state,
@@ -1304,6 +1330,19 @@ class RegisteredShapesRegistry:
                     "proposed_decision": dec.kind.value,
                     "certificate": asdict(cert),
                 }
+                if refused is not None:
+                    # "decision"/"reason" stay the event's certified decision:
+                    # it is what the store applied and its receipt must not
+                    # depend on the substrate's contents. The rebuild's own
+                    # outcome is reported beside it: the source was refused,
+                    # nothing is cached, the query is answered from origin.
+                    res_entry["rebuild_decision"] = DecisionKind.UNSUPPORTED.value
+                    res_entry["rebuild_reason"] = (
+                        UNCACHEABLE_FLOAT_AGGREGATE
+                        if isinstance(refused, FloatNotExact)
+                        else UNCACHEABLE_SOURCE_TYPE
+                    )
+                    res_entry["uncacheable_reason"] = refused.reason
                 if is_known_evt_id:
                     self._applied_events[applied_key] = {
                         "sig": evt_sig,
@@ -1324,6 +1363,8 @@ class RegisteredShapesRegistry:
         elif skipped_any:
             self._current_batch_lsn = None
 
+        if deferred_refusal is not None:
+            raise deferred_refusal
         return results
 
 

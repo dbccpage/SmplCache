@@ -131,13 +131,15 @@ def test_integer_and_numeric_external_columns_still_sum_exactly():
 
 @pytest.mark.parametrize(
     "value",
-    [0.5, 0.1, -0.0, 5e-324, 1.7976931348623157e308, -2.5],
+    [0.5, 0.1, 0.0, -0.0, 5e-324, 1.7976931348623157e308, -2.5],
 )
 def test_float_key_wire_round_trips_exactly(value):
     blob = encode({FloatKey(value): Decimal(1)})
     ((key, amount),) = decode(blob).items()
     assert isinstance(key, FloatKey) and amount == Decimal(1)
-    assert key.value.hex() == value.hex()
+    assert key == FloatKey(value)
+    # Bit-exact, except that the one key 0.0 == -0.0 has one spelling.
+    assert key.value.hex() == (value.hex() if value else "0x0.0p+0")
     assert encode(decode(blob)) == blob
 
 

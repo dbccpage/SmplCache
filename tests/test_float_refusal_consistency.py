@@ -1,0 +1,533 @@
+# License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
+# Copyright: Copyright 2026 Jeremy Carroll
+"""Refusals stay consistent across rebuild paths, shapes, backends and wires.
+
+- A clean rebuild clears ``uncacheable_reason`` on every path (registry, the
+  SQL extremum window path), so a repaired source becomes cacheable again.
+- A pool rebuild gives every refused shape its own reason, and the raised
+  exception does not depend on the order the shapes were registered in.
+- The REAL guard fails closed and resolves a column name as the SQL does.
+- DuckDB DOUBLE/FLOAT/REAL columns are refused like SQLite REAL columns.
+- The registry reports a refused rebuild as UNSUPPORTED beside the event's
+  certified decision, and stays consistent when a set rebuild refuses in the
+  middle of several shapes.
+- ``FloatKey`` equality, hash and wire form agree for signed zero.
+- An empty refusal reason is never set and never written to a checkpoint.
+"""
+
+import sqlite3
+from decimal import Decimal
+
+import pytest
+
+from smplcache import (
+    AggregateCache,
+    FloatKey,
+    FloatNotExact,
+    InMemoryStoreAdapter,
+    QueryShape,
+    RegisteredShapesRegistry,
+    SetCache,
+    SharedJoinAuxPool,
+    SortedMultisetExtremumCache,
+    SourceTypeRefused,
+    TopKCache,
+    WalStreamProcessor,
+    WriteEvent,
+    parse_join_sql,
+    parse_set_sql,
+    parse_sql,
+)
+from smplcache.production import ProductionError, decode, encode
+from smplcache.store_adapter import _decode_typed_item, _encode_typed_item
+from smplcache.substrate import HAS_DUCKDB, ColdRebuildSubstrate
+
+SUM = QueryShape(relation="amounts", agg_fn="sum", agg_col="amount")
+MAX = QueryShape(relation="amounts", agg_fn="max", agg_col="amount")
+TOPK_SQL = "SELECT id, score FROM scores ORDER BY score DESC, id ASC LIMIT 2"
+
+
+def _sqlite(*statements):
+    conn = sqlite3.connect(":memory:")
+    for statement in statements:
+        conn.execute(statement)
+    conn.commit()
+    return ColdRebuildSubstrate(connection=conn)
+
+
+def _amount_event(event_id, amount=Decimal(1), row_id=9):
+    return WriteEvent(
+        "amounts", new={"id": row_id, "amount": amount}, event_id=event_id
+    )
+
+
+# --- 1. a clean rebuild clears the refusal on every path ------------------
+
+
+def test_registry_clean_sql_extremum_rebuild_clears_the_refusal():
+    sub = _sqlite(
+        "CREATE TABLE amounts(id INT, amount BLOB)",
+        "INSERT INTO amounts VALUES (1, x'01')",
+        "INSERT INTO amounts VALUES (2, 5)",
+    )
+    cache = SortedMultisetExtremumCache(MAX)
+    registry = RegisteredShapesRegistry(InMemoryStoreAdapter())
+    registry.register_shape(MAX, runtime_state=cache, substrate=sub)
+    registry.process_write_event(_amount_event("e1"))
+    assert cache.uncacheable_reason == "invalid_evidence_type"
+
+    sub.conn.execute("DELETE FROM amounts WHERE id = 1")
+    sub.conn.commit()
+    registry.process_write_event(_amount_event("e2"))
+    assert cache.uncacheable_reason is None
+    assert cache.values == {"extremum": 5} and not cache.is_invalidated
+    # The repaired cache is cacheable again: the next insert is a REPAIR.
+    (result,) = registry.process_write_event(_amount_event("e3", Decimal(7), 10))
+    assert result["decision"] == "repair"
+    assert registry.store.get(MAX.name) == {"extremum": 7}
+
+
+def test_substrate_extremum_rebuild_clears_the_refusal_for_callbacks():
+    # WalStreamProcessor.on_invalidate callbacks return this cache as rebuilt.
+    sub = _sqlite(
+        "CREATE TABLE amounts(id INT, amount INT)",
+        "INSERT INTO amounts VALUES (1, 5)",
+    )
+    cache = SortedMultisetExtremumCache(MAX)
+    cache.uncacheable_reason = "invalid_evidence_type"
+    cache.is_invalidated = True
+    assert sub.rebuild_extremum_cache(cache) is cache
+    assert cache.uncacheable_reason is None
+    state = WalStreamProcessor(MAX).checkpoint_state(cache)
+    assert "uncacheable_reason" not in state["cache_state"]
+
+
+def test_registry_clean_aggregate_rebuild_clears_the_refusal():
+    sub = _sqlite(
+        "CREATE TABLE amounts(id INT, amount NUMERIC)",
+        "INSERT INTO amounts VALUES (1, 'abc')",
+    )
+    cache = AggregateCache(SUM)
+    registry = RegisteredShapesRegistry(InMemoryStoreAdapter())
+    registry.register_shape(SUM, runtime_state=cache, substrate=sub)
+    registry.process_write_event(_amount_event("e1"))
+    assert cache.uncacheable_reason == "invalid_evidence_type"
+
+    sub.conn.execute("DELETE FROM amounts")
+    sub.conn.execute("INSERT INTO amounts VALUES (2, 5)")
+    sub.conn.commit()
+    registry.process_write_event(_amount_event("e2"))
+    assert cache.uncacheable_reason is None
+    assert cache.values == {(): Decimal(5)}
+    (result,) = registry.process_write_event(_amount_event("e3", Decimal(2), 10))
+    assert result["decision"] == "repair"
+    assert registry.store.get(SUM.name) == {(): Decimal(7)}
+
+
+# --- 2. pool refusals are per shape and order independent -----------------
+
+FLOAT_JOIN = (
+    "SELECT c.tier, SUM(o.amount) FROM orders o "
+    "JOIN customers c ON o.customer_id = c.id GROUP BY c.tier"
+)
+MIXED_JOIN = "SELECT COUNT(*) FROM orders o JOIN regions r ON o.region_id = r.id"
+EXACT_JOIN = (
+    "SELECT c.tier, COUNT(*) FROM orders o "
+    "JOIN customers c ON o.customer_id = c.id GROUP BY c.tier"
+)
+
+
+def _pool_substrate():
+    return _sqlite(
+        "CREATE TABLE orders(id INTEGER, customer_id INTEGER, region_id INTEGER,"
+        " amount REAL)",
+        "CREATE TABLE customers(id INTEGER, tier TEXT)",
+        "CREATE TABLE regions(id TEXT, name TEXT)",
+        "INSERT INTO orders VALUES (1, 10, 7, 0.1)",
+        "INSERT INTO orders VALUES (2, 10, 7, 0.2)",
+        "INSERT INTO customers VALUES (10, 'gold')",
+        "INSERT INTO regions VALUES ('7', 'north')",
+    )
+
+
+def _pool(order):
+    shapes = {
+        "float": parse_join_sql(FLOAT_JOIN, name="float").shape,
+        "mixed": parse_join_sql(MIXED_JOIN, name="mixed").shape,
+        "exact": parse_join_sql(EXACT_JOIN, name="exact").shape,
+    }
+    tables = {
+        "orders": [{"id": 9, "customer_id": 10, "region_id": 7, "amount": Decimal(1)}],
+        "customers": [{"id": 10, "tier": "gold"}],
+        "regions": [{"id": 7, "name": "north"}],
+    }
+    return SharedJoinAuxPool([shapes[n] for n in order], tables=tables)
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        ("float", "mixed", "exact"),
+        ("mixed", "float", "exact"),
+        ("exact", "mixed", "float"),
+    ],
+)
+def test_pool_refusals_are_per_shape_and_order_independent(order):
+    sub = _pool_substrate()
+    pool = _pool(order)
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.rebuild_shared_join_pool(pool)
+    # A float refusal is reported as one whatever else was refused with it.
+    assert type(raised.value) is FloatNotExact
+    assert "['float']" in str(raised.value) and "mixed_join_key_types" in str(
+        raised.value
+    )
+    assert pool.caches["float"].uncacheable_reason == "float_not_exact"
+    assert pool.caches["mixed"].uncacheable_reason == "mixed_join_key_types"
+    assert pool.caches["float"].values == {} and pool.caches["mixed"].values == {}
+    assert {"float", "mixed"} <= pool.invalidated_queries
+    assert pool.caches["exact"].values == {"gold": 2}
+    assert pool.caches["exact"].uncacheable_reason is None
+    assert "exact" not in pool.invalidated_queries
+
+
+def test_pool_refusal_without_a_float_keeps_its_own_type_and_reason():
+    sub = _pool_substrate()
+    pool = _pool(("mixed", "exact"))
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.rebuild_shared_join_pool(pool)
+    assert not isinstance(raised.value, FloatNotExact)
+    assert raised.value.reason == "mixed_join_key_types"
+    assert pool.caches["mixed"].uncacheable_reason == "mixed_join_key_types"
+
+
+# --- 3. the REAL guard fails closed and resolves names as the SQL does ----
+
+
+def test_real_guard_resolves_a_sanitized_column_name():
+    sub = _sqlite(
+        "CREATE TABLE amounts(id INT, unit_price REAL)",
+        "INSERT INTO amounts VALUES (1, NULL)",
+    )
+    # The adapter's SQL spells this column "unit_price", the stored name.
+    shape = QueryShape(relation="amounts", agg_fn="sum", agg_col="unit-price")
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(shape)
+
+
+class _NoPragma:
+    """A connection whose schema cannot be inspected."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, *args):
+        if sql.lstrip().upper().startswith("PRAGMA TABLE_INFO"):
+            raise sqlite3.OperationalError("not authorized")
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_real_guard_fails_closed_when_the_schema_cannot_be_read():
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE amounts(id INT, amount REAL)")
+    conn.execute("INSERT INTO amounts VALUES (1, NULL)")
+    conn.commit()
+    sub = ColdRebuildSubstrate(connection=_NoPragma(conn))
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.query_group_state(SUM)
+    assert raised.value.reason == "unverified_column_type"
+    cache = AggregateCache(SUM)
+    decision, cache, rebuilt = sub.process_or_rebuild(SUM, cache, _amount_event("e1"))
+    assert decision.reason == "uncacheable_source_type" and rebuilt is False
+    assert cache.uncacheable_reason == "unverified_column_type"
+
+
+def test_adapter_seeded_columns_still_sum_exactly_with_odd_names():
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table(
+        "amounts", [{"id": 1, "unit-price": Decimal("0.1")}, {"id": 2, "unit-price": 2}]
+    )
+    shape = QueryShape(relation="amounts", agg_fn="sum", agg_col="unit-price")
+    assert sub.query_group_state(shape) == {(): (Decimal("2.1"), 2, 2)}
+
+
+# --- 5. DuckDB declared float types ---------------------------------------
+
+duckdb_only = pytest.mark.skipif(not HAS_DUCKDB, reason="duckdb not installed")
+
+
+def _duckdb(declared, rows=((1, None),)):
+    sub = ColdRebuildSubstrate(backend="duckdb")
+    sub.conn.execute(f"CREATE TABLE amounts(id INTEGER, amount {declared})")
+    sub.conn.executemany("INSERT INTO amounts VALUES (?, ?)", [list(r) for r in rows])
+    return sub
+
+
+@duckdb_only
+@pytest.mark.parametrize("declared", ["DOUBLE", "FLOAT", "REAL", "FLOAT4", "FLOAT8"])
+def test_duckdb_float_column_is_refused_even_when_all_null(declared):
+    sub = _duckdb(declared)
+    try:
+        with pytest.raises(FloatNotExact):
+            sub.query_group_state(SUM)
+        cache = AggregateCache(SUM)
+        decision, cache, rebuilt = sub.process_or_rebuild(
+            SUM, cache, _amount_event("e1")
+        )
+        assert decision.reason == "uncacheable_float_aggregate" and rebuilt is False
+        assert cache.uncacheable_reason == "float_not_exact"
+    finally:
+        sub.close()
+
+
+@duckdb_only
+def test_duckdb_float_column_is_refused_when_no_row_matches_the_predicate():
+    sub = _duckdb("DOUBLE", [(1, 0.5)])
+    try:
+        shape = parse_sql("SELECT SUM(amount) FROM amounts WHERE id > 5").shape
+        with pytest.raises(FloatNotExact):
+            sub.query_group_state(shape)
+    finally:
+        sub.close()
+
+
+@duckdb_only
+@pytest.mark.parametrize("declared", ["DECIMAL(38, 10)", "BIGINT", "INTEGER"])
+def test_duckdb_exact_columns_are_still_certified(declared):
+    sub = _duckdb(declared, [(1, None), (2, 5)])
+    try:
+        assert sub.query_group_state(SUM) == {(): (Decimal(5), 1, 2)}
+    finally:
+        sub.close()
+
+
+@duckdb_only
+def test_duckdb_adapter_seeded_decimal_column_still_sums_exactly():
+    sub = ColdRebuildSubstrate(backend="duckdb")
+    try:
+        sub.create_and_seed_table(
+            "amounts",
+            [{"id": 1, "amount": Decimal("0.1")}, {"id": 2, "amount": Decimal("0.2")}],
+        )
+        assert sub.query_group_state(SUM) == {(): (Decimal("0.3"), 2, 2)}
+    finally:
+        sub.close()
+
+
+# --- 4. the registry reports a refused rebuild ----------------------------
+
+
+def _scores(values):
+    return _sqlite(
+        "CREATE TABLE scores(id INT, score REAL)",
+        *[f"INSERT INTO scores VALUES ({i + 1}, {v!r})" for i, v in enumerate(values)],
+    )
+
+
+def _score_event(event_id, row_id=9):
+    return WriteEvent(
+        "scores", new={"id": row_id, "score": Decimal(1)}, event_id=event_id
+    )
+
+
+def test_registry_reports_a_float_topk_rebuild_as_unsupported():
+    sub = _scores([0.5, 1.5, 2.5])
+    shape = parse_sql(TOPK_SQL, unique_key=("id",), topk_buffer=2).shape
+    cache = TopKCache(shape)
+    store = InMemoryStoreAdapter()
+    registry = RegisteredShapesRegistry(store)
+    registry.register_shape(shape, runtime_state=cache, substrate=sub)
+    (result,) = registry.process_write_event(_score_event("e1"))
+    # The certified decision is the event's; the rebuild's refusal is beside it.
+    assert result["decision"] == "invalidate"
+    assert result["rebuild_decision"] == "unsupported"
+    assert result["rebuild_reason"] == "uncacheable_float_aggregate"
+    assert result["uncacheable_reason"] == "float_not_exact"
+    # Counts follow the store's receipts: the event's certified INVALIDATE.
+    assert registry.decision_counts["invalidate"] == 1
+    assert registry.decision_counts["unsupported"] == 0
+    assert cache.is_invalidated and cache.values == {}
+    assert store.get(shape.name) is None
+
+    # The refusal is not sticky: once the source is exact, the next event on
+    # the relation rebuilds the cache and publishes it.
+    sub.conn.execute("DELETE FROM scores")
+    sub.conn.execute("INSERT INTO scores VALUES (1, NULL)")
+    sub.conn.commit()
+    (result,) = registry.process_write_event(_score_event("e2"))
+    assert result["decision"] == "invalidate"
+    assert "rebuild_decision" not in result and "uncacheable_reason" not in result
+    assert not cache.is_invalidated
+    assert store.get(shape.name) == {0: (1, None)}
+
+
+@pytest.mark.parametrize(
+    "shape, declared, value, reason, outcome",
+    [
+        (SUM, "REAL", "0.5", "float_not_exact", "uncacheable_float_aggregate"),
+        (SUM, "TEXT", "'abc'", "invalid_evidence_type", "uncacheable_source_type"),
+        (MAX, "REAL", "0.5", "float_not_exact", "uncacheable_float_aggregate"),
+        (MAX, "BLOB", "x'01'", "invalid_evidence_type", "uncacheable_source_type"),
+    ],
+)
+def test_registry_reports_a_refused_rebuild_as_unsupported(
+    shape, declared, value, reason, outcome
+):
+    sub = _sqlite(
+        f"CREATE TABLE amounts(id INT, amount {declared})",
+        f"INSERT INTO amounts VALUES (1, {value})",
+    )
+    cache = (
+        SortedMultisetExtremumCache(shape) if shape is MAX else AggregateCache(shape)
+    )
+    registry = RegisteredShapesRegistry(InMemoryStoreAdapter())
+    registry.register_shape(shape, runtime_state=cache, substrate=sub)
+    (result,) = registry.process_write_event(_amount_event("e1"))
+    assert (result["rebuild_decision"], result["rebuild_reason"]) == (
+        "unsupported",
+        outcome,
+    )
+    assert result["uncacheable_reason"] == reason == cache.uncacheable_reason
+    # The stored receipt is the event's own certified decision.
+    assert result["decision"] == "invalidate"
+    assert result["certificate"]["decision_kind"].value == "invalidate"
+
+
+# --- 6. a refusing set rebuild leaves the registry consistent -------------
+
+
+def test_set_refusal_between_shapes_leaves_the_registry_consistent():
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table("orders", [{"id": 1, "k": 2}, {"id": 5, "k": 1.5}])
+    sub.create_and_seed_table("witnesses", [{"id": 2, "k": 2}])
+    before = parse_sql("SELECT COUNT(*) FROM orders", name="a_count").shape
+    after = parse_sql("SELECT COUNT(*) FROM orders", name="z_count").shape
+    setop = parse_set_sql(
+        "SELECT k FROM orders EXCEPT SELECT k FROM witnesses", name="m_set"
+    ).shape
+    set_cache = SetCache.from_tables(
+        setop, {"orders": [{"id": 1, "k": 2}], "witnesses": [{"id": 2, "k": 2}]}
+    )
+    caches = {
+        before.name: AggregateCache.from_rows(before, [{"id": 1}, {"id": 5}]),
+        after.name: AggregateCache.from_rows(after, [{"id": 1}, {"id": 5}]),
+    }
+    store = InMemoryStoreAdapter()
+    registry = RegisteredShapesRegistry(store)
+    registry.register_shape(before, runtime_state=caches[before.name])
+    registry.register_shape(setop, runtime_state=set_cache, substrate=sub)
+    registry.register_shape(after, runtime_state=caches[after.name])
+    assert list(registry.shapes) == [before.name, setop.name, after.name]
+
+    lsn = "0/16B3748"
+    event = WriteEvent(
+        "orders",
+        new={"id": 3},
+        event_id=f"wal_{lsn}_0",
+        boundary_clock=lsn,
+    )
+    # The set shape lacks its key column in this event, so it invalidates and
+    # its rebuild meets the float key: the refusal still propagates...
+    with pytest.raises(SourceTypeRefused):
+        registry.process_write_event(event)
+    # ...but only after every shape processed the event exactly once.
+    assert caches[before.name].values == {(): 3}
+    assert caches[after.name].values == {(): 3}
+    assert store.get(after.name) == {(): 3}
+    assert set_cache.is_invalidated and not set_cache.values
+    assert store.get_watermark(registry.stream_id) == lsn
+    assert sum(registry.decision_counts.values()) == 3
+    assert registry.decision_counts == {
+        "preserve": 0,
+        "repair": 2,
+        "invalidate": 1,
+        "unsupported": 0,
+    }
+
+    # A retry of the same event re-applies nothing.
+    results = registry.process_write_event(event)
+    assert [r["reason"] for r in results] == ["duplicate_lsn_skipped"] * 3
+    assert caches[before.name].values == {(): 3}
+    assert caches[after.name].values == {(): 3}
+
+
+# --- 7. FloatKey: equality, hash and wire agree ---------------------------
+
+
+def test_float_key_signed_zero_has_one_wire_form():
+    assert FloatKey(0.0) == FloatKey(-0.0)
+    assert hash(FloatKey(0.0)) == hash(FloatKey(-0.0))
+    positive = encode({FloatKey(0.0): Decimal(1)})
+    assert encode({FloatKey(-0.0): Decimal(1)}) == positive
+    ((key, _),) = decode(positive).items()
+    assert key == FloatKey(-0.0) and key.value.hex() == "0x0.0p+0"
+    # One key has one blob: the negative spelling is not a second wire form.
+    with pytest.raises(ProductionError, match="^invalid_float_key$"):
+        decode(positive.replace("0x0.0p+0", "-0x0.0p+0"))
+    assert _encode_typed_item(FloatKey(-0.0)) == _encode_typed_item(FloatKey(0.0))
+    assert _decode_typed_item(_encode_typed_item(FloatKey(-0.0))) == FloatKey(0.0)
+    assert str(_encode_typed_item(FloatKey(-0.0))["v"]) == "0.0"
+
+
+# --- 8. an empty refusal reason is never set or checkpointed --------------
+
+
+def test_source_type_refused_never_carries_an_empty_reason():
+    assert SourceTypeRefused("x", reason="").reason == "invalid_evidence_type"
+    assert FloatNotExact("x", reason="").reason == "float_not_exact"
+    assert SourceTypeRefused("x", reason="named").reason == "named"
+
+
+@pytest.mark.parametrize("reason", ["", 5])
+def test_checkpoint_refuses_to_write_an_invalid_uncacheable_reason(reason):
+    extremum = SortedMultisetExtremumCache(MAX)
+    extremum.uncacheable_reason = reason
+    with pytest.raises(ValueError, match="uncacheable reason"):
+        WalStreamProcessor(MAX).checkpoint_state(extremum)
+    aggregate = AggregateCache(SUM)
+    aggregate.uncacheable_reason = reason
+    with pytest.raises(ValueError, match="uncacheable reason"):
+        WalStreamProcessor(SUM).checkpoint_state(aggregate)
+
+
+def test_every_written_checkpoint_reason_restores():
+    cache = SortedMultisetExtremumCache(MAX)
+    cache.uncacheable_reason = SourceTypeRefused("x", reason="").reason
+    processor = WalStreamProcessor(MAX)
+    target = SortedMultisetExtremumCache(MAX)
+    processor.restore_checkpoint(processor.checkpoint_state(cache), target)
+    assert target.uncacheable_reason == "invalid_evidence_type"
+
+
+# --- 9. declared types are read from the catalog, not remembered ----------
+
+
+def test_table_recreated_as_real_behind_the_adapter_is_refused():
+    sub = ColdRebuildSubstrate()
+    sub.create_and_seed_table("amounts", [{"id": 1, "amount": 5}])
+    assert sub.query_group_state(SUM) == {(): (Decimal(5), 1, 1)}
+    # The adapter remembers INTEGER; the catalog now says REAL.
+    sub.conn.execute("DROP TABLE amounts")
+    sub.conn.execute("CREATE TABLE amounts(id INT, amount REAL)")
+    sub.conn.execute("INSERT INTO amounts VALUES (1, NULL)")
+    sub.conn.commit()
+    with pytest.raises(FloatNotExact):
+        sub.query_group_state(SUM)
+
+
+@duckdb_only
+def test_duckdb_same_named_float_table_in_another_schema_fails_closed():
+    sub = _duckdb("DECIMAL(38, 10)", [(1, 5)])
+    try:
+        assert sub.query_group_state(SUM) == {(): (Decimal(5), 1, 1)}
+        sub.conn.execute("CREATE SCHEMA other")
+        sub.conn.execute("CREATE TABLE other.amounts(id INTEGER, amount DOUBLE)")
+        # Which table a bare name reads depends on the search path, which the
+        # adapter does not control: any float declaration refuses.
+        with pytest.raises(FloatNotExact):
+            sub.query_group_state(SUM)
+    finally:
+        sub.close()

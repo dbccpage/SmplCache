@@ -1742,6 +1742,13 @@ def _refusal_reason(exc: BaseException) -> str | None:
     return exc.reason if isinstance(exc, SourceTypeRefused) else None
 
 
+def _float_shapes_refused(names: Iterable[str]) -> FloatNotExact:
+    """The one refusal raised for the float-refused shapes of a pool rebuild."""
+    return FloatNotExact(
+        f"Float evidence is not exact for {sorted(names)} (float_not_exact)"
+    )
+
+
 def _mark_uncacheable(cache: AggregateCache, reason: str) -> None:
     """Empty and unseed a cache whose rebuild was refused, so no stale value
     survives; ``uncacheable_reason`` tells the caller to answer from origin."""
@@ -3416,12 +3423,7 @@ class SharedJoinAuxPool:
         ones hold no stale value and stay in ``invalidated_queries``.
         """
         if names:
-            self.refuse_shapes(
-                names,
-                FloatNotExact(
-                    f"Float evidence is not exact for {sorted(names)} (float_not_exact)"
-                ),
-            )
+            self.refuse_shapes(names, _float_shapes_refused(names))
 
     def refuse_shapes(self, names: Iterable[str], error: SourceTypeRefused) -> None:
         """Empty, unseed and invalidate ``names`` for ``error``, then raise it."""

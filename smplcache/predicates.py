@@ -29,7 +29,9 @@ class SourceTypeRefused(TypeError):
 
     def __init__(self, message: str, *, reason: str | None = None) -> None:
         super().__init__(message)
-        if reason is not None:
+        # An empty or non-text reason names nothing (and cannot be restored
+        # from a checkpoint): the class's own reason is the fallback.
+        if type(reason) is str and reason:
             self.reason = reason
 
 

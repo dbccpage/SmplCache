@@ -29,6 +29,7 @@ from smplcache.smplcache import (
     WriteEvent,
     _ambiguous_relation,
     _checked_group_atom,
+    _keeps_refused_cache,
     _normalize_group_atom,
     _supported_row_value,
     _values_equal,
@@ -2005,11 +2006,8 @@ class SortedMultisetExtremumCache:
         `INVALIDATE` naming the refusal, and only a clean rebuild clears it.
         """
         decision = self._process(event)
-        if self.uncacheable_reason is not None and decision.kind in (
-            DecisionKind.PRESERVE,
-            DecisionKind.REPAIR,
-        ):
-            return self._invalidate(self.uncacheable_reason, decision.certificate)
+        if _keeps_refused_cache(self.uncacheable_reason, decision):
+            return self._invalidate(str(self.uncacheable_reason), decision.certificate)
         return decision
 
     def _process(self, event: WriteEvent) -> Decision:

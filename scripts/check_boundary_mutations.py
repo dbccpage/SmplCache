@@ -71,7 +71,7 @@ MUTANTS = [
     (
         "audit-hash-unchecked",
         "audit.py",
-        '_hash({k: v for k, v in block.items() if k != "hash"}) != digest',
+        '_hash({k: v for k, v in block.items() if k != "hash"}, schema) != digest',
         "False",
     ),
     (

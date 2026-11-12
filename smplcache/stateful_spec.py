@@ -9,6 +9,8 @@ from decimal import Decimal
 from typing import Any
 
 AGGREGATE_VALUE = "__smpl_aggregate_value"
+POSTGRES_C_PROFILE = "postgres_c"
+"""PostgreSQL 16 text/varchar under the built-in "C" collation, UTF-8 database."""
 
 
 def exact_value_key(value: Any, text_profile: str | None = None) -> tuple[str, Any]:
@@ -25,7 +27,20 @@ def exact_value_key(value: Any, text_profile: str | None = None) -> tuple[str, A
     ):
         # SQL Server comparison padding is outside this common binary profile.
         return ("text", value)
+    if type(value) is str and text_profile == POSTGRES_C_PROFILE and _utf8(value):
+        # PostgreSQL "C" compares raw UTF-8 bytes and keeps trailing spaces. The
+        # code point order of a Python str is that byte order (UTF-8 is order
+        # preserving), and str equality is exact, so the value is its own key.
+        return ("text", value)
     raise TypeError("stateful_value_type_or_collation_unverified")
+
+
+def _utf8(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return "\x00" not in value
 
 
 @dataclass(frozen=True)

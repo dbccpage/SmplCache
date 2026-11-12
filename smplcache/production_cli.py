@@ -133,12 +133,18 @@ def prepare(
         persistent=True,
     )
     metadata = source.metadata()
-    catalog = RuntimeCatalog(
-        [
-            next((b for b in options if _preflights(b, metadata)), options[-1])
-            for options in candidates
-        ]
-    )
+    chosen = []
+    for options in candidates:
+        binding = next((b for b in options if _preflights(b, metadata)), None)
+        if binding is None:
+            # No candidate holds: refuse with the plain shape's own reason.
+            RuntimeCatalog([options[0]]).validate_schema(metadata)
+            raise ProductionError("query_source_type_or_column_mismatch")
+        chosen.append(binding)
+    catalog = RuntimeCatalog(chosen)
+    # The bound catalog itself, so prepare/check never report readiness for it
+    # unless it passes as a whole.
+    catalog.validate_schema(metadata)
     incarnation, schema = source.inspect()
     identity = Identity(
         config["source_id"],

@@ -38,7 +38,13 @@ def main() -> None:
             for tenant, context in zip((1, 2), contexts)
         ]
     )
-    source = PostgresSource(config["dsn"], config["slot"], catalog.relations)
+    # Optional, as in the production CLI configuration.
+    lag = (
+        {"max_slot_lag_bytes": config["max_slot_lag_bytes"]}
+        if "max_slot_lag_bytes" in config
+        else {}
+    )
+    source = PostgresSource(config["dsn"], config["slot"], catalog.relations, **lag)
     identity = Identity(**config["identity"])
     authority = source.authority(config["namespace"])
     lease = authority.acquire(identity, "crash-worker", ttl_ms=5000)

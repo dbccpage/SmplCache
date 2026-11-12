@@ -364,3 +364,224 @@ def test_transaction_generations_match_independent_sqlite(operations):
             assert values(p) == expected
             previous = offset
         origin.close()
+
+
+def test_schema_preflight_builds_each_binding_before_any_source_work():
+    parsed = parse_sql("SELECT flag, COUNT(*) FROM public.items GROUP BY flag")
+    assert parsed.is_supported, parsed.reason
+    cat = RuntimeCatalog(
+        [Binding("out", parsed.shape, ReadContext({}, source_id="pg"))]
+    )
+    metadata = {
+        "public.items": {
+            "columns": [["id", "int4"], ["flag", "bool"]],
+            "primary_key": ["id"],
+        }
+    }
+    with pytest.raises(ProductionError, match="query_source_type_or_column_mismatch"):
+        cat.validate_schema(metadata)
+
+
+FLAGGED = {
+    "public.items": {
+        "columns": [
+            ["id", "int4"],
+            ["flag", "bool"],
+            ["name", "text"],
+            ["amount", "numeric"],
+        ],
+        "primary_key": ["id"],
+    },
+    "public.labels": {
+        "columns": [["id", "int4"], ["flag", "bool"]],
+        "primary_key": ["id"],
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # The preflight sample row is (id=0, flag=false, name='', amount=0):
+        # every predicate here rejects it, so the sample build keys nothing.
+        "SELECT flag, COUNT(*) FROM public.items WHERE flag = true GROUP BY flag",
+        "SELECT flag, COUNT(*) FROM public.items WHERE id > 0 GROUP BY flag",
+        "SELECT flag, SUM(amount) FROM public.items WHERE id > 0 GROUP BY flag "
+        "HAVING SUM(amount) > 1",
+        "SELECT id, flag, SUM(amount) FROM public.items WHERE id > 0 GROUP BY id, flag",
+        "SELECT COUNT(DISTINCT flag) FROM public.items WHERE id > 0",
+        "SELECT id, COUNT(DISTINCT flag) FROM public.items WHERE id > 0 GROUP BY id",
+        "SELECT COUNT(DISTINCT name) FROM public.items WHERE id > 0",
+        "TOPK SELECT id, flag FROM public.items WHERE id > 0 "
+        "ORDER BY flag DESC, id ASC LIMIT 2",
+        "TOPK SELECT id, name FROM public.items WHERE id > 0 "
+        "ORDER BY name DESC, id ASC LIMIT 2",
+        "EXTREMUM SELECT flag, MAX(amount) FROM public.items WHERE id > 0 GROUP BY flag",
+        "JOIN SELECT o.flag, COUNT(*) FROM public.items o JOIN public.labels l "
+        "ON o.id = l.id WHERE o.id > 0 GROUP BY o.flag",
+    ],
+)
+def test_schema_preflight_checks_key_types_the_sample_row_never_reaches(sql):
+    kind, _, rest = sql.partition(" ")
+    if kind == "TOPK":
+        parsed = parse_sql(rest, dialect="postgres", unique_key=("id",))
+    elif kind == "EXTREMUM":
+        parsed = parse_sql(rest, dialect="postgres", allow_extremum=True)
+    elif kind == "JOIN":
+        parsed = parse_join_sql(rest)
+    else:
+        parsed = parse_sql(sql, dialect="postgres")
+    assert parsed.is_supported, parsed.reason
+    binding = Binding("out", parsed.shape, ReadContext({}, source_id="pg"))
+    # The refusal is real: rows the predicate admits cannot be held.
+    rows = [
+        {"id": 1, "flag": True, "name": "a", "amount": Decimal(1)},
+        {"id": 2, "flag": False, "name": "b", "amount": Decimal(2)},
+    ]
+    with pytest.raises(TypeError):
+        binding.build({rel: rows for rel in binding.relations})
+    with pytest.raises(ProductionError, match="query_source_type_or_column_mismatch"):
+        RuntimeCatalog([binding]).validate_schema(FLAGGED)
+
+
+@pytest.mark.parametrize(
+    "sql, profile, unique_key",
+    [
+        (
+            "SELECT name, COUNT(*) FROM public.items WHERE id > 0 GROUP BY name",
+            None,
+            (),
+        ),
+        (
+            "SELECT amount, COUNT(*) FROM public.items WHERE id > 0 GROUP BY amount",
+            None,
+            (),
+        ),
+        ("SELECT SUM(amount) FROM public.items WHERE flag = true", None, ()),
+        ("SELECT COUNT(DISTINCT id) FROM public.items WHERE id > 0", None, ()),
+        (
+            "SELECT COUNT(DISTINCT name) FROM public.items WHERE id > 0",
+            "postgres_c",
+            (),
+        ),
+        (
+            "SELECT id, name FROM public.items WHERE id > 0 "
+            "ORDER BY name DESC, id ASC LIMIT 2",
+            "postgres_c",
+            ("id",),
+        ),
+        (
+            "SELECT id, amount FROM public.items WHERE id > 0 "
+            "ORDER BY amount DESC, id ASC LIMIT 2",
+            None,
+            ("id",),
+        ),
+    ],
+)
+def test_schema_preflight_still_admits_filtered_shapes_it_can_hold(
+    sql, profile, unique_key
+):
+    options = {"text_profile": profile} if profile else {}
+    if unique_key:
+        options["unique_key"] = unique_key
+    parsed = parse_sql(sql, dialect="postgres", **options)
+    assert parsed.is_supported, parsed.reason
+    binding = Binding("out", parsed.shape, ReadContext({}, source_id="pg"))
+    RuntimeCatalog([binding]).validate_schema(FLAGGED)
+    rows = [
+        {"id": 1, "flag": True, "name": "é", "amount": Decimal(1)},
+        {"id": 2, "flag": False, "name": "b ", "amount": Decimal(2)},
+    ]
+    binding.build({"public.items": rows})
+
+
+NAMED = {
+    "public.items": {
+        "columns": [["id", "int4"], ["amount", "numeric"], ["name", "text"]],
+        "primary_key": ["id"],
+    },
+    "public.labels": {"columns": [["id", "int4"]], "primary_key": ["id"]},
+    "public.keyed": {
+        "columns": [["id", "int4"], ["code", "int4"]],
+        "primary_key": ["code"],
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "sql, reason",
+    [
+        ("SELECT SUM(missing) FROM public.items", "query_column_not_in_source"),
+        (
+            "SELECT COUNT(*) FROM public.items WHERE missing = 1",
+            "query_column_not_in_source",
+        ),
+        (
+            "SELECT missing, COUNT(*) FROM public.items GROUP BY missing",
+            "query_column_not_in_source",
+        ),
+        (
+            "SELECT COUNT(DISTINCT missing) FROM public.items",
+            "query_column_not_in_source",
+        ),
+        ("SELECT SUM(name) FROM public.items", "aggregate_source_type_unverified"),
+        (
+            "SELECT SUM(name) FROM public.items WHERE id > 0",
+            "aggregate_source_type_unverified",
+        ),
+        (
+            "TOPK SELECT id, amount FROM public.items ORDER BY amount DESC, id ASC LIMIT 2",
+            None,
+        ),
+        (
+            "TOPK SELECT id, code FROM public.keyed ORDER BY id ASC LIMIT 2",
+            "topk_key_not_source_unique",
+        ),
+        (
+            # Keyed by a text column that is not the primary key: the sample
+            # build fails on it too, so it must run after the named check.
+            "TOPK:name SELECT id, amount FROM public.items "
+            "ORDER BY amount DESC, name ASC LIMIT 2",
+            "topk_key_not_source_unique",
+        ),
+        (
+            "JOIN SELECT COUNT(*) FROM public.items o JOIN public.labels l "
+            "ON o.id = l.id WHERE o.missing = 1",
+            "join_column_not_in_source",
+        ),
+        (
+            "JOIN SELECT COUNT(*) FROM public.items o JOIN public.keyed l ON o.id = l.id",
+            "join_key_not_source_primary",
+        ),
+        (
+            "JOIN SELECT SUM(o.name) FROM public.items o JOIN public.labels l "
+            "ON o.id = l.id",
+            "aggregate_source_type_unverified",
+        ),
+        (
+            "SET SELECT amount FROM public.items EXCEPT SELECT code FROM public.keyed",
+            "set_key_not_source_primary",
+        ),
+    ],
+)
+def test_schema_preflight_keeps_the_name_of_each_refusal(sql, reason):
+    kind, _, rest = sql.partition(" ")
+    if kind.startswith("TOPK"):
+        unique_key = (kind.partition(":")[2] or "id",)
+        parsed = parse_sql(rest, dialect="postgres", unique_key=unique_key)
+    elif kind == "JOIN":
+        parsed = parse_join_sql(rest)
+    elif kind == "SET":
+        parsed = parse_set_sql(rest)
+    else:
+        parsed = parse_sql(sql, dialect="postgres")
+    assert parsed.is_supported, parsed.reason
+    catalog = RuntimeCatalog(
+        [Binding("out", parsed.shape, ReadContext({}, source_id="pg"))]
+    )
+    if reason is None:
+        catalog.validate_schema(NAMED)
+        return
+    with pytest.raises(ProductionError) as refusal:
+        catalog.validate_schema(NAMED)
+    assert str(refusal.value) == reason

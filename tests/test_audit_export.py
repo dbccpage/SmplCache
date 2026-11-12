@@ -478,7 +478,10 @@ def test_redis_uri_failures_do_not_echo_credentials(monkeypatch, capsys):
     output = capsys.readouterr()
     assert "secret" not in output.out + output.err
     assert "audit_source_unavailable" in output.err
-    with pytest.raises(AuditError, match="missing_footer"):
+    # Nothing is written until every receipt was read, so there is no partial
+    # export at all (previously a header without a footer).
+    assert output.out == ""
+    with pytest.raises(AuditError, match="audit_empty_export"):
         verify_certificates(io.StringIO(output.out))
 
 

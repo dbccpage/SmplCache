@@ -50,6 +50,22 @@ def require(condition: Any, reason: str) -> None:
         raise ProductionError(reason)
 
 
+MAX_TRANSACTION_ID = 256
+# The receipt of one committed generation, as ``Authority.publish`` returns it
+# and keeps it in ``history``. The audit export validates exactly these fields.
+COMMIT_RECEIPT_FIELDS = (
+    "generation",
+    "offset",
+    "transaction_id",
+    "payload_hash",
+    "digest",
+)
+
+
+def valid_transaction_id(value: Any) -> bool:
+    return type(value) is str and 0 < len(value) <= MAX_TRANSACTION_ID
+
+
 @dataclass(frozen=True)
 class Limits:
     max_bytes: int = 8 * 1024 * 1024
@@ -1086,10 +1102,7 @@ class Authority:
             type(expected_generation) is int and expected_generation >= 0,
             "invalid_generation",
         )
-        require(
-            type(transaction_id) is str and 0 < len(transaction_id) <= 256,
-            "invalid_transaction_identity",
-        )
+        require(valid_transaction_id(transaction_id), "invalid_transaction_identity")
         require(
             type(payload_hash) is str
             and bool(re.fullmatch(r"[a-f0-9]{64}", payload_hash)),

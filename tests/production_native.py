@@ -1368,6 +1368,39 @@ def test_production_native_external_slot_advance_gates_reads():
         assert s["authority"].view()[0]["status"] == "blocked"
 
 
+def poll_without_row_change(s):
+    """One poll over a slot that holds no change to a bound relation.
+
+    wal2json reports every committed transaction of the database, also one that
+    touched no bound relation (``"change": []``). The catalog writes of
+    autovacuum's analyze, which runs every ``autovacuum_naptime``, arrive that
+    way at any moment. Such a poll is not idle: it returns True and publishes
+    one generation for all of them, in which every decision must be
+    ``empty_transaction``.
+    """
+    from collections import Counter
+
+    applied = s["worker"].poll()
+    if applied:
+        manifest = s["authority"].view()[0]["manifest"]
+        receipts = manifest["receipts"]
+        # One decision per binding for every coalesced transaction: two
+        # background commits in one poll window make one generation, whose
+        # transaction id is "wal:<offset>:<first>..<last>:<count>".
+        transaction_id = manifest["transaction_id"]
+        assert transaction_id.startswith("wal:"), transaction_id
+        coalesced = (
+            int(transaction_id.rsplit(":", 1)[1]) if ".." in transaction_id else 1
+        )
+        per_key = Counter(r["key"] for r in receipts)
+        assert per_key == {b.key: coalesced for b in s["catalog"].bindings}, (
+            transaction_id,
+            per_key,
+        )
+        assert all(r["reason"] == "empty_transaction" for r in receipts), receipts
+    return applied
+
+
 def test_production_native_idle_wal_advances_without_losing_open_transaction():
     import psycopg
     from smplcache.debezium import parse_postgres_lsn
@@ -1378,11 +1411,20 @@ def test_production_native_idle_wal_advances_without_losing_open_transaction():
             pending.execute(f'UPDATE "{s["schema"]}".items SET amount=amount+29')
             # The row transaction is still uncommitted. Only control WAL and
             # earlier eligible commits may be acknowledged by these idle peeks.
-            for _ in range(2):
+            for unrelated_commit in (False, False, True):
                 before = s["authority"].view()[0]["manifest"]["offset"]
                 time.sleep(1.05)
                 s["authority"].renew(s["publisher"].lease)
-                assert not s["worker"].poll()
+                if unrelated_commit:
+                    # What autovacuum's analyze does every naptime: xid-bearing
+                    # commits that touch no bound relation. Two of them are
+                    # coalesced into one generation by the next poll.
+                    with psycopg.connect(s["dsn"], autocommit=True) as other:
+                        other.execute("ANALYZE pg_catalog.pg_class")
+                        other.execute("ANALYZE pg_catalog.pg_attribute")
+                # Without a commit of ours the poll is idle, unless a background
+                # commit landed in this second; with one it never is.
+                assert poll_without_row_change(s) or not unrelated_commit
                 current = s["authority"].view()[0]["manifest"]
                 assert current["offset"] > before
                 assert current["outputs"] == initial["outputs"]
@@ -1775,6 +1817,325 @@ def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms)
         now = conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
     assert type(value) is int and value == expected_ms and kind == "bigint"
     assert type(now) is int
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT flag, COUNT(*) FROM {items} GROUP BY flag",
+        # The preflight sample row (id=0, flag=false) fails these predicates,
+        # so only the declared column types can refuse the boolean key.
+        "SELECT flag, COUNT(*) FROM {items} WHERE flag = true GROUP BY flag",
+        "SELECT flag, COUNT(*) FROM {items} WHERE id > 0 GROUP BY flag",
+        "SELECT COUNT(DISTINCT flag) FROM {items} WHERE id > 0",
+    ],
+)
+def test_production_native_unsupported_shape_refused_before_slot_creation(query):
+    def prepare(conn, schema):
+        conn.execute(f'ALTER TABLE "{schema}".items ADD COLUMN flag BOOLEAN')
+        conn.execute(f'UPDATE "{schema}".items SET flag = (id = 1)')
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        parsed = parse_sql(
+            query.format(items=s["schema"] + ".items"),
+            dialect="postgres",
+        )
+        assert parsed.is_supported and parsed.shape is not None
+        catalog = RuntimeCatalog(
+            [Binding("flags", parsed.shape, ReadContext({}, source_id="pg"))]
+        )
+        slot = "smplp_pre_" + uuid.uuid4().hex[:12]
+        namespace = "production-" + slot
+        source = PostgresSource(s["dsn"], slot, catalog.relations)
+        incarnation, schema_hash = source.inspect()
+        identity = Identity(
+            "pg",
+            incarnation,
+            slot,
+            catalog.fingerprint,
+            schema_hash,
+            "native-grants-v1",
+            binary_fingerprint(),
+        )
+        authority = source.authority(namespace)
+        try:
+            lease = authority.acquire(identity, "preflight-owner", 300_000)
+            publisher = Publisher(
+                authority, identity, lease, RedisMirror(s["client"], namespace)
+            )
+            with pytest.raises(
+                ProductionError, match="query_source_type_or_column_mismatch"
+            ):
+                PostgresWorker(source, catalog, publisher).bootstrap()
+            assert authority.view()[0]["manifest"] is None
+            assert (
+                s["conn"]
+                .execute(
+                    "SELECT count(*) FROM pg_replication_slots WHERE slot_name=%s",
+                    (slot,),
+                )
+                .fetchone()[0]
+                == 0
+            )
+        finally:
+            authority.close()
+            source.close()
+            with __import__("psycopg").connect(s["dsn"], autocommit=True) as cleanup:
+                cleanup.execute(
+                    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name=%s",
+                    (slot,),
+                )
+                cleanup.execute(
+                    "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
+                )
+
+
+def test_production_native_c_collation_utf8_order_and_grouping_match_postgres():
+    from smplcache import AggregateCache, TopKCache
+
+    values = [
+        "",
+        " ",
+        "abc",
+        "abc ",
+        "abc  ",
+        "Abc",
+        "café",
+        "cafe",
+        "café",
+        "é",
+        "z",
+        "￿",
+        "\U0001f600",
+        "日本",
+    ]
+
+    def prepare(conn, schema):
+        conn.execute(
+            f'CREATE TABLE "{schema}".words (id INTEGER PRIMARY KEY, txt TEXT COLLATE "C")'
+        )
+        for index, value in enumerate(values + values[:5]):
+            conn.execute(
+                f'INSERT INTO "{schema}".words VALUES (%s, %s)', (index, value)
+            )
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        conn, schema = s["conn"], s["schema"]
+        assert conn.execute("SHOW server_encoding").fetchone()[0] == "UTF8"
+        rows = [
+            {"id": i, "txt": t}
+            for i, t in conn.execute(
+                f'SELECT id, txt FROM "{schema}".words ORDER BY id'
+            ).fetchall()
+        ]
+        for direction in ("ASC", "DESC"):
+            native_order = [
+                r[0]
+                for r in conn.execute(
+                    f'SELECT id FROM "{schema}".words ORDER BY txt COLLATE "C" {direction}, id ASC'
+                ).fetchall()
+            ]
+            parsed = parse_sql(
+                f"SELECT id, txt FROM {schema}.words ORDER BY txt {direction}, id ASC LIMIT {len(rows)}",
+                dialect="postgres",
+                unique_key=("id",),
+                text_profile="postgres_c",
+            )
+            assert parsed.is_supported, parsed.reason
+            cache = TopKCache.from_rows(parsed.shape, rows)
+            assert [cache.values[i][0] for i in sorted(cache.values)] == native_order
+        grouped = dict(
+            conn.execute(
+                f'SELECT txt, count(*) FROM "{schema}".words GROUP BY txt'
+            ).fetchall()
+        )
+        parsed = parse_sql(
+            f"SELECT txt, COUNT(*) FROM {schema}.words GROUP BY txt",
+            dialect="postgres",
+            text_profile="postgres_c",
+        )
+        assert parsed.is_supported, parsed.reason
+        assert dict(AggregateCache.from_rows(parsed.shape, rows).values) == grouped
+        assert grouped["abc"] == 2 and grouped["abc "] == 2 and grouped["café"] == 1
+        distinct = parse_sql(
+            f"SELECT COUNT(DISTINCT txt) FROM {schema}.words",
+            dialect="postgres",
+            text_profile="postgres_c",
+        )
+        assert AggregateCache.from_rows(distinct.shape, rows).values == {
+            (): conn.execute(
+                f'SELECT count(DISTINCT txt) FROM "{schema}".words'
+            ).fetchone()[0]
+        }
+
+
+def test_production_native_cli_binds_c_collation_text_end_to_end():
+    """The CLI path (config -> prepare -> worker) serves "C" text bindings."""
+    from smplcache import production_cli
+
+    values = ["café", "cafe", "café", "abc", "abc ", "abc  ", "", "é", "日本"]
+
+    def prepare(conn, schema):
+        conn.execute(
+            f'CREATE TABLE "{schema}".words (id INTEGER PRIMARY KEY, txt TEXT COLLATE "C")'
+        )
+        conn.execute(f'ALTER TABLE "{schema}".words REPLICA IDENTITY FULL')
+        for index, value in enumerate(values):
+            conn.execute(
+                f'INSERT INTO "{schema}".words VALUES (%s, %s)', (index, value)
+            )
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        conn, schema = s["conn"], s["schema"]
+        slot = "smplp_cli_" + uuid.uuid4().hex[:12]
+        namespace = "production-" + slot
+        config = {
+            "namespace": namespace,
+            "source_id": "pg",
+            "slot": slot,
+            "policy_version": "native-grants-v1",
+            "postgres_dsn_env": "SMPL_TEST_PG_DSN",
+            "redis_url_env": "SMPL_TEST_REDIS_URL",
+            "redis_cluster": False,
+            "limits": {},
+            "bindings": [
+                {
+                    "key": "distinct",
+                    "sql": f"SELECT COUNT(DISTINCT txt) FROM {schema}.words",
+                    "context": {},
+                },
+                {
+                    "key": "grouped",
+                    "sql": f"SELECT txt, COUNT(*) FROM {schema}.words GROUP BY txt",
+                    "context": {},
+                },
+            ],
+        }
+        source, catalog, identity, authority, mirror = production_cli.prepare(config)
+        try:
+            # Only the binding that keys text values needs the "C" profile;
+            # the grouped one keeps the shape (and fingerprint) it always had.
+            assert [b.shape.distinct_text_profile for b in catalog.bindings] == [
+                "postgres_c",
+                None,
+            ]
+            lease = authority.acquire(identity, "cli-owner", 300_000)
+            worker = PostgresWorker(
+                source, catalog, Publisher(authority, identity, lease, mirror)
+            )
+            worker.bootstrap()
+            context = catalog.bindings[0].context.digest
+            reader = Reader(
+                authority,
+                identity,
+                TokenAuthority(b"native-test-key-only" * 2, namespace),
+                mirror,
+                source.authorizer(
+                    identity, {s["subject"]: frozenset({context})}, authority
+                ),
+            )
+
+            def check():
+                token = reader.tokens.issue(
+                    identity,
+                    subject=s["subject"],
+                    context=context,
+                    policy_epoch=authority.view()[0]["policy_epoch"],
+                )
+                distinct = reader.read("distinct", token)
+                assert distinct.hit, distinct.reason
+                assert distinct.value == {
+                    (): conn.execute(
+                        f'SELECT count(DISTINCT txt) FROM "{schema}".words'
+                    ).fetchone()[0]
+                }
+                grouped = reader.read("grouped", token)
+                assert grouped.hit, grouped.reason
+                assert dict(grouped.value) == dict(
+                    conn.execute(
+                        f'SELECT txt, count(*) FROM "{schema}".words GROUP BY txt'
+                    ).fetchall()
+                )
+                return grouped.value
+
+            before = check()
+            assert before["café"] == 2 and before["abc"] == 1 and before["abc "] == 1
+            conn.execute(
+                f"INSERT INTO \"{schema}\".words VALUES (100, 'abc '), (101, 'café')"
+            )
+            conn.execute(f"UPDATE \"{schema}\".words SET txt = 'abc  ' WHERE id = 3")
+            conn.execute(f'DELETE FROM "{schema}".words WHERE id = 1')
+            deadline = time.monotonic() + 30
+            while worker.poll():
+                assert time.monotonic() < deadline
+            after = check()
+            assert after["café"] == 3 and after["abc "] == 2 and after["abc  "] == 2
+            assert "abc" not in after and "cafe" not in after
+        finally:
+            authority.close()
+            source.close()
+            mirror.client.delete(mirror.prefix + "current")
+            mirror.client.close()
+            with __import__("psycopg").connect(s["dsn"], autocommit=True) as cleanup:
+                cleanup.execute(
+                    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name=%s",
+                    (slot,),
+                )
+                cleanup.execute(
+                    "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
+                )
+
+
+def test_production_native_cli_identity_matches_bindings_bound_without_a_profile():
+    """The CLI worker must be able to take over a namespace bound elsewhere.
+
+    The worker container is started on a namespace this process bootstrapped
+    from the same SQL through ``parse_sql``; a different catalog fingerprint is
+    ``identity_mismatch_requires_new_namespace``.
+    """
+    from smplcache import production_cli
+
+    with native() as s:
+        config = {
+            "namespace": s["namespace"],
+            "source_id": "pg",
+            "slot": s["slot"],
+            "policy_version": "native-grants-v1",
+            "postgres_dsn_env": "SMPL_TEST_PG_DSN",
+            "redis_url_env": "SMPL_TEST_REDIS_URL",
+            "redis_cluster": False,
+            "bindings": [
+                {
+                    "key": f"tenant-{tenant}",
+                    "sql": f"SELECT SUM(amount) FROM {s['schema']}.items WHERE tenant_id = current_setting('app.tenant_id')::int",
+                    "context": {"app.tenant_id": tenant},
+                }
+                for tenant in (1, 2)
+            ],
+            "limits": {},
+        }
+        source, catalog, identity, authority, mirror = production_cli.prepare(config)
+        try:
+            assert catalog.fingerprint == s["catalog"].fingerprint
+            assert identity == s["identity"]
+            # The takeover the container performs: same namespace, new owner.
+            s["authority"].release(s["publisher"].lease)
+            lease = authority.acquire(identity, "cli-owner", 300_000)
+            worker = PostgresWorker(
+                source, catalog, Publisher(authority, identity, lease, mirror)
+            )
+            worker.recover()
+            s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+51')
+            deadline = time.monotonic() + 30
+            while authority.view()[0]["manifest"]["outputs"]["tenant-1"]["value"] != {
+                (): Decimal(61)
+            }:
+                worker.poll()
+                assert time.monotonic() < deadline
+        finally:
+            authority.close()
+            source.close()
+            mirror.client.close()
 
 
 def _slot_exists(stack):

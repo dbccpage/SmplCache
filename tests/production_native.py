@@ -41,6 +41,27 @@ from smplcache.production_heads import (
 from smplcache.production_postgres import PostgresSource, PostgresWorker
 from smplcache.production_runtime import Binding, RuntimeCatalog
 
+# A nullable numeric column is admitted only when its schema proves every
+# value finite: wal2json prints NaN/Infinity as null, like SQL NULL.
+FINITE_AMOUNT = (
+    "amount NUMERIC CONSTRAINT amount_finite"
+    " CHECK (amount > '-Infinity' AND amount < 'Infinity')"
+)
+
+
+def nonfinite_capable(*tables):
+    """A ``prepare`` hook: let ``amount`` hold NaN/Infinity. NOT NULL keeps the
+    column admitted, so a WAL null there can only be a non-finite value."""
+
+    def prepare(conn, schema):
+        for table in tables:
+            conn.execute(
+                f'ALTER TABLE "{schema}".{table} DROP CONSTRAINT amount_finite,'
+                " ALTER COLUMN amount SET NOT NULL"
+            )
+
+    return prepare
+
 
 @contextmanager
 def native(
@@ -66,13 +87,13 @@ def native(
     )
     conn.execute(f'CREATE SCHEMA "{schema}"')
     conn.execute(
-        f'CREATE TABLE "{schema}".items (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount NUMERIC)'
+        f'CREATE TABLE "{schema}".items (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, {FINITE_AMOUNT})'
     )
     conn.execute(f'ALTER TABLE "{schema}".items REPLICA IDENTITY FULL')
     conn.execute(f'INSERT INTO "{schema}".items VALUES (1,1,10), (2,2,20)')
     if with_other:
         conn.execute(
-            f'CREATE TABLE "{schema}".other (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount NUMERIC)'
+            f'CREATE TABLE "{schema}".other (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, {FINITE_AMOUNT})'
         )
         conn.execute(f'ALTER TABLE "{schema}".other REPLICA IDENTITY FULL')
         conn.execute(f'INSERT INTO "{schema}".other VALUES (1,1,5)')
@@ -1542,6 +1563,7 @@ def _nan_read(s, key, tenant=1):
 
 def test_production_native_nan_at_bootstrap_refuses_only_that_binding():
     def prepare(conn, schema):
+        nonfinite_capable("items")(conn, schema)
         conn.execute(f"INSERT INTO \"{schema}\".items VALUES (3,1,'NaN')")
 
     with native(prepare=prepare, with_other=True) as s:
@@ -1563,7 +1585,7 @@ def test_production_native_nan_at_bootstrap_refuses_only_that_binding():
 
 
 def test_production_native_nan_via_update_invalidates_binding_until_rebootstrap():
-    with native(with_other=True) as s:
+    with native(prepare=nonfinite_capable("items"), with_other=True) as s:
         conn, schema = s["conn"], s["schema"]
         conn.execute(f"UPDATE \"{schema}\".items SET amount='NaN' WHERE id=1")
         catch_up(s)
@@ -1857,17 +1879,18 @@ def test_production_native_authority_clock_is_floor_bigint(literal, expected_ms)
 @pytest.mark.parametrize("literal", ["Infinity", "-Infinity"])
 def test_production_native_infinite_numeric_is_refused_like_nan(literal):
     """Both infinities are non-finite too: in the snapshot (row_to_json spells
-    them as strings) and in the WAL (wal2json prints null; the live probe
-    must recognise them)."""
+    them as strings) and in the WAL (wal2json prints null, which in a NOT
+    NULL column can only be a non-finite value)."""
 
     def prepare(conn, schema):
+        nonfinite_capable("items")(conn, schema)
         conn.execute(f"INSERT INTO \"{schema}\".items VALUES (3,1,'{literal}')")
 
     with native(prepare=prepare) as s:
         outputs = s["authority"].view()[0]["manifest"]["outputs"]
         assert outputs["tenant-1"]["valid"] is False
         assert s["authority"].view()[0]["status"] == "ready"
-    with native() as s:
+    with native(prepare=nonfinite_capable("items")) as s:
         s["conn"].execute(
             f"INSERT INTO \"{s['schema']}\".items VALUES (4,1,'{literal}')"
         )
@@ -1881,3 +1904,158 @@ def test_production_native_snapshot_cursor_batches_rows():
     import smplcache.production_postgres as pg
 
     assert pg.SNAPSHOT_ITERSIZE >= 2000
+
+
+def _unproven(*tables):
+    """A ``prepare`` hook: nullable ``amount`` with no finiteness proof."""
+
+    def prepare(conn, schema):
+        for table in tables:
+            conn.execute(
+                f'ALTER TABLE "{schema}".{table} DROP CONSTRAINT amount_finite'
+            )
+
+    return prepare
+
+
+def test_production_native_nullable_numeric_without_proof_is_never_certified():
+    """SUC-4 soundness: wal2json prints NaN as null. With a nullable column
+    and no finiteness proof, a NaN committed and removed again before anyone
+    could look at the table is indistinguishable from NULL, so a value the
+    database never held (10 -> NaN -> 160, never 60) would be certified.
+    The binding is refused from bootstrap instead; others keep working."""
+    with native(prepare=_unproven("items"), with_other=True) as s:
+        items = f'"{s["schema"]}".items'
+        manifest = s["authority"].view()[0]["manifest"]
+        for key in ("tenant-1", "tenant-2"):
+            assert manifest["outputs"][key] == {
+                "context": manifest["outputs"][key]["context"],
+                "valid": False,
+                "value": None,
+            }
+        assert {
+            "key": "tenant-1",
+            "kind": "unsupported",
+            "reason": "source_numeric_nonfinite_unverifiable",
+            "relation": f'{s["schema"]}.items',
+            "column": "amount",
+        } in manifest["receipts"]
+        assert manifest["outputs"]["other"]["valid"] is True
+        assert s["authority"].view()[0]["status"] == "ready"
+        # The reviewer's interleaving: T1 inserts NaN, T2 removes it.
+        s["conn"].execute(f"INSERT INTO {items} VALUES (5, 1, 'NaN'), (7, 1, 50)")
+        s["worker"].poll()
+        mid = _nan_read(s, "tenant-1")
+        s["conn"].execute(f"DELETE FROM {items} WHERE id=5")
+        s["conn"].execute(f"INSERT INTO {items} VALUES (6, 1, 100)")
+        s["conn"].execute(f'INSERT INTO "{s["schema"]}".other VALUES (2, 1, 7)')
+        catch_up(s)
+        for result in (mid, _nan_read(s, "tenant-1")):
+            assert not result.hit and result.reason == "output_invalidated"
+        assert s["authority"].view()[0]["status"] == "ready"
+        assert _nan_read(s, "other").value == {(): 12}
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        "amount > '-Infinity' AND amount < 'Infinity'",
+        "amount < 'Infinity' AND amount > '-Infinity'",
+        "amount IS NULL OR (amount <> 'NaN' AND amount NOT IN ('Infinity','-Infinity'))",
+    ],
+)
+def test_production_native_finite_check_admits_sql_null(check):
+    """Each documented CHECK is recognised from PostgreSQL's own deparse,
+    rejects every non-finite value at the source, and makes a WAL null an
+    exact SQL NULL."""
+    import psycopg
+
+    def prepare(conn, schema):
+        conn.execute(
+            f'ALTER TABLE "{schema}".items DROP CONSTRAINT amount_finite,'
+            f" ADD CONSTRAINT amount_ok CHECK ({check})"
+        )
+
+    with native(prepare=prepare) as s:
+        conn, items = s["conn"], f'"{s["schema"]}".items'
+        assert all(
+            o["valid"] for o in s["authority"].view()[0]["manifest"]["outputs"].values()
+        )
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(f"INSERT INTO {items} VALUES (9, 1, '{literal}')")
+        conn.execute(f"INSERT INTO {items} VALUES (3, 1, NULL), (4, 1, 5)")
+        catch_up(s)
+        assert_oracle(s)
+        assert _nan_read(s, "tenant-1").value == {(): Decimal(15)}
+        conn.execute(f"INSERT INTO {items} VALUES (5, 2, NULL), (6, 1, 2)")
+        catch_up(s)
+        assert_oracle(s)
+        assert _nan_read(s, "tenant-1").value == {(): Decimal(17)}
+
+
+def test_production_native_unvalidated_finite_check_is_not_a_proof():
+    def prepare(conn, schema):
+        conn.execute(
+            f'ALTER TABLE "{schema}".items DROP CONSTRAINT amount_finite,'
+            " ADD CONSTRAINT amount_ok CHECK (amount > '-Infinity'"
+            " AND amount < 'Infinity') NOT VALID"
+        )
+
+    with native(prepare=prepare) as s:
+        manifest = s["authority"].view()[0]["manifest"]
+        assert manifest["outputs"]["tenant-1"]["valid"] is False
+        assert any(
+            r.get("reason") == "source_numeric_nonfinite_unverifiable"
+            for r in manifest["receipts"]
+        )
+
+
+def test_production_native_snapshot_renews_to_the_configured_lease_ttl(monkeypatch):
+    """SUC-5: a snapshot that outlives a nearly expired lease renews it to the
+    worker's configured TTL, not to whatever was left when it started."""
+    import smplcache.production_postgres as pg
+
+    def prepare(conn, schema):
+        conn.execute(
+            f'INSERT INTO "{schema}".items SELECT g, 1, 1 FROM generate_series(10, 2009) g'
+        )
+
+    with native(prepare=prepare, bootstrap=False) as s:
+        worker, authority = s["worker"], s["publisher"].authority
+        assert worker.lease_ttl_ms == 30_000
+        authority.renew(s["publisher"].lease, 1000)
+        original = pg.json.loads
+
+        def slow(*args, **kwargs):
+            time.sleep(0.001)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(pg.json, "loads", slow)
+        worker.bootstrap()
+        monkeypatch.undo()
+        doc, now = authority.view()
+        # Renewed to 30 s during the (about 2 s) snapshot; a renewal to the
+        # one second that was left would have at most a second remaining.
+        assert 20_000 < doc["expires"] - now <= 30_000
+
+
+@pytest.mark.parametrize("bad", [99, 300_001, 1.5, True, "30000"])
+def test_production_native_worker_lease_ttl_is_validated(bad):
+    with native(bootstrap=False) as s:
+        with pytest.raises(ProductionError, match="invalid_lease_ttl"):
+            PostgresWorker(
+                s["worker"].source, s["catalog"], s["publisher"], lease_ttl_ms=bad
+            )
+
+
+def test_production_native_worker_refuses_a_schema_other_than_its_identity():
+    """The numeric guard is derived from the live schema at construction; it
+    must be the schema the identity (and every later peek) is checked
+    against, or a constraint present only for that moment would be trusted."""
+    with native(bootstrap=False) as s:
+        s["conn"].execute(
+            f'ALTER TABLE "{s["schema"]}".items DROP CONSTRAINT amount_finite'
+        )
+        with pytest.raises(ProductionError, match="source_schema_changed"):
+            PostgresWorker(s["worker"].source, s["catalog"], s["publisher"])

@@ -269,30 +269,20 @@ class PostgresSource:
         with self.connection(autocommit=True) as conn:
             return postgres_incarnation(conn), digest(self._catalog(conn))
 
-    def validate_catalog(self, catalog: RuntimeCatalog) -> None:
+    def validate_catalog(
+        self, catalog: RuntimeCatalog, schema: str | None = None
+    ) -> None:
+        """Validate ``catalog`` against the live schema and arm its numeric
+        guard from it. ``schema`` is the identity's schema fingerprint: the
+        guard is only sound for the schema every later peek is checked
+        against, so a live schema that differs is refused here."""
         with self.connection(autocommit=True) as conn:
             metadata = self._catalog(conn)
+            require(
+                schema is None or digest(metadata) == schema, "source_schema_changed"
+            )
             catalog.validate_schema(metadata)
-            catalog.set_numeric_guard(metadata, self.has_nonfinite_numeric)
-
-    def has_nonfinite_numeric(self, relation: str, column: str) -> bool:
-        """True when the relation currently holds a NaN or Infinity in column.
-
-        wal2json prints such a numeric as ``null``; this resolves the ambiguity
-        for a nullable column against the live table.
-        """
-        from psycopg import sql
-
-        with self.connection(autocommit=True) as conn:
-            row = conn.execute(
-                sql.SQL(
-                    "SELECT EXISTS(SELECT 1 FROM {}.{} WHERE {}::text IN ('NaN', 'Infinity', '-Infinity'))"
-                ).format(
-                    *(sql.Identifier(part) for part in relation.split(".")),
-                    sql.Identifier(column),
-                )
-            ).fetchone()
-        return bool(row[0])
+            catalog.set_numeric_guard(metadata)
 
     def assert_identity(self, identity: Identity) -> None:
         incarnation, schema = self.inspect()
@@ -690,19 +680,26 @@ class PostgresWorker:
         publisher: Publisher,
         *,
         max_coalesce: int = 64,
+        lease_ttl_ms: int = 30_000,
     ) -> None:
         """``max_coalesce`` caps how many committed transactions one generation
-        may carry. 1 publishes every transaction as its own generation."""
+        may carry. 1 publishes every transaction as its own generation.
+        ``lease_ttl_ms`` is the TTL ``bootstrap`` renews the lease to while a
+        long snapshot runs (the default is ``Authority.renew``'s)."""
         require(
             type(max_coalesce) is int and 1 <= max_coalesce <= 1024,
             "invalid_coalesce_limit",
         )
-        self.max_coalesce = max_coalesce
+        require(
+            type(lease_ttl_ms) is int and 100 <= lease_ttl_ms <= 300_000,
+            "invalid_lease_ttl",
+        )
+        self.max_coalesce, self.lease_ttl_ms = max_coalesce, lease_ttl_ms
         require(
             source.relations == catalog.relations, "source_catalog_relation_mismatch"
         )
         require(source.limits == publisher.authority.limits, "source_limit_mismatch")
-        source.validate_catalog(catalog)
+        source.validate_catalog(catalog, publisher.identity.schema)
         self.source, self.catalog, self.publisher = source, catalog, publisher
 
     def bootstrap(self) -> dict[str, Any]:
@@ -710,15 +707,21 @@ class PostgresWorker:
         # Read before the slot is created: every commit before this instant
         # is inside the exported snapshot, so it is a sound freshness mark.
         doc, observed_at = p.authority.view()
-        lease_ttl_ms = max(100, min(300_000, doc["expires"] - observed_at))
-        renew_at = time.monotonic()
+        # Renew to the configured TTL, never to the time that happened to be
+        # left when bootstrap started (that would keep a nearly expired lease
+        # nearly expired), and never shorten a longer lease the caller took.
+        remaining = doc["expires"] - observed_at
+        lease_ttl_ms = min(300_000, max(self.lease_ttl_ms, remaining))
+        # First due a third of the way into what is left now, then every
+        # third of the TTL each renewal grants.
+        renew_at = time.monotonic() + max(0, remaining) / 3000
         renew_every = lease_ttl_ms / 3000
 
         def keepalive() -> None:
             nonlocal renew_at
             if time.monotonic() >= renew_at:
-                # The existing fenced renew, to the TTL this lease was taken
-                # with: a lost or expired lease still fails by name.
+                # The existing fenced renew: a lost or expired lease still
+                # fails by name.
                 p.authority.renew(p.lease, lease_ttl_ms)
                 renew_at = time.monotonic() + renew_every
 
@@ -733,6 +736,7 @@ class PostgresWorker:
                 lambda _: None,
                 observed_at=observed_at,
                 poisoned=getattr(tables, "poisoned", None),
+                keepalive=keepalive,
             )
         self.source.acknowledge(p.authority, p.identity, offset)
         return receipt

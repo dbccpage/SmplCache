@@ -68,7 +68,28 @@ finite NUMERIC, Boolean, or binary-collated text/varchar types. Text columns
 use the built-in `pg_catalog."C"`/`"POSIX"` collation identities, not an arbitrary
 collation with the same name. PostgreSQL `AVG` stays at origin because its NUMERIC
 division/rounding contract is not reproduced by ambient Python Decimal division.
-This restriction also applies to join averages. Relation names
+This restriction also applies to join averages.
+
+PostgreSQL `numeric` admits `NaN` and `Infinity`, which exact Decimal arithmetic
+does not model, and wal2json prints them as `null`, indistinguishable from SQL
+`NULL`. The schema therefore has to settle it for every numeric column of a bound
+relation. A `NOT NULL` column is admitted: a WAL `null` there can only be a
+non-finite value and invalidates the bindings reading that relation
+(`source_numeric_nonfinite`) until a new snapshot. A nullable column is admitted
+only with a validated constraint of exactly one of these forms, under which a
+WAL `null` is SQL `NULL`:
+
+```sql
+CHECK (col > '-Infinity' AND col < 'Infinity')
+CHECK (col < 'Infinity' AND col > '-Infinity')
+CHECK (col IS NULL OR (col <> 'NaN' AND col NOT IN ('Infinity','-Infinity')))
+```
+
+Any other nullable numeric column makes every binding reading its relation
+invalid from bootstrap (`source_numeric_nonfinite_unverifiable`); other bindings
+and the namespace are unaffected. A non-finite value found by the snapshot
+invalidates the bindings on that relation the same way. Constraints are part of
+the schema fingerprint, so dropping one is a schema change. Relation names
 must be explicitly schema-qualified. The existing SQL/operator refusal
 boundaries still apply. Context parameters are bound before any cache seed.
 

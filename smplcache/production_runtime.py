@@ -69,6 +69,30 @@ GENERATION_BUDGET_REASONS = frozenset(
 # Decimal arithmetic cannot model. A relation holding one is refused for the
 # bindings that read it, never for the whole namespace.
 NONFINITE_NUMERIC_REASON = "source_numeric_nonfinite"
+# wal2json prints a non-finite numeric as ``null``. Where the schema neither
+# forbids NULL nor proves every value finite, a WAL null is ambiguous and no
+# later read of the table can tell what the row held at that commit.
+NONFINITE_UNVERIFIABLE_REASON = "source_numeric_nonfinite_unverifiable"
+
+# ``pg_get_constraintdef`` text (PostgreSQL 16) of the validated CHECK
+# constraints accepted as proof that a nullable numeric column is finite.
+# NaN sorts above Infinity, so the range forms reject it too. Matching is by
+# exact text: an unvalidated constraint ends in ``NOT VALID`` and anything
+# else that differs is simply not recognised (the binding is then refused).
+_FINITE_CHECKS = (
+    "CHECK ((({c} > '-Infinity'::numeric) AND ({c} < 'Infinity'::numeric)))",
+    "CHECK ((({c} < 'Infinity'::numeric) AND ({c} > '-Infinity'::numeric)))",
+    "CHECK ((({c} IS NULL) OR (({c} <> 'NaN'::numeric) AND ({c} <> ALL"
+    " (ARRAY['Infinity'::numeric, '-Infinity'::numeric])))))",
+)
+
+
+def _finite_checked(column: str, constraints: Sequence[Sequence[Any]]) -> bool:
+    accepted = {form.format(c=column) for form in _FINITE_CHECKS}
+    return any(
+        len(constraint) >= 2 and constraint[0] == "c" and constraint[1] in accepted
+        for constraint in constraints
+    )
 
 
 def event_units(payload: Mapping[str, Any]) -> int:
@@ -152,44 +176,65 @@ class RuntimeCatalog:
             "duplicate_or_empty_bindings",
         )
         self.bindings = tuple(bindings)
-        # relation -> numeric columns (and which are NOT NULL), plus a source
-        # probe; set by the source once it has read the catalog metadata.
-        self._numeric: dict[str, dict[str, bool]] = {}
-        self._nonfinite_probe: Callable[[str, str], bool] | None = None
+        # Set by the source once it has read the catalog metadata:
+        # relation -> NOT NULL numeric columns (a WAL null there is
+        # non-finite), and relation -> the first numeric column whose
+        # finiteness the schema does not guarantee.
+        self._not_null_numeric: dict[str, frozenset[str]] = {}
+        self._unverifiable_numeric: dict[str, str] = {}
 
-    def set_numeric_guard(
-        self,
-        metadata: Mapping[str, Any],
-        probe: Callable[[str, str], bool] | None = None,
-    ) -> None:
-        """Enable WAL-side non-finite numeric detection.
+    def set_numeric_guard(self, metadata: Mapping[str, Any]) -> None:
+        """Enable non-finite numeric refusal from the source schema alone.
 
         wal2json prints a NaN/Infinity numeric as ``null``, so in the WAL it is
-        indistinguishable from SQL NULL. In a NOT NULL numeric column a null
-        can only be non-finite. In a nullable column ``probe(relation, column)``
-        asks the source whether the relation currently holds a non-finite
-        value; the check is by present state, so a value inserted and removed
-        between two polls can not be seen.
+        indistinguishable from SQL NULL, and the table cannot be asked
+        afterwards: it has moved on from the commit being applied. The schema
+        (part of the identity fingerprint, re-checked on every peek) decides:
+
+        * NOT NULL numeric column: a WAL null can only be non-finite, so the
+          bindings reading the relation are refused when one appears
+          (``source_numeric_nonfinite``);
+        * nullable numeric column with a validated finite CHECK constraint
+          (``_FINITE_CHECKS``): a WAL null is SQL NULL;
+        * any other nullable numeric column: unverifiable, so every binding
+          reading the relation is published invalid from the start
+          (``source_numeric_nonfinite_unverifiable``).
+
+        All numeric columns of a relation count, not only those a query
+        names: this is the same whole-relation rule as the snapshot's.
         """
-        self._numeric = {
-            relation: {
-                col[0]: len(col) > 3 and col[3] is True
-                for col in meta["columns"]
-                if col[1] == "numeric"
-            }
-            for relation, meta in metadata.items()
-        }
-        self._nonfinite_probe = probe
+        not_null: dict[str, frozenset[str]] = {}
+        unverifiable: dict[str, str] = {}
+        for relation, meta in metadata.items():
+            numeric = [col for col in meta["columns"] if col[1] == "numeric"]
+            not_null[relation] = frozenset(
+                col[0] for col in numeric if len(col) > 3 and col[3] is True
+            )
+            open_columns = sorted(
+                col[0]
+                for col in numeric
+                if col[0] not in not_null[relation]
+                and not _finite_checked(col[0], meta.get("constraints", ()))
+            )
+            if open_columns:
+                unverifiable[relation] = open_columns[0]
+        self._not_null_numeric, self._unverifiable_numeric = not_null, unverifiable
+
+    def _unverifiable(self, binding: Binding) -> tuple[str, str] | None:
+        """First (relation, column) the schema cannot prove finite."""
+        for relation in sorted(binding.relations):
+            if relation in self._unverifiable_numeric:
+                return relation, self._unverifiable_numeric[relation]
+        return None
 
     def _nonfinite_in(
         self, binding: Binding, transactions: Sequence[Mapping[str, Any]]
     ) -> tuple[str, str] | None:
-        """First (relation, column) whose WAL value is an undetectable NaN."""
-        probed: dict[tuple[str, str], bool] = {}
+        """First (relation, column) with a WAL null in a NOT NULL numeric."""
         for payload in transactions:
             for change in payload["change"]:
                 relation = change["table"]
-                columns = self._numeric.get(relation)
+                columns = self._not_null_numeric.get(relation)
                 if relation not in binding.relations or not columns:
                     continue
                 pairs = list(
@@ -201,17 +246,8 @@ class RuntimeCatalog:
                         zip(old.get("keynames", ()), old.get("keyvalues", ()))
                     )
                 for name, value in pairs:
-                    if value is not None or name not in columns:
-                        continue
-                    if columns[name]:
+                    if value is None and name in columns:
                         return relation, name
-                    if self._nonfinite_probe is not None:
-                        if (relation, name) not in probed:
-                            probed[relation, name] = self._nonfinite_probe(
-                                relation, name
-                            )
-                        if probed[relation, name]:
-                            return relation, name
         return None
 
     @property
@@ -369,9 +405,12 @@ class RuntimeCatalog:
         acknowledge: Callable[[int], None],
         observed_at: int | None = None,
         poisoned: Mapping[str, str] | None = None,
+        keepalive: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """``poisoned`` maps a relation holding a non-finite numeric (NaN or
-        Infinity) to its column; bindings reading it are published invalid."""
+        Infinity) to its column; bindings reading it are published invalid.
+        ``keepalive`` is called before each binding is built, so a long
+        construction can renew the caller's lease."""
         require(
             publisher.identity.queries == self.fingerprint, "query_catalog_mismatch"
         )
@@ -395,9 +434,20 @@ class RuntimeCatalog:
                 binding.context.source_id == publisher.identity.source,
                 "context_source_mismatch",
             )
-            bad = sorted(rel for rel in binding.relations if rel in poisoned)
-            # A relation holding NaN/Infinity cannot be modelled exactly: only
-            # the bindings reading it are refused. Others keep publishing.
+            if keepalive is not None:
+                keepalive()
+            # A relation holding NaN/Infinity cannot be modelled exactly, and
+            # one whose schema cannot rule them out cannot be followed in the
+            # WAL: only the bindings reading it are refused. Others publish.
+            refusal: tuple[str, str, str] | None = None
+            for relation in sorted(binding.relations):
+                if relation in poisoned:
+                    refusal = (NONFINITE_NUMERIC_REASON, relation, poisoned[relation])
+                    break
+            unverifiable = self._unverifiable(binding)
+            if refusal is None and unverifiable is not None:
+                refusal = (NONFINITE_UNVERIFIABLE_REASON, *unverifiable)
+            bad = refusal is not None
             runtime = binding.build(
                 {rel: [] for rel in binding.relations} if bad else tables
             )
@@ -410,14 +460,14 @@ class RuntimeCatalog:
                 "valid": not bad,
                 "value": None if bad else _extract_runtime_values(runtime),
             }
-            if bad:
+            if refusal is not None:
                 receipts.append(
                     {
                         "key": binding.key,
                         "kind": "unsupported",
-                        "reason": NONFINITE_NUMERIC_REASON,
-                        "relation": bad[0],
-                        "column": poisoned[bad[0]],
+                        "reason": refusal[0],
+                        "relation": refusal[1],
+                        "column": refusal[2],
                     }
                 )
             encoded = self._account(encoded, outputs, snapshots, binding.key, limits)
@@ -447,16 +497,14 @@ class RuntimeCatalog:
     ) -> int:
         """Encode one binding's output and checkpoint, once, and add it up.
 
-        Re-encoding the accumulated generation per binding is O(B^2); the sum
-        of the pieces is the early bound and ``Publisher.publish`` still
-        enforces every limit on the whole generation.
+        Re-encoding the accumulated generation per binding is O(B^2). The sum
+        of the two value encodings alone is a lower bound on the encoded
+        generation (which also carries keys and framing), so this early check
+        never refuses a generation that fits; ``Authority.publish`` enforces
+        the exact limit on the whole generation.
         """
-        encoded += len(
-            encode(
-                {"outputs": {key: outputs[key]}, "snapshot": {key: snapshots[key]}},
-                limits,
-            ).encode()
-        )
+        encoded += len(encode(outputs[key], limits).encode())
+        encoded += len(encode(snapshots[key], limits).encode())
         require(encoded <= limits.max_bytes, "state_bytes_limit")
         return encoded
 
@@ -691,7 +739,10 @@ class RuntimeCatalog:
                     encoded, outputs, snapshots, binding.key, limits
                 )
                 continue
-            nonfinite = self._nonfinite_in(binding, normalized_all)
+            # The static schema refusal comes first: it also covers a
+            # generation bootstrapped before the guard was set.
+            unverifiable = self._unverifiable(binding)
+            nonfinite = unverifiable or self._nonfinite_in(binding, normalized_all)
             if nonfinite is not None:
                 # Refused for this binding only; it stays invalid (even if the
                 # value is later updated to a number) until a new snapshot.
@@ -705,7 +756,11 @@ class RuntimeCatalog:
                     {
                         "key": binding.key,
                         "kind": "unsupported",
-                        "reason": NONFINITE_NUMERIC_REASON,
+                        "reason": (
+                            NONFINITE_UNVERIFIABLE_REASON
+                            if unverifiable is not None
+                            else NONFINITE_NUMERIC_REASON
+                        ),
                         "relation": nonfinite[0],
                         "column": nonfinite[1],
                     }

@@ -187,16 +187,36 @@ def test_bootstrap_nan_refuses_only_the_binding_on_that_relation(tmp_path):
     } in manifest["receipts"]
 
 
-def test_wal_null_in_not_null_numeric_is_nan_and_probe_decides_nullable(tmp_path):
+FINITE_CHECK = [
+    "c",
+    "CHECK (((amount > '-Infinity'::numeric) AND (amount < 'Infinity'::numeric)))",
+    False,
+]
+
+
+def guarded(metadata, **columns):
+    """Per relation: "not_null", "checked" or "open" for its amount column."""
+    for relation, mode in columns.items():
+        name = "public." + relation
+        metadata[name] = dict(metadata[name])
+        if mode == "not_null":
+            metadata[name]["columns"] = [
+                [*c[:3], True] if c[0] == "amount" else c for c in COLUMNS
+            ]
+        elif mode == "checked":
+            metadata[name]["constraints"] = [["p", "PRIMARY KEY (id)", False]] + [
+                FINITE_CHECK
+            ]
+    return metadata
+
+
+def test_wal_null_is_nonfinite_in_not_null_and_sql_null_under_a_finite_check(tmp_path):
     cat, p, metadata = two_relation_catalog(tmp_path)
-    notnull = [[*c[:3], True] if c[0] == "amount" else c for c in COLUMNS]
-    metadata["public.other"]["columns"] = notnull
-    probed = []
-    cat.set_numeric_guard(
-        metadata, lambda relation, column: probed.append((relation, column)) or True
-    )
+    cat.set_numeric_guard(guarded(metadata, items="checked", other="not_null"))
     cat.bootstrap(p, {"public.items": [], "public.other": []}, 10, lambda _: None)
-    # NOT NULL numeric column: wal2json's null can only be NaN, no probe needed.
+    out = p.authority.view()[0]["manifest"]["outputs"]
+    assert out["a"]["valid"] is True and out["b"]["valid"] is True
+    # NOT NULL numeric column: wal2json's null can only be non-finite.
     cat.apply(
         p,
         {"xid": 1, "change": [wal("other", [1, 1, None])]},
@@ -204,52 +224,158 @@ def test_wal_null_in_not_null_numeric_is_nan_and_probe_decides_nullable(tmp_path
         10,
         lambda _: None,
     )
-    out = p.authority.view()[0]["manifest"]["outputs"]
+    manifest = p.authority.view()[0]["manifest"]
+    out = manifest["outputs"]
     assert out["b"]["valid"] is False and out["a"]["valid"] is True
-    assert probed == []
-    # Nullable numeric column: ambiguous null, the source probe is asked.
+    assert {
+        "key": "b",
+        "kind": "unsupported",
+        "reason": "source_numeric_nonfinite",
+        "relation": "public.other",
+        "column": "amount",
+    } in manifest["receipts"]
+    # Nullable column whose CHECK proves it finite: a null is SQL NULL, and
+    # the binding keeps its exact value (SUM ignores NULL).
     cat.apply(
         p,
-        {"xid": 2, "change": [wal("items", [1, 1, None])]},
+        {
+            "xid": 2,
+            "change": [wal("items", [1, 1, None]), wal("items", [2, 1, 7])],
+        },
         30,
         20,
         lambda _: None,
     )
     out = p.authority.view()[0]["manifest"]["outputs"]
-    assert probed == [("public.items", "amount")]
-    assert out["a"]["valid"] is False
+    assert out["a"] == {
+        "context": out["a"]["context"],
+        "valid": True,
+        "value": {(): Decimal(7)},
+    }
 
 
-def test_wal_nullable_null_without_nan_stays_valid_and_nan_removal_does_not_heal(
-    tmp_path,
-):
+def test_nullable_numeric_without_finite_proof_is_unsupported_from_bootstrap(tmp_path):
+    """A WAL null in such a column could be NaN, and the table cannot be
+    asked what it held at that commit: the binding is never certified."""
     cat, p, metadata = two_relation_catalog(tmp_path)
-    state = {"nan": False}
-    cat.set_numeric_guard(metadata, lambda relation, column: state["nan"])
+    cat.set_numeric_guard(guarded(metadata, other="checked"))
+    tables = {
+        "public.items": [{"id": 1, "tenant_id": 1, "amount": Decimal(3)}],
+        "public.other": [{"id": 1, "tenant_id": 1, "amount": Decimal(4)}],
+    }
+    cat.bootstrap(p, tables, 10, lambda _: None)
+    manifest = p.authority.view()[0]["manifest"]
+    assert manifest["outputs"]["a"]["valid"] is False
+    assert manifest["outputs"]["a"]["value"] is None
+    assert manifest["outputs"]["b"]["value"] == {(): Decimal(4)}
+    assert {
+        "key": "a",
+        "kind": "unsupported",
+        "reason": "source_numeric_nonfinite_unverifiable",
+        "relation": "public.items",
+        "column": "amount",
+    } in manifest["receipts"]
+    # Finite writes do not re-admit it; the other binding keeps flowing.
+    cat.apply(
+        p,
+        {"xid": 1, "change": [wal("items", [2, 1, 5]), wal("other", [2, 1, 6])]},
+        20,
+        10,
+        lambda _: None,
+    )
+    out = p.authority.view()[0]["manifest"]["outputs"]
+    assert out["a"]["valid"] is False and out["a"]["value"] is None
+    assert out["b"]["value"] == {(): Decimal(10)}
+
+
+def test_guard_set_after_bootstrap_refuses_the_unverifiable_binding_on_apply(tmp_path):
+    """A generation published before the guard existed is not trusted on."""
+    cat, p, metadata = two_relation_catalog(tmp_path)
+    cat.bootstrap(p, {"public.items": [], "public.other": []}, 10, lambda _: None)
+    assert p.authority.view()[0]["manifest"]["outputs"]["a"]["valid"] is True
+    cat.set_numeric_guard(guarded(metadata, other="checked"))
+    cat.apply(
+        p, {"xid": 1, "change": [wal("other", [1, 1, 2])]}, 20, 10, lambda _: None
+    )
+    manifest = p.authority.view()[0]["manifest"]
+    assert manifest["outputs"]["a"]["valid"] is False
+    assert manifest["outputs"]["b"]["value"] == {(): Decimal(2)}
+    assert [r["reason"] for r in manifest["receipts"] if r.get("key") == "a"] == [
+        "source_numeric_nonfinite_unverifiable"
+    ]
+
+
+def test_nonfinite_removal_does_not_heal_the_binding(tmp_path):
+    cat, p, metadata = two_relation_catalog(tmp_path)
+    cat.set_numeric_guard(guarded(metadata, items="not_null", other="not_null"))
     cat.bootstrap(p, {"public.items": [], "public.other": []}, 10, lambda _: None)
     cat.apply(
-        p, {"xid": 1, "change": [wal("items", [1, 1, None])]}, 20, 10, lambda _: None
-    )
-    assert p.authority.view()[0]["manifest"]["outputs"]["a"]["valid"] is True
-    state["nan"] = True
-    cat.apply(
-        p,
-        {"xid": 2, "change": [wal("items", [2, 1, None])]},
-        30,
-        20,
-        lambda _: None,
+        p, {"xid": 1, "change": [wal("items", [2, 1, None])]}, 20, 10, lambda _: None
     )
     assert p.authority.view()[0]["manifest"]["outputs"]["a"]["valid"] is False
     # NaN replaced by a number: automatic recovery is not attempted; only a new
     # snapshot (bootstrap) re-admits the binding.
-    state["nan"] = False
     cat.apply(
         p,
         {"xid": 3, "change": [wal("items", [2, 1, 7], [2, 1, None])]},
         40,
-        30,
+        20,
         lambda _: None,
     )
+    out = p.authority.view()[0]["manifest"]["outputs"]
+    assert out["a"]["valid"] is False and out["b"]["valid"] is True
+
+
+@pytest.mark.parametrize(
+    "definition, proves",
+    [
+        (
+            "CHECK (((amount > '-Infinity'::numeric) AND (amount < 'Infinity'::numeric)))",
+            True,
+        ),
+        (
+            "CHECK (((amount < 'Infinity'::numeric) AND (amount > '-Infinity'::numeric)))",
+            True,
+        ),
+        (
+            "CHECK (((amount IS NULL) OR ((amount <> 'NaN'::numeric) AND (amount <> ALL"
+            " (ARRAY['Infinity'::numeric, '-Infinity'::numeric])))))",
+            True,
+        ),
+        # Not validated: existing rows were never checked.
+        (
+            "CHECK (((amount > '-Infinity'::numeric) AND (amount < 'Infinity'::numeric)))"
+            " NOT VALID",
+            False,
+        ),
+        # Another column, a weaker predicate, or an escape hatch prove nothing.
+        (
+            "CHECK (((other > '-Infinity'::numeric) AND (other < 'Infinity'::numeric)))",
+            False,
+        ),
+        ("CHECK ((amount < 'Infinity'::numeric))", False),
+        ("CHECK ((amount <> 'NaN'::numeric))", False),
+        (
+            "CHECK ((((amount > '-Infinity'::numeric) AND (amount < 'Infinity'::numeric))"
+            " OR (tenant_id = 1)))",
+            False,
+        ),
+    ],
+)
+def test_only_exact_validated_finite_checks_prove_a_column_finite(definition, proves):
+    assert runtime._finite_checked("amount", [["c", definition, False]]) is proves
+    # The same text on a non-CHECK constraint row is not a proof.
+    assert runtime._finite_checked("amount", [["t", definition, False]]) is False
+
+
+def test_every_numeric_column_of_the_relation_needs_a_proof(tmp_path):
+    """Whole-relation rule: an unread nullable numeric column still counts."""
+    cat, p, metadata = two_relation_catalog(tmp_path)
+    metadata = guarded(metadata, items="checked", other="checked")
+    metadata["public.items"]["columns"] = [*COLUMNS, ["rate", "numeric", -1, False]]
+    cat.set_numeric_guard(metadata)
+    assert cat._unverifiable_numeric == {"public.items": "rate"}
+    cat.bootstrap(p, {"public.items": [], "public.other": []}, 10, lambda _: None)
     out = p.authority.view()[0]["manifest"]["outputs"]
     assert out["a"]["valid"] is False and out["b"]["valid"] is True
 
@@ -261,9 +387,7 @@ def test_wal_null_old_value_in_not_null_numeric_refuses_the_binding(tmp_path):
     """The pre-image counts too: an UPDATE/DELETE whose old NOT NULL numeric
     is null (a non-finite value under wal2json) refuses the binding."""
     cat, p, metadata = two_relation_catalog(tmp_path)
-    notnull = [[*c[:3], True] if c[0] == "amount" else c for c in COLUMNS]
-    metadata["public.other"]["columns"] = notnull
-    cat.set_numeric_guard(metadata, lambda relation, column: False)
+    cat.set_numeric_guard(guarded(metadata, items="checked", other="not_null"))
     cat.bootstrap(p, {"public.items": [], "public.other": []}, 10, lambda _: None)
     cat.apply(
         p,
@@ -287,3 +411,90 @@ def test_binding_accounting_refuses_by_name_before_publish(tmp_path):
     assert RuntimeCatalog._account(0, outputs, snapshots, "k", limits) == piece
     with pytest.raises(production.ProductionError, match="state_bytes_limit"):
         RuntimeCatalog._account(piece, outputs, snapshots, "k", limits)
+
+
+def _bootstrap_outcome(tmp_path, count, row_count, max_bytes):
+    limits = production.Limits(max_bytes=max_bytes)
+    cat = RuntimeCatalog(tenant_bindings(count))
+    identity = Identity(
+        "pg",
+        "instance",
+        "slot",
+        cat.fingerprint,
+        "schema",
+        "policy",
+        binary_fingerprint(),
+    )
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    authority = Authority.sqlite(str(tmp_path / "state.db"), "scale", limits=limits)
+    lease = authority.acquire(identity, "worker", 300_000)
+    publisher = Publisher(
+        authority,
+        identity,
+        lease,
+        RedisMirror(fakeredis.FakeRedis(), "scale", limits=limits),
+    )
+    table = [
+        {"id": i, "tenant_id": i % count, "amount": Decimal(i)}
+        for i in range(1, row_count + 1)
+    ]
+    try:
+        cat.bootstrap(publisher, {"public.items": table}, 10, lambda _: None)
+    except production.ProductionError as exc:
+        return str(exc)
+    return None
+
+
+@pytest.mark.parametrize("count, row_count", [(1, 10), (64, 200), (128, 50)])
+def test_per_binding_accounting_keeps_the_whole_generation_byte_limit(
+    tmp_path, monkeypatch, count, row_count
+):
+    """The running per-binding total is only an early bound: the smallest
+    ``max_bytes`` that admits a generation is the one the authority's
+    whole-generation check sets, exactly, and one byte less is refused."""
+    real = RuntimeCatalog._account
+    with monkeypatch.context() as patched:
+        # Reference: no early accounting at all, only Authority.publish.
+        patched.setattr(
+            RuntimeCatalog, "_account", staticmethod(lambda encoded, *_: encoded)
+        )
+        low, high = 1000, 8 * 1024 * 1024
+        assert _bootstrap_outcome(tmp_path / "top", count, row_count, high) is None
+        step = 0
+        while low < high:
+            middle = (low + high) // 2
+            step += 1
+            if _bootstrap_outcome(tmp_path / f"s{step}", count, row_count, middle):
+                low = middle + 1
+            else:
+                high = middle
+    assert RuntimeCatalog._account is real
+    assert _bootstrap_outcome(tmp_path / "at", count, row_count, low) is None
+    assert (
+        _bootstrap_outcome(tmp_path / "under", count, row_count, low - 1)
+        == "state_bytes_limit"
+    )
+
+
+def test_bootstrap_calls_keepalive_before_each_binding(tmp_path):
+    cat, p = make(tmp_path, tenant_bindings(5))
+    beats = []
+    cat.bootstrap(
+        p,
+        {"public.items": rows(8)},
+        10,
+        lambda _: None,
+        keepalive=lambda: beats.append(1),
+    )
+    assert len(beats) == 5
+
+
+def test_bootstrap_keepalive_failure_publishes_nothing(tmp_path):
+    cat, p = make(tmp_path, tenant_bindings(3))
+
+    def lost():
+        raise production.ProductionError("stale_or_expired_owner")
+
+    with pytest.raises(production.ProductionError, match="stale_or_expired_owner"):
+        cat.bootstrap(p, {"public.items": rows(8)}, 10, lambda _: None, keepalive=lost)
+    assert p.authority.view()[0]["manifest"] is None

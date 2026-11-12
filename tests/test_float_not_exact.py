@@ -96,7 +96,10 @@ def test_float_row_keys_keep_identity():
 
 def test_sqlite_real_sum_is_refused_not_rounded_to_a_decimal():
     substrate = ColdRebuildSubstrate()
-    substrate.conn.execute("CREATE TABLE amounts(amount REAL)")
+    # Untyped: SQLite keeps each value as written, so the stored kinds are
+    # the written ones (a REAL column the adapter did not seed is refused
+    # earlier, as unknown_source_provenance).
+    substrate.conn.execute("CREATE TABLE amounts(amount)")
     substrate.conn.executemany("INSERT INTO amounts VALUES (?)", [(0.1,), (0.2,)])
     native = substrate.conn.execute("SELECT SUM(amount) FROM amounts").fetchone()[0]
     assert native == 0.1 + 0.2 != 0.3  # the engine's binary sum
@@ -106,6 +109,6 @@ def test_sqlite_real_sum_is_refused_not_rounded_to_a_decimal():
 
 def test_sqlite_exact_sum_still_seeds():
     substrate = ColdRebuildSubstrate()
-    substrate.conn.execute("CREATE TABLE amounts(amount INTEGER)")
+    substrate.conn.execute("CREATE TABLE amounts(amount)")  # untyped, as above
     substrate.conn.executemany("INSERT INTO amounts VALUES (?)", [(1,), (2,)])
     assert substrate.query_group_state(SUM) == {(): (Decimal(3), 2, 2)}

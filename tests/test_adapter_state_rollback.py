@@ -5,8 +5,9 @@
 - A write, a reseed or a cold read that fails leaves the column lists, the
   exact-decimal and float column sets, the written-behind-the-adapter marks
   and the fingerprints as they were before it.
-- A failure inside the caller's own open transaction cannot be rolled back
-  by the adapter: the table is compared again before it is trusted.
+- A failure inside the caller's own open transaction is undone by a
+  savepoint on SQLite. Where none can be taken (DuckDB), what the adapter
+  knew is restored and the table is compared again before it is trusted.
 - The table definition a fingerprint carries is the table the adapter's
   SQL resolves, with its collations and constraints.
 - A fingerprint that cannot be taken is an error or a refusal, never a pass.

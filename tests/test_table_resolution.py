@@ -98,19 +98,17 @@ def test_sqlite_trigger_named_like_the_table_is_not_its_definition():
     _refused(sub)
 
 
-def test_sqlite_temporary_trigger_rewriting_adapter_writes_is_refused():
+@pytest.mark.parametrize("kind", ["TEMP TRIGGER", "TRIGGER"])
+def test_sqlite_trigger_added_to_the_table_is_refused(kind):
     sub = _seeded()
     sub.conn.execute(
-        "CREATE TEMP TRIGGER bump AFTER INSERT ON main.amounts "
+        f"CREATE {kind} bump AFTER INSERT ON main.amounts "
         "BEGIN UPDATE amounts SET n = n + 100 WHERE id = new.id; END"
     )
     sub.conn.commit()
-    # The trigger alone changes no row and no resolution.
-    assert sub.query_group_state(BY_NAME) == EXACT
-    sub.apply_write_event(
-        WriteEvent("amounts", new={"id": 3, "name": "b", "n": 40}), pk_col="id"
-    )
-    _refused(sub, SUM_N)
+    # Its triggers are part of the table's definition: one added behind the
+    # adapter refuses the table before it has rewritten any row.
+    _refused(sub)
 
 
 def test_sqlite_attached_database_with_the_same_table_name_does_not_shadow():

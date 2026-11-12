@@ -1,6 +1,9 @@
 # License: Proprietary — All Rights Reserved (Source-Available for Non-Commercial Evaluation Only).
 # Copyright: Copyright 2026 Jeremy Carroll
-"""Every write behind the adapter is detected, and only its table is refused.
+"""A write behind the adapter refuses its own table, and only that table.
+
+What detects it is per backend (see test_write_provenance.py for the SQLite
+write audit and the DuckDB limit); these cases change what is stored.
 
 - DuckDB: in-place updates, count-preserving delete+insert and table swaps
   change the table's content fingerprint (row counts alone miss them).

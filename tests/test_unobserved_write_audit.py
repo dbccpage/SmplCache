@@ -8,8 +8,10 @@
   ``20``. The original source type is unrecoverable, so after an unobserved
   write the integer columns are refused for SUM and group keys.
 - RD-9.3: DuckDB silently casts a DOUBLE into DECIMAL(38,10). DuckDB has no
-  change counter, so row-count drift is the detector; in-place UPDATEs of
-  existing rows are outside it (documented on the substrate).
+  change counter or triggers: the content fingerprint (row count, hash sum
+  and hash xor, with the DDL) detects a write that changes what is stored,
+  including an in-place UPDATE; one whose stored result is identical is not
+  detected (pinned in test_write_provenance.py).
 """
 
 from decimal import Decimal

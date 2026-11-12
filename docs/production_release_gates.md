@@ -92,6 +92,24 @@ readers and about 20 writes/s, a strict hit rate of at least 90%, and strict
 p50 and p99 latency no higher than origin SQL at the same load, with no worker
 errors. Strict mode stays unqualified until this passes on the review head.
 
+The checker requires version-1 strict reports configured for 8 readers, at least
+15 seconds per phase and a 0.05-second write interval. It checks finite,
+nonnegative, ordered latency statistics, positive sample counts, matching
+hit/read/reason counts, at least one cache-phase commit and an explicit empty
+worker-error list. Missing, malformed or duplicated JSON fields and repeated
+reports (including copies with different formatting) fail qualification. Tests
+in `tests/test_read_contention_qualification.py` pin these refusal boundaries.
+
+Exit status 0 qualifies only the supplied measurements. Distinct report contents
+do not prove independent runs, correct answers, a controlled host or a particular
+revision. The version-1 report records the configured writer cadence and
+cache-phase commit count, but not the origin-phase commit count or actual phase
+durations. Consequently this checker cannot verify matched achieved write rates.
+Retain the native correctness-test result and run manifest, and verify the
+measured write load and experiment independence separately before making a
+performance claim. These checks do not close issue #28's competitive benchmark
+or production release gates.
+
 ## Reproducible competitive comparison
 
 No competitive result is claimed by Phase 7. Use the current

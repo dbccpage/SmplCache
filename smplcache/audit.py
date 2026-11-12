@@ -341,10 +341,27 @@ def normalize_receipt(raw: Any) -> dict[str, Any]:
     }
 
 
+_REFUSED_BINDING_FIELDS = frozenset({"key", "kind", *_PRODUCTION_UNSUPPORTED_FIELDS})
+
+
+def _refused_binding_form(receipt: Any) -> bool:
+    """The refused-binding receipt (``{key, kind: "unsupported", reason,
+    relation, column}``, optionally with its ``offset``): no certificate.
+    A runtime decision receipt of kind UNSUPPORTED carries a certificate
+    with its own clock and is not this form."""
+    return (
+        isinstance(receipt, Mapping)
+        and receipt.get("kind") == "unsupported"
+        and set(receipt) - {_GENERATION_OFFSET} == _REFUSED_BINDING_FIELDS
+    )
+
+
 def manifest_receipts(manifest: Any) -> Iterator[dict[str, Any]]:
     """The receipts of one generation manifest, then its commit receipt.
 
-    A refused-binding receipt is placed by its own ``offset``: the offset of
+    A refused-binding receipt (exactly ``key``, ``kind: "unsupported"``,
+    ``reason``, ``relation``, ``column`` and an optional ``offset``; any other
+    receipt is yielded unchanged) is placed by its own ``offset``: the offset of
     the transaction that refused the binding. Under coalescing that is at or
     before the generation's commit offset, so a present ``offset`` must be an
     integer with ``0 <= offset <= manifest["offset"]``; it is kept as it is, and
@@ -361,7 +378,7 @@ def manifest_receipts(manifest: Any) -> Iterator[dict[str, Any]]:
     ):
         raise AuditError("audit_manifest_invalid")
     for receipt in manifest["receipts"]:
-        if isinstance(receipt, Mapping) and receipt.get("kind") == "unsupported":
+        if _refused_binding_form(receipt):
             if _GENERATION_OFFSET not in receipt:
                 receipt = {**receipt, _GENERATION_OFFSET: manifest["offset"]}
             elif (

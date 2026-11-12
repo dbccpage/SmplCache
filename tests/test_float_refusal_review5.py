@@ -260,6 +260,13 @@ def test_duckdb_row_reads_return_the_rows_the_table_holds(make, path):
     run, expected = _PATHS[path]
     sub = make("duckdb")
     try:
+        if make is _unseeded:
+            # Every column of an unseeded DuckDB table is unknown provenance
+            # (PR #62): no row of it is certified.
+            with pytest.raises(SourceTypeRefused) as raised:
+                run(sub)
+            assert raised.value.reason == "unknown_source_provenance"
+            return
         got = run(sub)
         if path == "topk":
             assert [(row[0], row[-1]) for row in got] == expected, got
@@ -278,7 +285,8 @@ def test_duckdb_count_distinct_without_a_text_profile_is_still_refused():
         decision, cache, rebuilt = sub.process_or_rebuild(_distinct(None), cache, event)
         assert decision.kind == DecisionKind.UNSUPPORTED and rebuilt is False
         assert cache.values == {}
-        assert cache.uncacheable_reason == "stateful_value_type_or_collation_unverified"
+        # PR #62: every column of an unseeded DuckDB table is unknown.
+        assert cache.uncacheable_reason == "unknown_source_provenance"
     finally:
         sub.close()
 
@@ -295,7 +303,13 @@ def test_no_statement_runs_between_a_read_and_its_rows(backend, make, path):
     recording = _Recording(sub.conn)
     sub.conn = recording
     try:
-        run(sub)
+        try:
+            run(sub)
+        except SourceTypeRefused as refused:
+            # PR #62: every column of an unseeded DuckDB table is unknown.
+            # The rows were still read before any other statement.
+            assert (backend, make) == ("duckdb", _unseeded)
+            assert refused.reason == "unknown_source_provenance"
         assert recording.interleaved() == []
     finally:
         sub.conn = recording._conn
@@ -334,6 +348,12 @@ def _hidden(variant):
             "CREATE TEMP TRIGGER t AFTER INSERT ON amounts BEGIN "
             "UPDATE amounts SET amount = 0.1 WHERE rowid = NEW.rowid; END"
         )
+    elif variant == "upper-case main trigger":
+        # The catalog keeps the trigger's table name as written.
+        schema, statement = "main", (
+            "CREATE TRIGGER t AFTER INSERT ON AMOUNTS BEGIN "
+            "UPDATE amounts SET amount = 0.1 WHERE rowid = NEW.rowid; END"
+        )
     else:
         schema, statement = "main", (
             "CREATE TRIGGER t AFTER INSERT ON amounts BEGIN "
@@ -353,6 +373,7 @@ _HIDDEN = [
     "exact temp view",
     "temp trigger",
     "main trigger",
+    "upper-case main trigger",
 ]
 
 
@@ -542,14 +563,17 @@ def test_catalog_check_compares_the_name_the_sql_reads(shape):
 
 
 @pytest.mark.parametrize("kind", ["VIRTUAL", "STORED"])
-def test_untyped_generated_column_of_an_unseeded_table_is_answered(kind):
+def test_untyped_generated_column_of_an_unseeded_table_is_refused_by_provenance(kind):
     # Mutant X2: PRAGMA table_info omits a generated column, which would then
-    # be refused as missing.
+    # be refused as missing (unverified_column_type). PR #62 refuses every
+    # generated column of an unseeded table as unknown provenance.
     sub = _plain(
         f"CREATE TABLE amounts(id, a, amount GENERATED ALWAYS AS (a) {kind})",
         "INSERT INTO amounts(id, a) VALUES (1, 2), (2, 3)",
     )
-    assert sub.query_group_state(SUM) == {(): (Decimal(5), 2, 2)}
+    with pytest.raises(SourceTypeRefused) as raised:
+        sub.query_group_state(SUM)
+    assert raised.value.reason == "unknown_source_provenance"
 
 
 # --- the declared-type layer on its own -----------------------------------

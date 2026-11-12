@@ -102,7 +102,9 @@ def _only_kelvin(backend):
     sub = ColdRebuildSubstrate(backend=backend)
     text = "TEXT" if backend == "sqlite" else "VARCHAR"
     sub.conn.execute(f"CREATE TABLE t(id {text}, {_quoted(KELVIN)} {text})")
-    sub.conn.execute("INSERT INTO t VALUES ('1', 'x'), ('2', 'y')")
+    # Plain-text ids: numeric-looking text in an unseeded TEXT column is
+    # unknown provenance (PR #62), which would refuse TopK before the name.
+    sub.conn.execute("INSERT INTO t VALUES ('p', 'x'), ('q', 'y')")
     return sub
 
 
@@ -184,11 +186,13 @@ def test_a_column_only_python_folds_to_the_shapes_name_is_refused(backend, path)
     # The relation has no column k (KELVIN SIGN is another letter to both
     # engines): the SQL would read the literal 'k' (SQLite) or fail to bind.
     sub = _only_kelvin(backend)
+    # Every column of an unseeded DuckDB table is unknown provenance (PR
+    # #62), which is checked first; SQLite reaches the name refusal.
+    reason = (
+        "unknown_source_provenance" if backend == "duckdb" else "unverified_column_type"
+    )
     try:
-        assert _outcome(lambda: _kelvin_paths("t")[path](sub)) == (
-            "refused",
-            "unverified_column_type",
-        )
+        assert _outcome(lambda: _kelvin_paths("t")[path](sub)) == ("refused", reason)
     finally:
         sub.close()
 

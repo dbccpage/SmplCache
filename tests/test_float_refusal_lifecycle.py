@@ -103,16 +103,25 @@ def _external_amounts(declared, rows):
     return ColdRebuildSubstrate(connection=conn)
 
 
-def test_external_text_amount_is_source_type_refused_not_plain_type_error():
-    sub = _external_amounts("TEXT", [(1, "0.1")])
+@pytest.mark.parametrize(
+    "text, reason",
+    [
+        ("abc", "invalid_evidence_type"),
+        # PR #62: numeric-looking text in an unseeded TEXT column may have
+        # been written as a number, so its provenance is unknown.
+        ("0.1", "unknown_source_provenance"),
+    ],
+)
+def test_external_text_amount_is_source_type_refused_not_plain_type_error(text, reason):
+    sub = _external_amounts("TEXT", [(1, text)])
     with pytest.raises(SourceTypeRefused) as info:
         sub.query_group_state(SUM)
-    assert info.value.reason == "invalid_evidence_type"
+    assert info.value.reason == reason
     cache = AggregateCache(SUM)
     event = WriteEvent("amounts", new={"id": 9, "amount": Decimal(1)}, event_id="e1")
     decision, cache, rebuilt = sub.process_or_rebuild(SUM, cache, event, pk_col="id")
     assert decision.kind == DecisionKind.UNSUPPORTED and rebuilt is False
-    assert cache.uncacheable_reason == "invalid_evidence_type"
+    assert cache.uncacheable_reason == reason
 
 
 def test_external_all_null_real_amount_refuses_real_affinity():

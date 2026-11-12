@@ -618,10 +618,10 @@ def test_sqlite_rebuild_join_manager_failure_rolls_back() -> None:
 
     orig_fetch = sub.fetch_table_rows
 
-    def fail_fetch(rel: str) -> list[dict[str, Any]]:
+    def fail_fetch(rel: str, **kwargs: Any) -> list[dict[str, Any]]:
         if rel == "customers":
             raise RuntimeError("Simulated DB connection reset during fetch")
-        return orig_fetch(rel)
+        return orig_fetch(rel, **kwargs)
 
     sub.fetch_table_rows = fail_fetch
     with pytest.raises(
@@ -657,10 +657,10 @@ def test_duckdb_rebuild_join_manager_failure_rolls_back() -> None:
 
     orig_fetch = sub.fetch_table_rows
 
-    def fail_fetch(rel: str) -> list[dict[str, Any]]:
+    def fail_fetch(rel: str, **kwargs: Any) -> list[dict[str, Any]]:
         if rel == "customers":
             raise RuntimeError("DuckDB simulated query execution timeout")
-        return orig_fetch(rel)
+        return orig_fetch(rel, **kwargs)
 
     sub.fetch_table_rows = fail_fetch
     with pytest.raises(RuntimeError, match="DuckDB simulated query execution timeout"):
@@ -692,10 +692,10 @@ def test_sqlite_rebuild_pool_failure_rolls_back() -> None:
 
     orig_fetch = sub.fetch_table_rows
 
-    def fail_fetch(rel: str) -> list[dict[str, Any]]:
+    def fail_fetch(rel: str, **kwargs: Any) -> list[dict[str, Any]]:
         if rel == "customers":
             raise RuntimeError("Simulated failure fetching customers")
-        return orig_fetch(rel)
+        return orig_fetch(rel, **kwargs)
 
     sub.fetch_table_rows = fail_fetch
     with pytest.raises(RuntimeError, match="Simulated failure fetching customers"):
@@ -729,10 +729,10 @@ def test_duckdb_rebuild_pool_failure_rolls_back() -> None:
 
     orig_fetch = sub.fetch_table_rows
 
-    def fail_fetch(rel: str) -> list[dict[str, Any]]:
+    def fail_fetch(rel: str, **kwargs: Any) -> list[dict[str, Any]]:
         if rel == "customers":
             raise RuntimeError("Simulated failure fetching customers on DuckDB")
-        return orig_fetch(rel)
+        return orig_fetch(rel, **kwargs)
 
     sub.fetch_table_rows = fail_fetch
     with pytest.raises(
@@ -766,7 +766,7 @@ def test_sqlite_rebuild_shape_failure_rolls_back() -> None:
 
     orig_fetch = sub.fetch_table_rows
 
-    def fail_fetch(rel: str) -> list[dict[str, Any]]:
+    def fail_fetch(rel: str, **kwargs: Any) -> list[dict[str, Any]]:
         raise RuntimeError("Simulated fetch error in rebuild_shape")
 
     sub.fetch_table_rows = fail_fetch
@@ -800,7 +800,7 @@ def test_duckdb_rebuild_shape_failure_rolls_back() -> None:
 
     orig_fetch = sub.fetch_table_rows
 
-    def fail_fetch(rel: str) -> list[dict[str, Any]]:
+    def fail_fetch(rel: str, **kwargs: Any) -> list[dict[str, Any]]:
         raise RuntimeError("Simulated DuckDB fetch error in rebuild_shape")
 
     sub.fetch_table_rows = fail_fetch

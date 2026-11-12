@@ -437,7 +437,9 @@ def test_catalog_unreadable_from_the_seed_on_is_never_the_adapters():
         sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
     with pytest.raises(SourceTypeRefused) as raised:
         sub.query_group_state(SUM)
-    assert raised.value.reason == "unverified_column_type"
+    # PR #62: an unseeded table whose metadata cannot be read is unknown
+    # provenance, checked before the catalog columns.
+    assert raised.value.reason == "unknown_source_provenance"
 
 
 @duckdb_only

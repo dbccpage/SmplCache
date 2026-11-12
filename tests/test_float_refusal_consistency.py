@@ -607,18 +607,20 @@ def test_duckdb_non_numeric_amount_is_refused_not_a_binder_error(declared, value
         with pytest.raises(SourceTypeRefused) as raised:
             sub.query_group_state(SUM)
         assert not isinstance(raised.value, FloatNotExact)
-        assert raised.value.reason == "invalid_evidence_type"
+        # PR #62: every column of an unseeded DuckDB table is unknown
+        # provenance, checked before the declared type.
+        assert raised.value.reason == "unknown_source_provenance"
         cache = AggregateCache(SUM)
         decision, cache, rebuilt = sub.process_or_rebuild(
             SUM, cache, _amount_event("e1")
         )
         assert decision.reason == "uncacheable_source_type" and rebuilt is False
-        assert cache.uncacheable_reason == "invalid_evidence_type"
+        assert cache.uncacheable_reason == "unknown_source_provenance"
         registry = RegisteredShapesRegistry(InMemoryStoreAdapter())
         registry.register_shape(SUM, runtime_state=AggregateCache(SUM), substrate=sub)
         (result,) = registry.process_write_event(_amount_event("e2"))
         assert result["rebuild_reason"] == "uncacheable_source_type"
-        assert result["uncacheable_reason"] == "invalid_evidence_type"
+        assert result["uncacheable_reason"] == "unknown_source_provenance"
     finally:
         sub.close()
 

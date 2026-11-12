@@ -152,11 +152,28 @@ def test_trigger_dropped_after_an_adapter_write_stays_refused_until_reseed():
     sub.conn.execute(_TRIGGERS["rewrites the inserted row"].format(temp=""))
     sub.apply_write_event(_event("e1"), pk_col="id")
     sub.conn.execute("DROP TRIGGER t")
-    # The catalog looks like the adapter's again, but a write ran under the
-    # trigger: nothing the table holds is the adapter's evidence any more.
+    # The catalog looks like the adapter's again, but the write that ran
+    # under the trigger left content other than the adapter wrote: the
+    # fingerprint no longer matches, and the table stays refused until it is
+    # reseeded.
     _assert_refused_everywhere(sub)
     sub.create_and_seed_table("amounts", [{"id": 1, "amount": Decimal("0.5")}])
     assert sub.query_group_state(SUM) == {(): (Decimal("0.5"), 1, 1)}
+
+
+def test_trigger_dropped_after_a_write_that_kept_the_content_is_certified_again():
+    # The exact rule: certified again only when the stored content still
+    # equals what the adapter wrote. Here the trigger's rewrite is undone by
+    # NUMERIC affinity ('0.25' is stored as 0.25 again) and it was dropped
+    # before any read: the values read are the adapter's own.
+    sub = _seeded()
+    sub.conn.execute(
+        "CREATE TRIGGER t AFTER INSERT ON amounts BEGIN UPDATE amounts "
+        "SET amount = CAST(amount AS TEXT) WHERE rowid = NEW.rowid; END"
+    )
+    sub.apply_write_event(_event("e1"), pk_col="id")
+    sub.conn.execute("DROP TRIGGER t")
+    assert sub.query_group_state(SUM) == {(): (Decimal("0.75"), 2, 2)}
 
 
 def test_index_added_to_a_seeded_table_is_still_certified():

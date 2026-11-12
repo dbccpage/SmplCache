@@ -556,6 +556,32 @@ class ColdRebuildSubstrate:
             ("triggers", *(tuple(row) for row in triggers)),
         )
 
+    def _resolved_definition(self, rel: str) -> tuple[Any, ...]:
+        """What ``rel`` resolves to and the triggers on it, in one statement.
+
+        The head and the triggers entry of ``_table_definition`` (SQLite):
+        the object the name resolves to (temp before main), its stored SQL,
+        and every trigger on the name.
+        """
+        rows = self.conn.execute(
+            "SELECT 0, type, sql, place FROM ("
+            "SELECT type, sql, 0 AS place FROM sqlite_temp_master "
+            "WHERE name = ?1 COLLATE NOCASE AND type IN ('table', 'view') "
+            "UNION ALL "
+            "SELECT type, sql, 1 AS place FROM sqlite_master "
+            "WHERE name = ?1 COLLATE NOCASE AND type IN ('table', 'view') "
+            "ORDER BY place LIMIT 1) "
+            "UNION ALL SELECT 1, name, sql, NULL FROM sqlite_temp_master "
+            "WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE "
+            "UNION ALL SELECT 1, name, sql, NULL FROM sqlite_master "
+            "WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE "
+            "ORDER BY 1, 2, 3",
+            (rel,),
+        ).fetchall()
+        head = next((tuple(row[1:]) for row in rows if row[0] == 0), None)
+        triggers = tuple((row[1], row[2]) for row in rows if row[0] == 1)
+        return (head, ("triggers", *triggers))
+
     def _audit_count(self, rel: str) -> int | None:
         """The write counter of ``rel`` as stored now (None: no counter)."""
         try:
@@ -679,9 +705,15 @@ class ColdRebuildSubstrate:
         if rel not in self._table_fingerprints or rel in self._unverified_tables:
             return
         token = self._change_token()
-        if token is not None and self._verified_tokens.get(rel) == token:
-            return
         expected = self._table_fingerprints[rel]
+        if (
+            token is not None
+            and self._verified_tokens.get(rel) == token
+            # The token skips only the content scan: a schema counter can be
+            # reset, so the name must still resolve to the table recorded.
+            and self._resolved_definition(rel) == (expected[0][0], expected[0][-1])
+        ):
+            return
         # The definition first: the stored rows of a redefined table are not
         # comparable (and its old columns may no longer exist to hash).
         if (
@@ -963,7 +995,8 @@ class ColdRebuildSubstrate:
             )
         if rel not in self._unverified_tables:
             return
-        if used & self._table_float_cols.get(rel, set()):
+        floats = self._table_float_cols.get(rel, set())
+        if used & {_stored_column_name(column) for column in floats}:
             raise FloatNotExact(
                 "Float evidence is not exact after an unobserved write "
                 "(float_not_exact)"
@@ -975,19 +1008,49 @@ class ColdRebuildSubstrate:
         )
 
     def _require_catalog_columns(self, rel: str, columns: Iterable[str]) -> None:
-        """Refuse a column the shape reads that the relation does not have.
+        """Refuse a column the shape reads that the relation lacks or blurs.
 
         SQLite reads a double-quoted unknown column as a string literal, so a
         missing column would be certified as its own name. The adapter's own
-        table adds such a column as a NULL placeholder before it reads.
+        table adds such a column as a NULL placeholder before it reads, and
+        its column names are the ones the adapter recorded (verified against
+        the recorded definition by the write audit): no catalog read.
         """
         rel = normalize_relation(rel)
-        if rel in self._table_columns:
-            # Verified against its recorded definition by the write audit.
+        seeded = self._table_columns.get(rel)
+        if seeded is not None:
+            self._resolve_columns(columns, seeded, missing_ok=True)
             return
-        declared = self._declared_column_types(rel)
+        names = [name for name, _ in self._catalog_columns(rel)]
+        self._resolve_columns(columns, names, missing_ok=False)
+
+    @staticmethod
+    def _resolve_columns(
+        columns: Iterable[str], names: Iterable[str], *, missing_ok: bool
+    ) -> None:
+        """Map each shape column to the one stored column the SQL reads.
+
+        The one resolver for every path: a shape column reads the stored
+        column ``_stored_column_name`` names. A name that more than one
+        stored column answers to (``"unit-price"`` beside ``unit_price``) is
+        ambiguous, so whichever is read is not evidence of the other
+        (``unknown_source_provenance``). A name no stored column answers to
+        is missing (``unverified_column_type``) unless ``missing_ok``.
+        """
+        answering: dict[str, int] = {}
+        for name in names:
+            stored = _stored_column_name(name)
+            answering[stored] = answering.get(stored, 0) + 1
+        present = {str(name).lower() for name in names}
         for column in columns:
-            if _quote_ident(column)[1:-1].lower() not in declared:
+            stored = _stored_column_name(column)
+            if answering.get(stored, 0) > 1:
+                raise SourceTypeRefused(
+                    "More than one stored column answers to this name "
+                    "(unknown_source_provenance)",
+                    reason="unknown_source_provenance",
+                )
+            if not missing_ok and stored not in present:
                 raise SourceTypeRefused(
                     "Column is not in the relation; its type cannot be verified "
                     "(unverified_column_type)",
@@ -1072,12 +1135,18 @@ class ColdRebuildSubstrate:
     )
 
     def _declared_column_types(self, rel: str) -> dict[str, str]:
-        """Declared types of the relation's columns, as the engine reports them.
+        """Declared types of the relation's columns, keyed by lowercased name."""
+        return {
+            name.lower(): type_name for name, type_name in self._catalog_columns(rel)
+        }
 
-        Keyed by the lowercased stored column name. Read from the catalog on
-        every call: a table re-created behind the adapter must not be judged
-        by the types the adapter remembers. A catalog that cannot be read
-        verifies nothing, so it is a refusal, never an empty answer.
+    def _catalog_columns(self, rel: str) -> list[tuple[str, str]]:
+        """Every stored column of the relation and its declared type.
+
+        Read from the catalog on every call: a table re-created behind the
+        adapter must not be judged by the types the adapter remembers. A
+        catalog that cannot be read verifies nothing, so it is a refusal,
+        never an empty answer.
         """
         table = _quote_ident(normalize_relation(rel))
         try:
@@ -1102,7 +1171,7 @@ class ColdRebuildSubstrate:
                 "Column types cannot be verified (unverified_column_type)",
                 reason="unverified_column_type",
             ) from exc
-        return {str(name).lower(): str(type_name or "") for name, type_name in rows}
+        return [(str(name), str(type_name or "")) for name, type_name in rows]
 
     def _stored_value_kinds(self, rel: str, stored: str) -> set[str]:
         """``typeof`` of the column's non-NULL values, over the whole relation.
@@ -1158,7 +1227,7 @@ class ColdRebuildSubstrate:
         adapter's own table, which adds it as a NULL placeholder before the
         read.
         """
-        stored = _quote_ident(column)[1:-1]
+        stored = _stored_column_name(column)
         declared = self._declared_column_types(rel).get(stored)
         seeded = normalize_relation(rel)
         if declared is None:
@@ -1976,22 +2045,28 @@ class ColdRebuildSubstrate:
         q_table = _quote_ident(rel)
         cur = self.conn.execute(f"SELECT * FROM {q_table}")
         col_names = [str(desc[0]).lower() for desc in cur.description]
+        # Read the rows now: a DuckDB connection holds one pending result,
+        # and the checks below run catalog statements on it.
+        raw_rows = cur.fetchall()
         dec_cols = self._table_decimal_cols.get(rel, set())
         relevant = set(col_names) if typed_columns is None else set(typed_columns)
         kinds = self._predicate_kinds.get(rel, {})
         # Every read refuses a table written behind the adapter: its rows
         # are only ever read to be folded into a certified answer.
         self._require_verified_source(rel, relevant)
-        if (
-            typed_columns is not None
-            and rel not in self._table_columns
-            and not set(typed_columns) <= set(col_names)
-        ):
-            raise SourceTypeRefused(
-                "Column is not in the relation; its type cannot be verified "
-                "(unverified_column_type)",
-                reason="unverified_column_type",
-            )
+        if typed_columns is not None:
+            seeded = rel in self._table_columns
+            self._resolve_columns(typed_columns, col_names, missing_ok=seeded)
+            if not seeded and not {str(c).lower() for c in typed_columns} <= set(
+                col_names
+            ):
+                # The rows are keyed by stored names and folded by the
+                # shape's own: a name only the SQL resolves is not read here.
+                raise SourceTypeRefused(
+                    "Column is not in the relation; its type cannot be verified "
+                    "(unverified_column_type)",
+                    reason="unverified_column_type",
+                )
         if preserve_types:
             for column in relevant:
                 seen_kinds = kinds.get(column, set()) - {"null"}
@@ -2004,7 +2079,7 @@ class ColdRebuildSubstrate:
                         raise FloatNotExact(message)
                     raise SourceTypeRefused(message, reason="incompatible_source_types")
         out: list[dict[str, Any]] = []
-        for raw_row in cur.fetchall():
+        for raw_row in raw_rows:
             row_dict: dict[str, Any] = {}
             for c_name, val in zip(col_names, raw_row):
                 if (

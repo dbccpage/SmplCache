@@ -67,6 +67,9 @@ def _fake_cli(monkeypatch, sql):
     class Authority:
         limits = production_cli.Limits()
 
+        def cutover_blockers(self):
+            return []
+
         def close(self):
             pass
 

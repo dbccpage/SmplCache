@@ -19,6 +19,7 @@ import pytest
 from smplcache import ReadContext, parse_sql
 from smplcache.production import (
     POSTGRES_NOW_MS_SQL,
+    Authority,
     Identity,
     Limits,
     PostCommitError,
@@ -29,6 +30,7 @@ from smplcache.production import (
     TokenAuthority,
     _postgres_epoch_ms_sql,
     binary_fingerprint,
+    decode,
     encode,
 )
 from smplcache.production_heads import (
@@ -39,7 +41,7 @@ from smplcache.production_heads import (
     SignedMirror,
 )
 from smplcache.production_postgres import PostgresSource, PostgresWorker
-from smplcache.production_runtime import Binding, RuntimeCatalog
+from smplcache.production_runtime import Binding, RuntimeCatalog, lsn_text
 
 
 @contextmanager
@@ -413,11 +415,11 @@ def test_production_transient_slot_competition_does_not_block():
         original = source.health
         calls = {"n": 0}
 
-        def competing(identity, offset):
+        def competing(identity, offset, **kwargs):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise ProductionError("source_slot_competing_consumer")
-            return original(identity, offset)
+            return original(identity, offset, **kwargs)
 
         source.health = competing
         s["conn"].execute(f'UPDATE "{s["schema"]}".items SET amount=amount+2')
@@ -2103,3 +2105,1582 @@ def test_production_native_cli_identity_matches_bindings_bound_without_a_profile
             authority.close()
             source.close()
             mirror.client.close()
+
+
+def _slot_exists(stack):
+    return (
+        stack["conn"]
+        .execute(
+            "SELECT 1 FROM pg_replication_slots WHERE slot_name=%s", (stack["slot"],)
+        )
+        .fetchone()
+        is not None
+    )
+
+
+def test_production_native_bootstrap_failure_after_slot_creation_drops_the_slot():
+    """SUC-1: a refusal after CREATE_REPLICATION_SLOT must not pin WAL."""
+    with native(bootstrap=False) as s:
+        s["conn"].execute(f'ALTER TABLE "{s["schema"]}".items ADD COLUMN extra INT')
+        with pytest.raises(ProductionError, match="snapshot_schema_changed"):
+            s["worker"].bootstrap()
+        assert not _slot_exists(s)
+
+
+def test_production_native_bootstrap_publish_refusal_drops_the_slot():
+    with native(bootstrap=False) as s:
+
+        def refuse(*args, **kwargs):
+            raise ProductionError("injected_publish_refusal")
+
+        s["catalog"].bootstrap = refuse
+        with pytest.raises(ProductionError, match="injected_publish_refusal"):
+            s["worker"].bootstrap()
+        assert not _slot_exists(s)
+        # The next attempt starts clean and succeeds.
+        del s["catalog"].bootstrap
+        s["worker"].bootstrap()
+        assert _slot_exists(s)
+        assert_oracle(s)
+
+
+def test_production_native_bootstrap_failure_keeps_a_preexisting_slot():
+    with native(bootstrap=False) as s:
+        s["conn"].execute(
+            "SELECT pg_create_logical_replication_slot(%s, 'wal2json')", (s["slot"],)
+        )
+        with pytest.raises(Exception):
+            s["worker"].bootstrap()
+        assert _slot_exists(s)
+
+
+def test_production_native_slot_lag_guard_refuses_with_a_named_reason():
+    with native() as s:
+        source = s["worker"].source
+        assert source.max_slot_lag_bytes > 0
+        s["conn"].execute(
+            f'INSERT INTO "{s["schema"]}".items SELECT g, 1, 1 FROM generate_series(100, 400) g'
+        )
+        offset = s["authority"].view()[0]["manifest"]["offset"]
+        source.health(s["identity"], offset)  # default bound holds
+        source.max_slot_lag_bytes = 1
+        with pytest.raises(ProductionError, match="source_slot_lag_exceeded"):
+            source.health(s["identity"], offset)
+
+
+def _pool_namespace(base, index):
+    """A namespace derived from ``base`` that lands on pool origin ``index``."""
+    from smplcache.production import control_origin_index
+
+    return next(
+        name
+        for name in (f"{base}-pool{i}" for i in range(10_000))
+        if control_origin_index(name) == index
+    )
+
+
+def _pool_origins(conn):
+    oid = conn.execute(
+        "SELECT oid::text FROM pg_database WHERE datname=current_database()"
+    ).fetchone()[0]
+    from smplcache.production import CONTROL_ORIGIN_PREFIX
+
+    return oid, sorted(
+        r[0]
+        for r in conn.execute(
+            "SELECT roname FROM pg_replication_origin WHERE roname LIKE %s",
+            (CONTROL_ORIGIN_PREFIX + oid + "\\_p%",),
+        ).fetchall()
+    )
+
+
+def test_production_native_lock_and_origin_follow_the_namespace_pool_position():
+    """SUC-2: a namespace waits only for namespaces on its own pool origin,
+    and the lock key covers exactly the origin its writes select."""
+    import threading
+
+    import psycopg
+
+    from smplcache.production import (
+        CONTROL_ORIGIN_POOL,
+        advisory_lock_key,
+        control_origin_index,
+        control_origin_name,
+    )
+
+    with native() as s:
+        index = control_origin_index(s["namespace"])
+        elsewhere = _pool_namespace(s["namespace"], (index + 1) % CONTROL_ORIGIN_POOL)
+        sharing = _pool_namespace(s["namespace"], index)
+        other = s["source"].authority(elsewhere)
+        same = s["source"].authority(sharing)
+        try:
+            key = advisory_lock_key(s["namespace"])
+            assert key == advisory_lock_key(sharing) != advisory_lock_key(elsewhere)
+            assert -(2**63) <= key < 2**63 and key != 734981206
+            oid, _ = _pool_origins(s["conn"])
+            assert (
+                control_origin_name(oid, s["namespace"])
+                == control_origin_name(oid, sharing)
+                == f"smplcache_control_v1_{oid}_p{index}"
+                != control_origin_name(oid, elsewhere)
+            )
+            done = []
+
+            def write_other():
+                with other._connection(True) as conn:
+                    conn.execute("SELECT 1")
+                done.append(True)
+
+            with psycopg.connect(s["dsn"], autocommit=True) as holder:
+                holder.execute("SELECT pg_advisory_lock(%s)", (key,))
+                thread = threading.Thread(target=write_other)
+                thread.start()
+                thread.join(4)
+                assert done == [True], "another pool origin must not wait"
+                # The namespace itself and one sharing its origin do wait
+                # (lock_timeout 5s): the origin admits one session at a time.
+                for waiter in (s["authority"], same):
+                    with pytest.raises(
+                        (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled)
+                    ):
+                        with waiter._connection(True):
+                            pass
+                holder.execute("SELECT pg_advisory_unlock(%s)", (key,))
+        finally:
+            other.close()
+            same.close()
+            s["conn"].execute(
+                "DELETE FROM smplcache_control WHERE namespace = ANY(%s)",
+                ([elsewhere, sharing],),
+            )
+
+
+def test_production_native_control_origins_are_a_bounded_pool():
+    """SUC-2 regression: an origin per namespace exhausted PostgreSQL's
+    replication-origin states (``max_replication_slots``, cluster-wide) after
+    a handful of namespaces and never released them. Any number of namespaces
+    must be able to write, using at most ``CONTROL_ORIGIN_POOL`` origins."""
+    import psycopg
+
+    from smplcache.production import CONTROL_ORIGIN_POOL, control_origin_name
+
+    with native() as s:
+        limit = int(s["conn"].execute("SHOW max_replication_slots").fetchone()[0])
+        names = [f'{s["namespace"]}-many-{i}' for i in range(limit + 6)]
+        oid, _ = _pool_origins(s["conn"])
+        try:
+            for name in names:
+                authority = s["source"].authority(name)
+                # A write selects the namespace's origin in its session.
+                with authority._connection(True) as conn:
+                    conn.execute("SELECT 1")
+                authority.close()
+            oid, pool = _pool_origins(s["conn"])
+            assert {control_origin_name(oid, name) for name in names} <= set(pool)
+            assert len(pool) <= CONTROL_ORIGIN_POOL
+            assert set(pool) <= {
+                f"smplcache_control_v1_{oid}_p{i}" for i in range(CONTROL_ORIGIN_POOL)
+            }
+            # The worker's own namespace still publishes and filters its
+            # control writes (no generation per control transaction).
+            s["conn"].execute(f'INSERT INTO "{s["schema"]}".items VALUES (70, 1, 5)')
+            catch_up(s)
+            assert_oracle(s)
+        finally:
+            with psycopg.connect(s["dsn"], autocommit=True) as cleanup:
+                cleanup.execute(
+                    "DELETE FROM smplcache_control WHERE namespace = ANY(%s)",
+                    (names,),
+                )
+
+
+def test_production_native_namespaces_sharing_a_pool_origin_write_concurrently():
+    """Sessions of two namespaces on one pool origin never collide on it."""
+    import threading
+
+    from smplcache.production import control_origin_index
+
+    with native() as s:
+        index = control_origin_index(s["namespace"])
+        names = [_pool_namespace(s["namespace"] + tag, index) for tag in "ab"]
+        errors: list[BaseException] = []
+
+        def writer(name):
+            try:
+                authority = s["source"].authority(name)
+                for _ in range(25):
+                    with authority._connection(True) as conn:
+                        conn.execute("SELECT 1")
+            except BaseException as exc:  # reported by the assertion below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(n,)) for n in names]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+            assert errors == []
+        finally:
+            s["conn"].execute(
+                "DELETE FROM smplcache_control WHERE namespace = ANY(%s)", (names,)
+            )
+
+
+def test_production_native_unbound_relation_writes_are_not_decoded():
+    """SUC-2: ``add-tables`` limits decoding to the bound relations, so a busy
+    unrelated table in the same database costs the worker no events and does
+    not advance a generation. Only the exact bound relation names are passed."""
+    with native() as s:
+        source = s["worker"].source
+        s["conn"].execute(f'CREATE TABLE "{s["schema"]}".noise (id INT, v TEXT)')
+        s["conn"].execute(f'ALTER TABLE "{s["schema"]}".noise REPLICA IDENTITY FULL')
+        generation = s["authority"].view()[0]["generation"]
+        for i in range(25):
+            s["conn"].execute(
+                f'INSERT INTO "{s["schema"]}".noise VALUES (%s, %s)', (i, "x")
+            )
+        offset = s["authority"].view()[0]["manifest"]["offset"]
+        with source.connection(autocommit=True) as conn:
+            rows = conn.execute(
+                "SELECT data FROM pg_logical_slot_peek_changes(%s, NULL, NULL,"
+                " 'format-version','1','add-tables',%s)",
+                (source.slot, ",".join(sorted(source.relations))),
+            ).fetchall()
+        decoded = [json.loads(r[0]) for r in rows]
+        assert all(
+            c["schema"] + "." + c["table"] in source.relations
+            for d in decoded
+            for c in d["change"]
+        )
+        # And the worker's own peek publishes nothing new for the noise.
+        for _ in range(10):
+            s["worker"].poll()
+        assert (
+            s["authority"].view()[0]["generation"] - generation <= 1
+        ), "noise must not advance generations per transaction"
+        assert_oracle(s)
+
+
+def _write_under_origin(stack, origin, sql):
+    """Commit ``sql`` with ``origin`` as the session's replication origin."""
+    import psycopg
+
+    with psycopg.connect(stack["dsn"]) as writer:
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                writer.execute(
+                    "SELECT pg_replication_origin_session_setup(%s)", (origin,)
+                )
+                break
+            except psycopg.errors.ObjectInUse:
+                # Another worker's control write holds the shared legacy origin.
+                writer.rollback()
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+        writer.execute(sql)
+        writer.commit()
+        writer.execute("SELECT pg_replication_origin_session_reset()")
+        writer.commit()
+
+
+def test_production_native_control_origin_filter_is_legacy_aware_and_database_exact():
+    """SUC-2 upgrade path: control writes under the pre-upgrade per-database
+    origin stay filtered; an origin of another database whose OID merely
+    starts with this one's (``<oid>7_...``) is never filtered."""
+    from smplcache.production import CONTROL_ORIGIN_PREFIX
+
+    with native() as s:
+        conn, items = s["conn"], f'"{s["schema"]}".items'
+        oid = conn.execute(
+            "SELECT oid::text FROM pg_database WHERE datname=current_database()"
+        ).fetchone()[0]
+        legacy = CONTROL_ORIGIN_PREFIX + oid
+        foreign = CONTROL_ORIGIN_PREFIX + oid + "7_" + "0" * 16
+        created = []
+        for name in (legacy, foreign):
+            if not conn.execute(
+                "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (name,)
+            ).fetchone():
+                conn.execute("SELECT pg_replication_origin_create(%s)", (name,))
+                created.append(name)
+        try:
+            _write_under_origin(s, legacy, f"UPDATE {items} SET amount=999 WHERE id=1")
+            _write_under_origin(s, foreign, f"UPDATE {items} SET amount=777 WHERE id=2")
+            catch_up(s)
+            one = s["reader"].read("tenant-1", grant(s, 1))
+            two = s["reader"].read("tenant-2", grant(s, 2))
+            assert one.hit and one.value == {(): Decimal(10)}, one
+            assert two.hit and two.value == {(): Decimal(777)}, two
+        finally:
+            for name in created:
+                conn.execute("SELECT pg_replication_origin_drop(%s)", (name,))
+
+
+def test_production_native_post_commit_bootstrap_failure_keeps_the_slot():
+    """SUC-1: once the bootstrap generation is durable, its slot is in use."""
+    from smplcache.production import PostCommitError
+
+    with native(bootstrap=False) as s:
+
+        def fault(point):
+            if point == "after_mirror":
+                raise ProductionError("injected_after_commit")
+
+        s["publisher"].fault = fault
+        with pytest.raises(PostCommitError, match="injected_after_commit"):
+            s["worker"].bootstrap()
+        assert s["authority"].view()[0]["manifest"] is not None
+        assert _slot_exists(s)
+        s["publisher"].fault = lambda _: None
+        s["worker"].recover()
+        assert_oracle(s)
+
+
+@pytest.mark.parametrize("failure", ["mirror_driver_error", "after_commit_fault"])
+def test_production_native_bootstrap_driver_failure_after_commit_keeps_the_slot(
+    failure,
+):
+    """SUC-1: a raw driver error after the bootstrap commit is not a
+    ``PostCommitError``, yet the generation is durable and needs its slot."""
+    import redis
+
+    with native(bootstrap=False) as s:
+        client = s["publisher"].mirror.client
+        real_set = client.set
+        if failure == "mirror_driver_error":
+
+            def down(*args, **kwargs):
+                raise redis.exceptions.ConnectionError("redis restarting")
+
+            client.set = down
+            expected: type[BaseException] = redis.exceptions.ConnectionError
+        else:
+
+            def fault(point):
+                if point == "after_commit":
+                    raise RuntimeError("process fault after commit")
+
+            s["publisher"].fault = fault
+            expected = RuntimeError
+        with pytest.raises(expected):
+            s["worker"].bootstrap()
+        client.set = real_set
+        s["publisher"].fault = lambda _: None
+        doc = s["authority"].view()[0]
+        assert doc["manifest"] is not None and doc["status"] == "ready"
+        assert _slot_exists(s)
+        s["worker"].recover()
+        s["conn"].execute(f'INSERT INTO "{s["schema"]}".items VALUES (60, 1, 5)')
+        catch_up(s)
+        assert_oracle(s)
+
+
+def test_production_native_bootstrap_failure_with_unreadable_authority_keeps_the_slot():
+    """Without proof that nothing committed, the slot is left for recovery."""
+    with native(bootstrap=False) as s:
+        authority = s["publisher"].authority
+
+        def refuse(*args, **kwargs):
+            def unreadable():
+                raise RuntimeError("control database unreachable")
+
+            authority.settled = unreadable
+            raise ProductionError("injected_publish_refusal")
+
+        s["catalog"].bootstrap = refuse
+        with pytest.raises(ProductionError, match="injected_publish_refusal"):
+            s["worker"].bootstrap()
+        del authority.settled
+        assert _slot_exists(s)
+
+
+def test_production_native_snapshot_without_authority_never_drops_the_slot():
+    """A direct caller that names no authority keeps the pre-cleanup contract."""
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        with pytest.raises(RuntimeError, match="caller failure"):
+            with source.snapshot(s["identity"]):
+                raise RuntimeError("caller failure")
+        assert _slot_exists(s)
+
+
+def test_production_native_slot_created_but_reply_unread_is_kept(caplog):
+    """SUC-1: the slot exists as soon as CREATE_REPLICATION_SLOT succeeds,
+    even if reading its reply then fails. Without the consistent point in
+    that reply, a drop cannot be bound to the incarnation created, so the
+    slot is kept and reported (``slot_incarnation_unknown``)."""
+    import logging
+
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        real_connect = source.connect
+
+        class Reply:
+            def fetchone(self):
+                raise RuntimeError("reply lost")
+
+        class Replication:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, query, *args, **kwargs):
+                result = self._conn.execute(query, *args, **kwargs)
+                if "CREATE_REPLICATION_SLOT" in getattr(
+                    query, "as_string", lambda _: str(query)
+                )(self._conn):
+                    return Reply()
+                return result
+
+            def close(self):
+                self._conn.close()
+
+        def connect(dsn, **kwargs):
+            conn = real_connect(dsn, **kwargs)
+            return Replication(conn) if "replication" in kwargs else conn
+
+        source.connect = connect
+        try:
+            with caplog.at_level(logging.WARNING, "smplcache.production_postgres"):
+                with pytest.raises(RuntimeError, match="reply lost"):
+                    s["worker"].bootstrap()
+        finally:
+            source.connect = real_connect
+        assert _slot_exists(s)
+        assert [r.getMessage() for r in caplog.records] == [
+            f"bootstrap_slot_leaked slot={s['slot']}"
+            " reason=slot_incarnation_unknown error=none"
+        ]
+        s["conn"].execute("SELECT pg_drop_replication_slot(%s)", (s["slot"],))
+        s["worker"].bootstrap()
+        assert_oracle(s)
+
+
+def _unbound_wal(stack, conn=None):
+    """About 1.3 MB of WAL on a table no binding reads."""
+    (conn or stack["conn"]).execute(
+        f"INSERT INTO \"{stack['schema']}\".unbound"
+        " SELECT g, repeat('y', 200) FROM generate_series(1, 5000) g"
+    )
+
+
+def test_production_native_retained_wal_alone_never_refuses_a_caught_up_reader():
+    """SUC-1: a long-running transaction anywhere holds ``restart_lsn`` back
+    while the worker is fully caught up. That is disk retention, not
+    staleness: it is reported, and reads keep hitting."""
+    import psycopg
+
+    with native() as s:
+        source, items = s["worker"].source, f'"{s["schema"]}".items'
+        limit = 256 * 1024
+        s["source"].max_slot_lag_bytes = source.max_slot_lag_bytes = limit
+        s["conn"].execute(f'CREATE TABLE "{s["schema"]}".unbound (id INT, pad TEXT)')
+        other = psycopg.connect(s["dsn"])
+        try:
+            # An open transaction with an xid pins the slot's restart_lsn.
+            other.execute(f"INSERT INTO \"{s['schema']}\".unbound VALUES (0, 'x')")
+            _unbound_wal(s)
+            s["conn"].execute(f"INSERT INTO {items} VALUES (50, 1, 5)")
+            catch_up(s)
+            lag = source.slot_lag()
+            assert lag["retained_bytes"] > limit >= lag["unconfirmed_bytes"] >= 0, lag
+            source.health(s["identity"], s["authority"].view()[0]["manifest"]["offset"])
+            result = s["reader"].read("tenant-1", grant(s, 1))
+            assert result.hit and result.value == {(): Decimal(15)}, result
+        finally:
+            other.close()
+
+
+def test_production_native_stale_consumer_refuses_reads_until_the_worker_drains():
+    """SUC-1: WAL the worker has not confirmed past the bound refuses reads
+    with a named reason; the worker's own path is exempt, so it drains, the
+    namespace stays ``ready`` and reads return by themselves."""
+    with native() as s:
+        source, items = s["worker"].source, f'"{s["schema"]}".items'
+        limit = 256 * 1024
+        s["source"].max_slot_lag_bytes = source.max_slot_lag_bytes = limit
+        s["conn"].execute(f'CREATE TABLE "{s["schema"]}".unbound (id INT, pad TEXT)')
+        catch_up(s)
+        _unbound_wal(s)
+        offset = s["authority"].view()[0]["manifest"]["offset"]
+        assert source.slot_lag()["unconfirmed_bytes"] > limit
+        with pytest.raises(ProductionError, match="source_slot_lag_exceeded"):
+            source.health(s["identity"], offset)
+        source.health(s["identity"], offset, enforce_lag=False)
+        refused = s["reader"].read("tenant-1", grant(s, 1))
+        assert not refused.hit and refused.reason == "source_slot_lag_exceeded"
+        s["worker"].recover()  # recovery is not refused by the lag either
+        s["conn"].execute(f"INSERT INTO {items} VALUES (50, 1, 5)")
+        catch_up(s)
+        assert s["authority"].view()[0]["status"] == "ready"
+        assert source.slot_lag()["unconfirmed_bytes"] <= limit
+        result = s["reader"].read("tenant-1", grant(s, 1))
+        assert result.hit and result.value == {(): Decimal(15)}, result
+
+
+def test_production_native_slot_lag_of_a_missing_slot_is_unknown():
+    with native(bootstrap=False) as s:
+        assert s["worker"].source.slot_lag() == {
+            "unconfirmed_bytes": None,
+            "retained_bytes": None,
+        }
+
+
+class _LostCommit:
+    """A control connection whose publication COMMIT reply is lost: the
+    client sees a dead connection at once, the server completes the commit
+    (or aborts it) ``delay`` seconds later; its locks are held until then."""
+
+    def __init__(self, conn, state):
+        self._conn, self._state = conn, state
+        self._wrote = self._dead = False
+
+    def _lost(self):
+        import psycopg
+
+        raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    def execute(self, query, *args, **kwargs):
+        if self._dead:
+            self._lost()
+        if "UPDATE smplcache_control" in str(query):
+            self._wrote = True
+        return self._conn.execute(query, *args, **kwargs)
+
+    def commit(self):
+        if self._dead:
+            self._lost()
+        if self._wrote and self._state["armed"]:
+            import threading
+
+            self._state["armed"], self._dead = False, True
+
+            def finish():
+                time.sleep(self._state["delay"])
+                getattr(self._conn, self._state["outcome"])()
+                self._conn.close()
+
+            self._state["thread"] = threading.Thread(target=finish)
+            self._state["thread"].start()
+            self._lost()
+        self._wrote = False
+        self._conn.commit()
+
+    def rollback(self):
+        if self._dead:
+            self._lost()
+        self._wrote = False
+        self._conn.rollback()
+
+    def close(self):
+        if not self._dead:
+            self._conn.close()
+
+
+def _lose_the_bootstrap_commit(stack, delay, outcome="commit"):
+    authority = stack["publisher"].authority
+    state = {"armed": False, "delay": delay, "outcome": outcome}
+    real_connect = authority.connect
+    authority.close()
+    authority.connect = lambda: _LostCommit(real_connect(), state)
+
+    def fault(point):
+        if point == "before_commit":
+            state["armed"] = True
+
+    stack["publisher"].fault = fault
+    return state, real_connect
+
+
+def test_production_native_commit_still_completing_on_the_server_keeps_the_slot():
+    """SUC-1: after an ambiguous COMMIT the server may still be completing
+    it. Reading the control row at once would see "not committed", drop the
+    slot, and then the generation lands with no slot to follow it."""
+    import psycopg
+
+    with native(bootstrap=False) as s:
+        authority = s["publisher"].authority
+        state, real_connect = _lose_the_bootstrap_commit(s, 1.5)
+        try:
+            with pytest.raises(psycopg.OperationalError):
+                s["worker"].bootstrap()
+        finally:
+            state["thread"].join(30)
+            authority.close()
+            authority.connect = real_connect
+            s["publisher"].fault = lambda _: None
+        doc = s["authority"].view()[0]
+        assert doc["manifest"] is not None and doc["status"] == "ready"
+        assert _slot_exists(s)
+        s["worker"].recover()
+        s["conn"].execute(f'INSERT INTO "{s["schema"]}".items VALUES (60, 1, 5)')
+        catch_up(s)
+        assert_oracle(s)
+
+
+def test_production_native_unsettled_commit_keeps_the_slot_and_reports_it(caplog):
+    """If the outcome is still unknown when the control lock times out, the
+    slot is kept (an operator can drop it; a dropped slot cannot be undone)
+    and the leak is reported by name."""
+    import logging
+
+    import psycopg
+
+    with native(bootstrap=False) as s:
+        authority = s["publisher"].authority
+        state, real_connect = _lose_the_bootstrap_commit(s, 7)
+        try:
+            with caplog.at_level(logging.WARNING, "smplcache.production_postgres"):
+                with pytest.raises(psycopg.OperationalError):
+                    s["worker"].bootstrap()
+            assert _slot_exists(s)
+        finally:
+            state["thread"].join(30)
+            authority.close()
+            authority.connect = real_connect
+            s["publisher"].fault = lambda _: None
+        # The 5 s lock and statement timeouts race; either names the cause.
+        (message,) = [
+            r.getMessage() for r in caplog.records if "bootstrap_slot_leaked" in r.msg
+        ]
+        prefix = (
+            f"bootstrap_slot_leaked slot={s['slot']} reason=bootstrap_outcome_unknown"
+        )
+        assert message in (
+            prefix + " error=LockNotAvailable",
+            prefix + " error=QueryCanceled",
+        )
+        assert s["authority"].view()[0]["manifest"] is not None
+        s["worker"].recover()
+        assert_oracle(s)
+
+
+class _Settled:
+    """An authority stand-in whose settled document is given."""
+
+    def __init__(self, doc):
+        self.doc, self.reads = doc, 0
+
+    def settled(self):
+        self.reads += 1
+        return self.doc, 0
+
+    view = settled
+
+
+def test_production_native_manifest_of_another_identity_does_not_keep_the_slot():
+    """SUC-1: after a restore or promotion LSNs restart lower, so an old
+    incarnation's manifest can sit far past a new slot's creation LSN. Only
+    a manifest of this bootstrap's identity proves that it committed."""
+    from dataclasses import asdict
+
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        foreign = replace(s["identity"], incarnation="1:1:1")
+        stale = _Settled({"identity": asdict(foreign), "manifest": {"offset": 2**62}})
+        with pytest.raises(RuntimeError, match="caller failure"):
+            with source.snapshot(s["identity"], authority=stale):
+                raise RuntimeError("caller failure")
+        assert stale.reads == 1 and not _slot_exists(s)
+        # The same manifest under this identity is this bootstrap's own.
+        mine = _Settled(
+            {"identity": asdict(s["identity"]), "manifest": {"offset": 2**62}}
+        )
+        with pytest.raises(RuntimeError, match="caller failure"):
+            with source.snapshot(s["identity"], authority=mine):
+                raise RuntimeError("caller failure")
+        assert _slot_exists(s)
+        s["conn"].execute("SELECT pg_drop_replication_slot(%s)", (s["slot"],))
+
+        # The real authority refuses to read a row of another incarnation;
+        # that refusal is itself the proof. Any other refusal proves nothing.
+        class Refusing:
+            def __init__(self, reason):
+                self.reason = reason
+
+            def settled(self):
+                raise ProductionError(self.reason)
+
+        for reason, kept in (
+            ("source_failover_requires_new_snapshot", False),
+            ("corrupt_generation", True),
+        ):
+            with pytest.raises(RuntimeError, match="caller failure"):
+                with source.snapshot(s["identity"], authority=Refusing(reason)):
+                    raise RuntimeError("caller failure")
+            assert _slot_exists(s) is kept, reason
+
+
+def test_production_native_interrupt_during_bootstrap_does_no_cleanup():
+    """SUC-1: KeyboardInterrupt/SystemExit must propagate at once, not after
+    up to five seconds of slot cleanup."""
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        untouched = _Settled({"identity": {}, "manifest": None})
+        started = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            with source.snapshot(s["identity"], authority=untouched):
+                raise KeyboardInterrupt
+        assert untouched.reads == 0 and time.monotonic() - started < 3
+        assert _slot_exists(s)
+
+
+def test_production_native_failed_orphan_drop_is_reported_not_swallowed(caplog):
+    import logging
+
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        orphan = _Settled({"identity": {}, "manifest": None})
+
+        def unreachable(**kwargs):
+            raise OSError("source unreachable")
+
+        with caplog.at_level(logging.WARNING, "smplcache.production_postgres"):
+            with pytest.raises(RuntimeError, match="caller failure"):
+                with source.snapshot(s["identity"], authority=orphan):
+                    source.connection = unreachable
+                    raise RuntimeError("caller failure")
+        del source.connection
+        assert [r.getMessage() for r in caplog.records] == [
+            f"bootstrap_slot_leaked slot={s['slot']} reason=drop_failed error=OSError"
+        ]
+        assert _slot_exists(s)
+
+
+@contextmanager
+def scratch_database():
+    """A fresh database (no control table, no control origins) on the test
+    cluster; yields its DSN and OID. Tests that create or drop control
+    origins use it so they cannot disturb namespaces of the shared database."""
+    if os.environ.get("REQUIRE_PRODUCTION_NATIVE") != "1":
+        pytest.skip("Explicit production native services are not enabled")
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    from smplcache.production import control_origin_names
+
+    admin = os.environ["SMPL_TEST_PG_DSN"]
+    name = "smplscratch_" + uuid.uuid4().hex[:12]
+    with psycopg.connect(admin, autocommit=True) as conn:
+        conn.execute(f'CREATE DATABASE "{name}"')
+        oid = conn.execute(
+            "SELECT oid::text FROM pg_database WHERE datname=%s", (name,)
+        ).fetchone()[0]
+    try:
+        yield make_conninfo(admin, dbname=name), oid
+    finally:
+        with psycopg.connect(admin, autocommit=True) as conn:
+            conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+            conn.execute(
+                "SELECT pg_replication_origin_drop(roname)"
+                " FROM pg_replication_origin WHERE roname = ANY(%s)",
+                (control_origin_names(oid),),
+            )
+
+
+@pytest.mark.parametrize("indices", [(0,), (0, 1, 2, 3)])
+def test_production_native_first_start_on_a_fresh_database_is_serialized(indices):
+    """SUC-2: authorities that start together on a database with no control
+    table and no origins (several workers deployed at once), on one pool
+    position or on all of them, must all start. Per-origin lock keys alone
+    do not serialize ``CREATE TABLE IF NOT EXISTS``."""
+    import threading
+
+    import psycopg
+
+    from smplcache.production import control_origin_names
+
+    with scratch_database() as (dsn, oid):
+        errors: list[tuple[int, str]] = []
+        pool = control_origin_names(oid)[:4]
+        for round_ in range(6):
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute("DROP TABLE IF EXISTS public.smplcache_control")
+                conn.execute(
+                    "SELECT pg_replication_origin_drop(roname)"
+                    " FROM pg_replication_origin WHERE roname = ANY(%s)",
+                    (pool,),
+                )
+            names = [
+                _pool_namespace(f"fresh-{round_}-{copy}", index)
+                for index in indices
+                for copy in range(8 // len(indices))
+            ]
+            barrier = threading.Barrier(len(names))
+
+            def start(name):
+                try:
+                    barrier.wait(10)
+                    Authority(
+                        lambda: psycopg.connect(dsn, connect_timeout=5),
+                        name,
+                        postgres=True,
+                    ).close()
+                except BaseException as exc:  # reported by the assertion below
+                    errors.append((round_, type(exc).__name__))
+
+            threads = [threading.Thread(target=start, args=(n,)) for n in names]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                present = conn.execute(
+                    "SELECT count(*) FROM pg_replication_origin WHERE roname = ANY(%s)",
+                    (pool,),
+                ).fetchone()[0]
+                conn.execute("SELECT 1 FROM public.smplcache_control LIMIT 1")
+            # The whole pool exists after any start: the source filters on it.
+            assert present == 4
+        assert errors == []
+
+
+def _origin_present(conn, name):
+    return (
+        conn.execute(
+            "SELECT 1 FROM pg_replication_origin WHERE roname=%s", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
+@pytest.mark.parametrize("dropped", ["own", "other"])
+def test_production_native_missing_pool_origin_is_refused_as_replaced(
+    monkeypatch, dropped
+):
+    """SUC-2: with a bound pool origin missing, a control write under it
+    could not be filtered, and the worker would decode each of its own
+    publications and publish again without end. The source never peeks
+    then and does not recreate the origin: it refuses by name and blocks
+    until a new snapshot binds again. The block is a control write, so it
+    recreates its own origin first if that was the one dropped."""
+    from smplcache.production import control_origin_index, control_origin_names
+
+    with scratch_database() as (dsn, oid):
+        monkeypatch.setenv("SMPL_TEST_PG_DSN", dsn)
+        with native() as s:
+            conn = s["conn"]
+            pool = control_origin_names(oid)[:4]
+            own = control_origin_index(s["namespace"])
+            target = pool[own if dropped == "own" else (own + 1) % 4]
+            assert all(_origin_present(conn, name) for name in pool)
+            catch_up(s)
+            generation = s["authority"].view()[0]["generation"]
+            conn.execute("SELECT pg_replication_origin_drop(%s)", (target,))
+            conn.execute(f'INSERT INTO "{s["schema"]}".items VALUES (70, 1, 1)')
+            with pytest.raises(ProductionError, match="^control_origin_replaced$"):
+                s["worker"].poll()
+            doc = s["authority"].view()[0]
+            assert doc["generation"] == generation
+            assert (doc["status"], doc["reason"]) == (
+                "blocked",
+                "control_origin_replaced",
+            )
+            # The block itself ran under the namespace's origin.
+            assert _origin_present(conn, pool[own])
+            assert _origin_present(conn, target) is (dropped == "own")
+
+
+def test_production_native_start_does_not_wait_on_a_held_pool_lock():
+    """SUC-2: a pool lock held for long (a writer hung mid-write) must stall
+    only that pool position's writes. Starting an authority, on any pool
+    position, takes no pool lock when the table and the pool exist."""
+    import psycopg
+
+    from smplcache.production import _origin_lock_key
+
+    with scratch_database() as (dsn, _):
+
+        def connect():
+            return psycopg.connect(dsn, connect_timeout=5)
+
+        Authority(connect, _pool_namespace("held-a", 0), postgres=True)
+        with psycopg.connect(dsn, autocommit=True) as holder:
+            holder.execute("SELECT pg_advisory_lock(%s)", (_origin_lock_key(1),))
+            time.sleep(5.5)  # longer than the control lock timeout
+            for index in (0, 1, 2):
+                started = time.monotonic()
+                authority = Authority(
+                    connect, _pool_namespace("held-b", index), postgres=True
+                )
+                assert time.monotonic() - started < 2, index
+                # Reads take no pool lock either.
+                with pytest.raises(ProductionError, match="authority_uninitialized"):
+                    authority.view()
+            # A write on another pool position does not wait for the holder.
+            started = time.monotonic()
+            with Authority(
+                connect, _pool_namespace("held-b", 0), postgres=True
+            )._connection(True):
+                pass
+            assert time.monotonic() - started < 2
+
+
+def test_production_native_start_names_a_lock_it_cannot_get(monkeypatch):
+    """A start that must create a missing pool origin, or the control table,
+    waits for that one lock only, and a lock it cannot get in time is a named
+    refusal, not a raw statement cancellation."""
+    import psycopg
+
+    import smplcache.production as production
+
+    monkeypatch.setattr(production, "CONTROL_LOCK_WAIT_MS", 600)
+    with scratch_database() as (dsn, oid):
+
+        def connect():
+            return psycopg.connect(dsn, connect_timeout=5)
+
+        pool = production.control_origin_names(oid)[:4]
+        with psycopg.connect(dsn, autocommit=True) as holder:
+            holder.execute(
+                "SELECT pg_advisory_lock(%s)", (production.CONTROL_INIT_LOCK_KEY,)
+            )
+            with pytest.raises(ProductionError, match="^control_init_lock_timeout$"):
+                Authority(connect, "named-a", postgres=True)
+            holder.execute("SELECT pg_advisory_unlock_all()")
+            Authority(connect, "named-a", postgres=True)
+            assert all(_origin_present(holder, name) for name in pool)
+            holder.execute("SELECT pg_replication_origin_drop(%s)", (pool[2],))
+            holder.execute(
+                "SELECT pg_advisory_lock(%s)", (production._origin_lock_key(2),)
+            )
+            started = time.monotonic()
+            with pytest.raises(ProductionError, match="^control_origin_lock_timeout$"):
+                Authority(connect, _pool_namespace("named-b", 0), postgres=True)
+            assert time.monotonic() - started < 3
+            holder.execute("SELECT pg_advisory_unlock_all()")
+            # Only the missing origin is created, under its own lock.
+            holder.execute(
+                "SELECT pg_advisory_lock(%s)", (production._origin_lock_key(1),)
+            )
+            Authority(connect, _pool_namespace("named-b", 0), postgres=True)
+            assert all(_origin_present(holder, name) for name in pool)
+
+
+def test_production_native_settled_read_is_not_decoded():
+    """A settled read is read-only for source data, not free of WAL: its row
+    lock assigns a transaction id and writes a lock record, outside any
+    control origin. PostgreSQL 16 decoding emits nothing for such a
+    transaction (not even with no origin filter at all), so the worker does
+    not see it and does not publish."""
+    with native() as s:
+        catch_up(s)
+        generation = s["authority"].view()[0]["generation"]
+        conn = s["conn"]
+        before = conn.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
+        with s["authority"]._connection(write=False) as control:
+            control.execute("BEGIN")
+            control.execute(
+                "SELECT 1 FROM smplcache_control WHERE namespace=%s FOR UPDATE",
+                (s["namespace"],),
+            )
+            assert (
+                control.execute("SELECT pg_current_xact_id_if_assigned()").fetchone()[0]
+                is not None
+            )
+            control.rollback()
+        for _ in range(3):
+            s["authority"].settled()
+        after = conn.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
+        assert conn.execute(
+            "SELECT %s::pg_lsn > %s::pg_lsn", (after, before)
+        ).fetchone()[0]
+        # With no origin filter, nothing committed since ``before`` decodes
+        # (earlier rows are the worker's own origin-tagged control writes).
+        unfiltered = conn.execute(
+            "SELECT count(*) FROM pg_logical_slot_peek_changes(%s, NULL, NULL,"
+            " 'format-version', '1') WHERE lsn > %s::pg_lsn",
+            (s["slot"], before),
+        ).fetchone()[0]
+        assert unfiltered == 0
+        assert [s["worker"].poll() for _ in range(8)] == [False] * 8
+        assert s["authority"].view()[0]["generation"] == generation
+
+
+def _squat_origin_id(conn, ident):
+    """Create throwaway origins until one is given identifier ``ident``
+    (PostgreSQL gives the lowest free one); returns their names."""
+    names = []
+    for _ in range(256):
+        name = "smplsquat_" + uuid.uuid4().hex[:12]
+        names.append(name)
+        conn.execute("SELECT pg_replication_origin_create(%s)", (name,))
+        got = conn.execute(
+            "SELECT roident FROM pg_replication_origin WHERE roname=%s", (name,)
+        ).fetchone()[0]
+        if got == ident:
+            return names
+        assert got < ident, (got, ident)
+    pytest.fail("could not reoccupy the origin identifier")
+
+
+def _drop_origins(conn, names):
+    for name in names:
+        conn.execute(
+            "SELECT pg_replication_origin_drop(roname) FROM pg_replication_origin"
+            " WHERE roname=%s",
+            (name,),
+        )
+
+
+def test_production_native_recycled_origin_identifier_is_refused(monkeypatch):
+    """SUC-2 (owner recurrence): a control transaction is committed under
+    origin identifier r and not yet consumed; the origin is dropped, r is
+    taken by another origin, and the original name is recreated (by the next
+    control write, which never runs without its origin) as r'. Filtering by
+    the current names would let the r transaction through as a source
+    event; filtering r would drop the new owner of r's changes. The source
+    refuses instead and the namespace stays blocked until a new snapshot."""
+    from smplcache.production import control_origin_name
+
+    with scratch_database() as (dsn, oid):
+        monkeypatch.setenv("SMPL_TEST_PG_DSN", dsn)
+        with native() as s:
+            conn, authority = s["conn"], s["publisher"].authority
+            name = control_origin_name(oid, s["namespace"])
+            catch_up(s)
+            doc = s["authority"].view()[0]
+            generation, bound = doc["generation"], dict(doc["origin_ids"])
+            r = bound[name]
+            # Unchanged identifiers: no refusal.
+            assert s["worker"].poll() is False
+            authority.renew(s["publisher"].lease, 300_000)  # under r, unconsumed
+            conn.execute("SELECT pg_replication_origin_drop(%s)", (name,))
+            squatters = _squat_origin_id(conn, r)
+            try:
+                authority.renew(s["publisher"].lease, 300_000)  # recreates name
+                recreated = conn.execute(
+                    "SELECT roident FROM pg_replication_origin WHERE roname=%s",
+                    (name,),
+                ).fetchone()[0]
+                assert recreated != r
+                # What a filter by current names would decode: the control
+                # transaction under r, as a (empty) source transaction.
+                current = sorted(
+                    ident
+                    for (ident,) in conn.execute(
+                        "SELECT roident FROM pg_replication_origin"
+                        " WHERE roname = ANY(%s)",
+                        (list(bound),),
+                    ).fetchall()
+                )
+                leaked = conn.execute(
+                    "SELECT data FROM pg_logical_slot_peek_changes(%s, NULL, NULL,"
+                    " 'format-version', '1', 'filter-origins', %s, 'add-tables', %s)",
+                    (
+                        s["slot"],
+                        ",".join(map(str, current)),
+                        f"{s['schema']}.items",
+                    ),
+                ).fetchall()
+                assert leaked and all(
+                    json.loads(row[0])["change"] == [] for row in leaked
+                ), leaked
+                with pytest.raises(ProductionError, match="^control_origin_replaced$"):
+                    s["worker"].poll()
+                doc = s["authority"].view()[0]
+                assert doc["generation"] == generation
+                assert (doc["status"], doc["reason"]) == (
+                    "blocked",
+                    "control_origin_replaced",
+                )
+                assert doc["origin_ids"] == bound
+            finally:
+                _drop_origins(conn, squatters)
+
+
+def test_production_native_settled_read_needs_neither_origin_nor_its_lock():
+    """SUC-1: a backend that is going away releases its advisory lock before
+    its origin session. Settling through the write path then failed with the
+    origin "already active", and a slot whose outcome was knowable leaked."""
+    import psycopg
+
+    from smplcache.production import advisory_lock_key, control_origin_name
+
+    with native() as s:
+        oid, _ = _pool_origins(s["conn"])
+        with psycopg.connect(s["dsn"], autocommit=True) as holder:
+            # Another session holds both the pool lock and the origin.
+            holder.execute(
+                "SELECT pg_advisory_lock(%s)", (advisory_lock_key(s["namespace"]),)
+            )
+            holder.execute(
+                "SELECT pg_replication_origin_session_setup(%s)",
+                (control_origin_name(oid, s["namespace"]),),
+            )
+            started = time.monotonic()
+            doc, _ = s["authority"].settled()
+            assert time.monotonic() - started < 3
+        assert doc == s["authority"].view()[0]
+
+
+def test_production_native_lost_commit_that_rolls_back_drops_the_slot(caplog):
+    """The server aborts the transaction whose COMMIT reply was lost: once
+    that is settled nothing committed, so the slot is dropped, unreported."""
+    import logging
+
+    import psycopg
+
+    with native(bootstrap=False) as s:
+        authority = s["publisher"].authority
+        state, real_connect = _lose_the_bootstrap_commit(s, 1.5, outcome="rollback")
+        try:
+            with caplog.at_level(logging.WARNING, "smplcache.production_postgres"):
+                with pytest.raises(psycopg.OperationalError):
+                    s["worker"].bootstrap()
+        finally:
+            state["thread"].join(30)
+            authority.close()
+            authority.connect = real_connect
+            s["publisher"].fault = lambda _: None
+        assert s["authority"].view()[0]["manifest"] is None
+        assert not _slot_exists(s)
+        assert [r.getMessage() for r in caplog.records] == []
+        s["worker"].bootstrap()
+        assert_oracle(s)
+
+
+def _failing_create(source, before_raise=lambda: None, execute=True):
+    """Make ``source``'s CREATE_REPLICATION_SLOT raise OperationalError, after
+    running it (``execute``) and then ``before_raise``."""
+    import psycopg
+
+    real_connect = source.connect
+
+    class Replication:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, query, *args, **kwargs):
+            text = getattr(query, "as_string", lambda _: str(query))(self._conn)
+            if "CREATE_REPLICATION_SLOT" not in text:
+                return self._conn.execute(query, *args, **kwargs)
+            if execute:
+                self._conn.execute(query, *args, **kwargs)
+            before_raise()
+            raise psycopg.OperationalError("connection lost")
+
+        def close(self):
+            self._conn.close()
+
+    def connect(dsn, **kwargs):
+        conn = real_connect(dsn, **kwargs)
+        return Replication(conn) if "replication" in kwargs else conn
+
+    source.connect = connect
+    return real_connect
+
+
+def _slot_row(conn, slot):
+    return conn.execute(
+        "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots"
+        " WHERE slot_name=%s",
+        (slot,),
+    ).fetchone()
+
+
+def test_production_native_slot_created_by_a_command_that_failed_is_kept(caplog):
+    """SUC-1: the connection can fail after the server created the slot, so
+    CREATE_REPLICATION_SLOT raises although the slot now exists. Whose slot
+    it is cannot be told (see the competing-creator test), so it is kept
+    and reported, never dropped."""
+    import logging
+
+    import psycopg
+
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        real_connect = _failing_create(source)
+        try:
+            with caplog.at_level(logging.WARNING, "smplcache.production_postgres"):
+                with pytest.raises(psycopg.OperationalError, match="connection lost"):
+                    s["worker"].bootstrap()
+        finally:
+            source.connect = real_connect
+        assert _slot_exists(s)
+        assert [r.getMessage() for r in caplog.records] == [
+            f"bootstrap_slot_leaked slot={s['slot']}"
+            " reason=slot_creation_unknown error=none"
+        ]
+
+
+def test_production_native_ambiguous_creation_never_drops_another_creators_slot(
+    monkeypatch, caplog
+):
+    """SUC-1 (owner P1-1 a): B finds no slot, then A creates it, then B's
+    CREATE_REPLICATION_SLOT fails with OperationalError (its duplicate-object
+    reply lost) and B finds the slot present. B must not take A's slot for
+    its own, and so must never drop it."""
+    import logging
+
+    import psycopg
+
+    with scratch_database() as (dsn, _):
+        monkeypatch.setenv("SMPL_TEST_PG_DSN", dsn)
+        with native(bootstrap=False) as s:
+            source = s["worker"].source
+
+            def a_creates():
+                with psycopg.connect(dsn, autocommit=True) as a:
+                    a.execute(
+                        "SELECT pg_create_logical_replication_slot(%s, 'wal2json')",
+                        (s["slot"],),
+                    )
+
+            real_connect = _failing_create(source, a_creates, execute=False)
+            try:
+                with caplog.at_level(logging.WARNING, "smplcache.production_postgres"):
+                    with pytest.raises(psycopg.OperationalError):
+                        s["worker"].bootstrap()
+            finally:
+                source.connect = real_connect
+            a_slot = _slot_row(s["conn"], s["slot"])
+            time.sleep(0.6)  # past any cleanup wait
+            assert _slot_row(s["conn"], s["slot"]) == a_slot is not None
+            assert [r.getMessage() for r in caplog.records] == [
+                f"bootstrap_slot_leaked slot={s['slot']}"
+                " reason=slot_creation_unknown error=none"
+            ]
+
+
+@pytest.mark.parametrize("change", ["replaced", "advanced"])
+def test_production_native_replaced_or_advanced_slot_is_never_dropped(
+    monkeypatch, caplog, change
+):
+    """SUC-1 (owner P1-1 b): between this attempt's CREATE and its cleanup,
+    the slot is dropped and recreated under the same name (another
+    creation LSN), or advanced. The drop is bound to the consistent point
+    this attempt created, so the slot found then is kept and reported."""
+    import logging
+
+    import psycopg
+
+    with scratch_database() as (dsn, _):
+        monkeypatch.setenv("SMPL_TEST_PG_DSN", dsn)
+        with native(bootstrap=False) as s:
+            source = s["worker"].source
+
+            class Changer(_Settled):
+                def settled(self):
+                    with psycopg.connect(dsn, autocommit=True) as other:
+                        other.execute(
+                            f'INSERT INTO "{s["schema"]}".items VALUES (90, 1, 1)'
+                        )
+                        if change == "replaced":
+                            other.execute(
+                                "SELECT pg_drop_replication_slot(%s)", (s["slot"],)
+                            )
+                            other.execute(
+                                "SELECT pg_create_logical_replication_slot(%s,"
+                                " 'wal2json')",
+                                (s["slot"],),
+                            )
+                        else:
+                            other.execute(
+                                "SELECT pg_replication_slot_advance(%s,"
+                                " pg_current_wal_lsn())",
+                                (s["slot"],),
+                            )
+                        self.found = _slot_row(other, s["slot"])
+                    return super().settled()
+
+            changer = Changer({"identity": {}, "manifest": None})
+            with caplog.at_level(logging.WARNING, "smplcache.production_postgres"):
+                with pytest.raises(RuntimeError, match="caller failure"):
+                    with source.snapshot(s["identity"], authority=changer) as (
+                        _,
+                        offset,
+                    ):
+                        created = offset
+                        raise RuntimeError("caller failure")
+            assert changer.reads == 1
+            assert _slot_row(s["conn"], s["slot"]) == changer.found
+            assert changer.found[1] != lsn_text(created)
+            assert [r.getMessage() for r in caplog.records] == [
+                f"bootstrap_slot_leaked slot={s['slot']}"
+                " reason=slot_replaced error=none"
+            ]
+
+
+def test_production_native_bootstraps_of_one_slot_are_serialized(monkeypatch):
+    """SUC-1 (owner P1-1 c): a bootstrap holds its slot's claim lock from
+    before it looks for the slot until its cleanup is over. A second one of
+    the same slot waits for it, and refuses by name, without touching the
+    slot, when it cannot have it in time."""
+    import threading
+
+    import psycopg
+
+    import smplcache.production_postgres as source_module
+
+    with scratch_database() as (dsn, _):
+        monkeypatch.setenv("SMPL_TEST_PG_DSN", dsn)
+        with native(bootstrap=False) as s:
+            inside, leave = threading.Event(), threading.Event()
+            first = _Settled({"identity": {}, "manifest": None})
+
+            def hold():
+                with s["worker"].source.snapshot(s["identity"], authority=first):
+                    inside.set()
+                    leave.wait(30)
+
+            holder = threading.Thread(target=hold)
+            holder.start()
+            try:
+                assert inside.wait(30)
+                created = _slot_row(s["conn"], s["slot"])
+                replication = []
+
+                def connect(dsn, **kwargs):
+                    if "replication" in kwargs:
+                        replication.append(kwargs)
+                    return psycopg.connect(dsn, **kwargs)
+
+                second = PostgresSource(
+                    dsn, s["slot"], s["catalog"].relations, connect=connect
+                )
+                monkeypatch.setattr(source_module, "BOOTSTRAP_SLOT_LOCK_WAIT_MS", 300)
+                started = time.monotonic()
+                with pytest.raises(
+                    ProductionError, match="^bootstrap_slot_lock_timeout$"
+                ):
+                    with second.snapshot(s["identity"], authority=first):
+                        pass
+                assert 0.25 < time.monotonic() - started < 3
+                assert replication == []
+                monkeypatch.setattr(
+                    source_module, "BOOTSTRAP_SLOT_LOCK_WAIT_MS", 10_000
+                )
+                outcome = {}
+
+                def wait_then_try():
+                    started = time.monotonic()
+                    try:
+                        with second.snapshot(s["identity"], authority=first):
+                            pass
+                    except Exception as exc:
+                        outcome["error"] = exc
+                    outcome["waited"] = time.monotonic() - started
+
+                waiter = threading.Thread(target=wait_then_try)
+                waiter.start()
+                time.sleep(0.6)
+                assert replication == [] and "waited" not in outcome
+                leave.set()
+                holder.join(30)
+                waiter.join(30)
+            finally:
+                leave.set()
+                holder.join(30)
+            # Only once the first was done did the second look: the slot was
+            # there, its CREATE failed as a duplicate, and nothing was dropped.
+            assert outcome["waited"] >= 0.5
+            assert isinstance(outcome["error"], psycopg.errors.DuplicateObject)
+            assert first.reads == 0
+            assert _slot_row(s["conn"], s["slot"]) == created
+
+
+def test_production_native_slot_kept_without_an_authority_is_reported(caplog):
+    import logging
+
+    with native(bootstrap=False) as s:
+        source = s["worker"].source
+        with caplog.at_level(logging.WARNING, "smplcache.production_postgres"):
+            with pytest.raises(RuntimeError, match="caller failure"):
+                with source.snapshot(s["identity"]):
+                    raise RuntimeError("caller failure")
+        assert _slot_exists(s)
+        assert [r.getMessage() for r in caplog.records] == [
+            f"bootstrap_slot_leaked slot={s['slot']} reason=no_authority error=none"
+        ]
+
+
+def _old_release_document(identity, expires, **fields):
+    """A control document as an older release writes it: no pool fields."""
+    doc = {
+        "version": 1,
+        "identity": asdict(identity),
+        "fence": 1,
+        "owner": "old-worker",
+        "expires": expires,
+        "generation": 0,
+        "policy_epoch": 1,
+        "status": "uninitialized",
+        "reason": "snapshot_required",
+        "updated": 0,
+        "manifest": None,
+        "history": [],
+    }
+    doc.update(fields)
+    return encode(doc)
+
+
+def test_production_native_older_worker_fences_the_pool_cutover(monkeypatch):
+    """SUC-2 (owner P2-3): a worker of an older release filters only the
+    pre-pool origin. While one holds a live lease on the database, a worker
+    of this release takes no lease, so it writes nothing under a pool
+    origin that the older one would decode as a source transaction."""
+    import psycopg
+
+    from smplcache.production import postgres_incarnation
+
+    with scratch_database() as (dsn, oid):
+
+        def connect():
+            return psycopg.connect(dsn, connect_timeout=5)
+
+        new = Authority(connect, "new-release", postgres=True)
+        slot = "smplfence_" + uuid.uuid4().hex[:8]
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            identity = Identity(
+                "pg",
+                postgres_incarnation(conn),
+                slot,
+                "q",
+                "s",
+                "sec",
+                binary_fingerprint(),
+            )
+            now = conn.execute(f"SELECT {POSTGRES_NOW_MS_SQL}").fetchone()[0]
+            rows = {
+                "old-live": _old_release_document(identity, now + 300_000),
+                "old-expired": _old_release_document(identity, now - 1),
+                "new-live": encode(
+                    {
+                        **decode(_old_release_document(identity, now + 300_000)),
+                        "control_origins": "pool-v1",
+                        "origin_ids": None,
+                    }
+                ),
+                # A marker nested in data does not count.
+                "old-live-nested": _old_release_document(
+                    identity,
+                    now + 300_000,
+                    history=[{"control_origins": "pool-v1"}],
+                ),
+            }
+            for namespace, document in rows.items():
+                conn.execute(
+                    "INSERT INTO smplcache_control VALUES (%s, %s)",
+                    (namespace, document),
+                )
+            # The older worker's slot; it filters only the pre-pool origin,
+            # which this database never had.
+            conn.execute(
+                "SELECT pg_create_logical_replication_slot(%s, 'wal2json')", (slot,)
+            )
+
+            def decoded():
+                return conn.execute(
+                    "SELECT count(*) FROM pg_logical_slot_get_changes(%s, NULL, NULL,"
+                    " 'format-version', '1')",
+                    (slot,),
+                ).fetchone()[0]
+
+            try:
+                assert new.cutover_blockers() == ["old-live", "old-live-nested"]
+                with pytest.raises(
+                    ProductionError, match="^control_origin_cutover_incomplete$"
+                ):
+                    new.acquire(identity, "new-owner")
+                assert decoded() == 0
+                assert new.cutover_blockers() == ["old-live", "old-live-nested"]
+                # Once the older workers have stopped (their leases lapsed),
+                # the cutover proceeds; that control write is exactly what an
+                # older worker would have decoded.
+                for namespace in ("old-live", "old-live-nested"):
+                    conn.execute(
+                        "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+                        (_old_release_document(identity, 0), namespace),
+                    )
+                decoded()
+                assert new.cutover_blockers() == []
+                new.acquire(identity, "new-owner")
+                assert decoded() == 1
+                doc, _ = new.view()
+                assert (doc["control_origins"], doc["origin_ids"]) == ("pool-v1", None)
+            finally:
+                conn.execute("SELECT pg_drop_replication_slot(%s)", (slot,))
+
+
+def test_production_native_namespace_of_an_older_release_is_bound_at_first_poll():
+    """A namespace an older release bootstrapped has no origin binding; this
+    release binds it once, at its first poll, and does not rebind it."""
+    with native() as s:
+        catch_up(s)
+        doc = s["authority"].view()[0]
+        bound = dict(doc["origin_ids"])
+        legacy = {
+            k: v for k, v in doc.items() if k not in ("control_origins", "origin_ids")
+        }
+        s["conn"].execute(
+            "UPDATE smplcache_control SET document=%s WHERE namespace=%s",
+            (encode(legacy), s["namespace"]),
+        )
+        assert set(s["authority"].view()[0]) == set(legacy)
+        s["conn"].execute(f'INSERT INTO "{s["schema"]}".items VALUES (80, 1, 3)')
+        catch_up(s)
+        doc = s["authority"].view()[0]
+        assert doc["control_origins"] == "pool-v1" and doc["origin_ids"] == bound
+        assert_oracle(s)
+
+
+def test_production_native_repeated_ambiguous_bootstraps_stay_bounded():
+    """SUC-1 (owner P3-4): each failed bootstrap whose COMMIT reply was lost
+    settles its outcome with a row-locking read outside any control origin.
+    Five of them, on another namespace of the database, leave the running
+    worker's recovery and drain bounded: no generation is published for
+    them and it stays ready."""
+    import psycopg
+
+    with native() as s:
+        catch_up(s)
+        generation = s["authority"].view()[0]["generation"]
+        slot = "smplamb_" + uuid.uuid4().hex[:8]
+        namespace = "ambiguous-" + slot
+        other = PostgresSource(s["dsn"], slot, s["catalog"].relations)
+        identity = replace(s["identity"], stream=slot)
+        authority = other.authority(namespace)
+        lease = authority.acquire(identity, "ambiguous-owner", 300_000)
+        mirror = RedisMirror(s["client"], namespace)
+        stack = {"publisher": Publisher(authority, identity, lease, mirror)}
+        worker = PostgresWorker(other, s["catalog"], stack["publisher"])
+        try:
+            for _ in range(5):
+                state, real_connect = _lose_the_bootstrap_commit(
+                    stack, 0.3, outcome="rollback"
+                )
+                try:
+                    with pytest.raises(psycopg.OperationalError):
+                        worker.bootstrap()
+                finally:
+                    state["thread"].join(30)
+                    authority.close()
+                    authority.connect = real_connect
+                    stack["publisher"].fault = lambda _: None
+                assert (
+                    s["conn"]
+                    .execute(
+                        "SELECT 1 FROM pg_replication_slots WHERE slot_name=%s", (slot,)
+                    )
+                    .fetchone()
+                    is None
+                )
+            s["worker"].recover()
+            catch_up(s)
+            doc = s["authority"].view()[0]
+            assert (doc["generation"], doc["status"]) == (generation, "ready")
+            assert [s["worker"].poll() for _ in range(5)] == [False] * 5
+            assert_oracle(s)
+        finally:
+            s["conn"].execute(
+                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots"
+                " WHERE slot_name=%s",
+                (slot,),
+            )
+            s["conn"].execute(
+                "DELETE FROM smplcache_control WHERE namespace=%s", (namespace,)
+            )

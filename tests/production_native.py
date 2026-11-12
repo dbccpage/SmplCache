@@ -1377,12 +1377,25 @@ def poll_without_row_change(s):
     one generation for all of them, in which every decision must be
     ``empty_transaction``.
     """
+    from collections import Counter
+
     applied = s["worker"].poll()
     if applied:
-        receipts = s["authority"].view()[0]["manifest"]["receipts"]
+        manifest = s["authority"].view()[0]["manifest"]
+        receipts = manifest["receipts"]
         # One decision per binding for every coalesced transaction: two
-        # background commits in one poll window make one generation.
-        assert receipts and len(receipts) % len(s["catalog"].bindings) == 0
+        # background commits in one poll window make one generation, whose
+        # transaction id is "wal:<offset>:<first>..<last>:<count>".
+        transaction_id = manifest["transaction_id"]
+        assert transaction_id.startswith("wal:"), transaction_id
+        coalesced = (
+            int(transaction_id.rsplit(":", 1)[1]) if ".." in transaction_id else 1
+        )
+        per_key = Counter(r["key"] for r in receipts)
+        assert per_key == {b.key: coalesced for b in s["catalog"].bindings}, (
+            transaction_id,
+            per_key,
+        )
         assert all(r["reason"] == "empty_transaction" for r in receipts), receipts
     return applied
 

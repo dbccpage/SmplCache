@@ -254,28 +254,39 @@ def test_wal_null_is_nonfinite_in_not_null_and_sql_null_under_a_finite_check(tmp
     }
 
 
-def test_nullable_numeric_without_finite_proof_is_unsupported_from_bootstrap(tmp_path):
-    """A WAL null in such a column could be NaN, and the table cannot be
-    asked what it held at that commit: the binding is never certified."""
+AMBIGUOUS = {
+    "key": "a",
+    "kind": "unsupported",
+    "reason": "source_numeric_null_ambiguous",
+    "relation": "public.items",
+    "column": "amount",
+}
+
+
+def _unproven_catalog(tmp_path):
+    """items.amount nullable with no finiteness proof; other.amount checked.
+    The snapshot already holds a SQL NULL (it tells NULL from NaN)."""
     cat, p, metadata = two_relation_catalog(tmp_path)
     cat.set_numeric_guard(guarded(metadata, other="checked"))
     tables = {
-        "public.items": [{"id": 1, "tenant_id": 1, "amount": Decimal(3)}],
+        "public.items": [
+            {"id": 1, "tenant_id": 1, "amount": Decimal(3)},
+            {"id": 9, "tenant_id": 1, "amount": None},
+        ],
         "public.other": [{"id": 1, "tenant_id": 1, "amount": Decimal(4)}],
     }
     cat.bootstrap(p, tables, 10, lambda _: None)
+    return cat, p
+
+
+def test_nullable_numeric_without_proof_is_served_until_its_first_wal_null(tmp_path):
+    """Bootstrap and finite changes are exact; a WAL null there could be NaN,
+    and the table cannot be asked what it held at that commit."""
+    cat, p = _unproven_catalog(tmp_path)
     manifest = p.authority.view()[0]["manifest"]
-    assert manifest["outputs"]["a"]["valid"] is False
-    assert manifest["outputs"]["a"]["value"] is None
-    assert manifest["outputs"]["b"]["value"] == {(): Decimal(4)}
-    assert {
-        "key": "a",
-        "kind": "unsupported",
-        "reason": "source_numeric_nonfinite_unverifiable",
-        "relation": "public.items",
-        "column": "amount",
-    } in manifest["receipts"]
-    # Finite writes do not re-admit it; the other binding keeps flowing.
+    assert manifest["outputs"]["a"]["valid"] is True
+    assert manifest["outputs"]["a"]["value"] == {(): Decimal(3)}
+    assert not [r for r in manifest["receipts"] if r.get("kind") == "unsupported"]
     cat.apply(
         p,
         {"xid": 1, "change": [wal("items", [2, 1, 5]), wal("other", [2, 1, 6])]},
@@ -284,25 +295,67 @@ def test_nullable_numeric_without_finite_proof_is_unsupported_from_bootstrap(tmp
         lambda _: None,
     )
     out = p.authority.view()[0]["manifest"]["outputs"]
-    assert out["a"]["valid"] is False and out["a"]["value"] is None
+    assert out["a"]["value"] == {(): Decimal(8)}
     assert out["b"]["value"] == {(): Decimal(10)}
-
-
-def test_guard_set_after_bootstrap_refuses_the_unverifiable_binding_on_apply(tmp_path):
-    """A generation published before the guard existed is not trusted on."""
-    cat, p, metadata = two_relation_catalog(tmp_path)
-    cat.bootstrap(p, {"public.items": [], "public.other": []}, 10, lambda _: None)
-    assert p.authority.view()[0]["manifest"]["outputs"]["a"]["valid"] is True
-    cat.set_numeric_guard(guarded(metadata, other="checked"))
+    # The first null (new image) refuses the binding, even with finite rows
+    # in the same transaction; the other relation keeps flowing.
     cat.apply(
-        p, {"xid": 1, "change": [wal("other", [1, 1, 2])]}, 20, 10, lambda _: None
+        p,
+        {
+            "xid": 2,
+            "change": [
+                wal("items", [3, 1, None]),
+                wal("items", [4, 1, 50]),
+                wal("other", [3, 1, 1]),
+            ],
+        },
+        30,
+        20,
+        lambda _: None,
+    )
+    manifest = p.authority.view()[0]["manifest"]
+    assert manifest["outputs"]["a"] == {
+        "context": manifest["outputs"]["a"]["context"],
+        "valid": False,
+        "value": None,
+    }
+    assert manifest["outputs"]["b"]["value"] == {(): Decimal(11)}
+    assert [r for r in manifest["receipts"] if r.get("key") == "a"] == [AMBIGUOUS]
+    # Later finite writes do not re-admit it.
+    cat.apply(
+        p, {"xid": 3, "change": [wal("items", [5, 1, 1])]}, 40, 30, lambda _: None
+    )
+    out = p.authority.view()[0]["manifest"]["outputs"]
+    assert out["a"]["valid"] is False and out["a"]["value"] is None
+
+
+def test_ambiguous_wal_null_in_the_old_image_refuses_the_binding(tmp_path):
+    cat, p = _unproven_catalog(tmp_path)
+    cat.apply(
+        p,
+        {"xid": 1, "change": [wal("items", [9, 1, 7], [9, 1, None])]},
+        20,
+        10,
+        lambda _: None,
     )
     manifest = p.authority.view()[0]["manifest"]
     assert manifest["outputs"]["a"]["valid"] is False
-    assert manifest["outputs"]["b"]["value"] == {(): Decimal(2)}
-    assert [r["reason"] for r in manifest["receipts"] if r.get("key") == "a"] == [
-        "source_numeric_nonfinite_unverifiable"
-    ]
+    assert manifest["outputs"]["b"]["valid"] is True
+    assert AMBIGUOUS in manifest["receipts"]
+
+
+def test_wal_null_in_another_relation_or_a_non_numeric_column_is_not_ambiguous(
+    tmp_path,
+):
+    cat, p = _unproven_catalog(tmp_path)
+    change = wal("other", [2, 1, None])
+    cat.apply(p, {"xid": 1, "change": [change]}, 20, 10, lambda _: None)
+    out = p.authority.view()[0]["manifest"]["outputs"]
+    assert out["a"]["valid"] is True and out["b"]["valid"] is True
+    assert cat._ambiguous_numeric == {
+        "public.items": frozenset({"amount"}),
+        "public.other": frozenset(),
+    }
 
 
 def test_nonfinite_removal_does_not_heal_the_binding(tmp_path):
@@ -368,16 +421,24 @@ def test_only_exact_validated_finite_checks_prove_a_column_finite(definition, pr
     assert runtime._finite_checked("amount", [["t", definition, False]]) is False
 
 
-def test_every_numeric_column_of_the_relation_needs_a_proof(tmp_path):
+def test_a_wal_null_in_any_numeric_column_of_the_relation_counts(tmp_path):
     """Whole-relation rule: an unread nullable numeric column still counts."""
     cat, p, metadata = two_relation_catalog(tmp_path)
     metadata = guarded(metadata, items="checked", other="checked")
     metadata["public.items"]["columns"] = [*COLUMNS, ["rate", "numeric", -1, False]]
     cat.set_numeric_guard(metadata)
-    assert cat._unverifiable_numeric == {"public.items": "rate"}
+    assert cat._ambiguous_numeric["public.items"] == frozenset({"rate"})
     cat.bootstrap(p, {"public.items": [], "public.other": []}, 10, lambda _: None)
     out = p.authority.view()[0]["manifest"]["outputs"]
-    assert out["a"]["valid"] is False and out["b"]["valid"] is True
+    assert out["a"]["valid"] is True and out["b"]["valid"] is True
+    change = wal("items", [1, 1, 5])
+    change["columnnames"] = [*change["columnnames"], "rate"]
+    change["columntypes"] = [*change["columntypes"], "numeric"]
+    change["columnvalues"] = [*change["columnvalues"], None]
+    cat.apply(p, {"xid": 1, "change": [change]}, 20, 10, lambda _: None)
+    manifest = p.authority.view()[0]["manifest"]
+    assert manifest["outputs"]["a"]["valid"] is False
+    assert {**AMBIGUOUS, "column": "rate"} in manifest["receipts"]
 
 
 # --- Review: tests killing surviving mutants -------------------------------

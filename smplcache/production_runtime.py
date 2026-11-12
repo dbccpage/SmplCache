@@ -69,16 +69,16 @@ GENERATION_BUDGET_REASONS = frozenset(
 # Decimal arithmetic cannot model. A relation holding one is refused for the
 # bindings that read it, never for the whole namespace.
 NONFINITE_NUMERIC_REASON = "source_numeric_nonfinite"
-# wal2json prints a non-finite numeric as ``null``. Where the schema neither
-# forbids NULL nor proves every value finite, a WAL null is ambiguous and no
-# later read of the table can tell what the row held at that commit.
-NONFINITE_UNVERIFIABLE_REASON = "source_numeric_nonfinite_unverifiable"
+# wal2json prints a non-finite numeric as ``null``. In a nullable column
+# whose schema does not prove every value finite, a WAL null is ambiguous, and
+# no later read of the table can tell what the row held at that commit.
+NULL_AMBIGUOUS_REASON = "source_numeric_null_ambiguous"
 
 # ``pg_get_constraintdef`` text (PostgreSQL 16) of the validated CHECK
 # constraints accepted as proof that a nullable numeric column is finite.
 # NaN sorts above Infinity, so the range forms reject it too. Matching is by
 # exact text: an unvalidated constraint ends in ``NOT VALID`` and anything
-# else that differs is simply not recognised (the binding is then refused).
+# else that differs is simply not recognised (a WAL null is then ambiguous).
 _FINITE_CHECKS = (
     "CHECK ((({c} > '-Infinity'::numeric) AND ({c} < 'Infinity'::numeric)))",
     "CHECK ((({c} < 'Infinity'::numeric) AND ({c} > '-Infinity'::numeric)))",
@@ -178,64 +178,62 @@ class RuntimeCatalog:
         self.bindings = tuple(bindings)
         # Set by the source once it has read the catalog metadata:
         # relation -> NOT NULL numeric columns (a WAL null there is
-        # non-finite), and relation -> the first numeric column whose
-        # finiteness the schema does not guarantee.
+        # non-finite), and relation -> nullable numeric columns with no
+        # finiteness proof (a WAL null there is ambiguous).
         self._not_null_numeric: dict[str, frozenset[str]] = {}
-        self._unverifiable_numeric: dict[str, str] = {}
+        self._ambiguous_numeric: dict[str, frozenset[str]] = {}
 
     def set_numeric_guard(self, metadata: Mapping[str, Any]) -> None:
         """Enable non-finite numeric refusal from the source schema alone.
 
         wal2json prints a NaN/Infinity numeric as ``null``, so in the WAL it is
         indistinguishable from SQL NULL, and the table cannot be asked
-        afterwards: it has moved on from the commit being applied. The schema
-        (part of the identity fingerprint, re-checked on every peek) decides:
+        afterwards: it has moved on from the commit being applied. Live table
+        state is never consulted. The schema (part of the identity
+        fingerprint, re-checked on every peek) decides what a WAL null in a
+        numeric column means, in the old or the new row image:
 
-        * NOT NULL numeric column: a WAL null can only be non-finite, so the
-          bindings reading the relation are refused when one appears
-          (``source_numeric_nonfinite``);
-        * nullable numeric column with a validated finite CHECK constraint
-          (``_FINITE_CHECKS``): a WAL null is SQL NULL;
-        * any other nullable numeric column: unverifiable, so every binding
-          reading the relation is published invalid from the start
-          (``source_numeric_nonfinite_unverifiable``).
+        * NOT NULL column: it can only be non-finite, so the bindings reading
+          the relation are refused (``source_numeric_nonfinite``);
+        * nullable column with a validated finite CHECK constraint
+          (``_FINITE_CHECKS``): it is SQL NULL;
+        * any other nullable column: it may be either, so the bindings
+          reading the relation are refused at the first one
+          (``source_numeric_null_ambiguous``). Until then they are served:
+          the snapshot tells NaN from NULL, and every later change is finite.
 
         All numeric columns of a relation count, not only those a query
         names: this is the same whole-relation rule as the snapshot's.
+        A refused binding stays invalid until a new snapshot.
         """
         not_null: dict[str, frozenset[str]] = {}
-        unverifiable: dict[str, str] = {}
+        ambiguous: dict[str, frozenset[str]] = {}
         for relation, meta in metadata.items():
             numeric = [col for col in meta["columns"] if col[1] == "numeric"]
             not_null[relation] = frozenset(
                 col[0] for col in numeric if len(col) > 3 and col[3] is True
             )
-            open_columns = sorted(
+            ambiguous[relation] = frozenset(
                 col[0]
                 for col in numeric
                 if col[0] not in not_null[relation]
                 and not _finite_checked(col[0], meta.get("constraints", ()))
             )
-            if open_columns:
-                unverifiable[relation] = open_columns[0]
-        self._not_null_numeric, self._unverifiable_numeric = not_null, unverifiable
-
-    def _unverifiable(self, binding: Binding) -> tuple[str, str] | None:
-        """First (relation, column) the schema cannot prove finite."""
-        for relation in sorted(binding.relations):
-            if relation in self._unverifiable_numeric:
-                return relation, self._unverifiable_numeric[relation]
-        return None
+        self._not_null_numeric, self._ambiguous_numeric = not_null, ambiguous
 
     def _nonfinite_in(
         self, binding: Binding, transactions: Sequence[Mapping[str, Any]]
-    ) -> tuple[str, str] | None:
-        """First (relation, column) with a WAL null in a NOT NULL numeric."""
+    ) -> tuple[str, str, str] | None:
+        """First (reason, relation, column) for a WAL null that is, or may
+        be, a non-finite numeric."""
         for payload in transactions:
             for change in payload["change"]:
                 relation = change["table"]
-                columns = self._not_null_numeric.get(relation)
-                if relation not in binding.relations or not columns:
+                if relation not in binding.relations:
+                    continue
+                not_null = self._not_null_numeric.get(relation, frozenset())
+                ambiguous = self._ambiguous_numeric.get(relation, frozenset())
+                if not not_null and not ambiguous:
                     continue
                 pairs = list(
                     zip(change.get("columnnames", ()), change.get("columnvalues", ()))
@@ -246,8 +244,12 @@ class RuntimeCatalog:
                         zip(old.get("keynames", ()), old.get("keyvalues", ()))
                     )
                 for name, value in pairs:
-                    if value is None and name in columns:
-                        return relation, name
+                    if value is not None:
+                        continue
+                    if name in not_null:
+                        return NONFINITE_NUMERIC_REASON, relation, name
+                    if name in ambiguous:
+                        return NULL_AMBIGUOUS_REASON, relation, name
         return None
 
     @property
@@ -436,17 +438,13 @@ class RuntimeCatalog:
             )
             if keepalive is not None:
                 keepalive()
-            # A relation holding NaN/Infinity cannot be modelled exactly, and
-            # one whose schema cannot rule them out cannot be followed in the
-            # WAL: only the bindings reading it are refused. Others publish.
+            # A relation holding NaN/Infinity cannot be modelled exactly: only
+            # the bindings reading it are refused. Others keep publishing.
             refusal: tuple[str, str, str] | None = None
             for relation in sorted(binding.relations):
                 if relation in poisoned:
                     refusal = (NONFINITE_NUMERIC_REASON, relation, poisoned[relation])
                     break
-            unverifiable = self._unverifiable(binding)
-            if refusal is None and unverifiable is not None:
-                refusal = (NONFINITE_UNVERIFIABLE_REASON, *unverifiable)
             bad = refusal is not None
             runtime = binding.build(
                 {rel: [] for rel in binding.relations} if bad else tables
@@ -739,10 +737,7 @@ class RuntimeCatalog:
                     encoded, outputs, snapshots, binding.key, limits
                 )
                 continue
-            # The static schema refusal comes first: it also covers a
-            # generation bootstrapped before the guard was set.
-            unverifiable = self._unverifiable(binding)
-            nonfinite = unverifiable or self._nonfinite_in(binding, normalized_all)
+            nonfinite = self._nonfinite_in(binding, normalized_all)
             if nonfinite is not None:
                 # Refused for this binding only; it stays invalid (even if the
                 # value is later updated to a number) until a new snapshot.
@@ -756,13 +751,9 @@ class RuntimeCatalog:
                     {
                         "key": binding.key,
                         "kind": "unsupported",
-                        "reason": (
-                            NONFINITE_UNVERIFIABLE_REASON
-                            if unverifiable is not None
-                            else NONFINITE_NUMERIC_REASON
-                        ),
-                        "relation": nonfinite[0],
-                        "column": nonfinite[1],
+                        "reason": nonfinite[0],
+                        "relation": nonfinite[1],
+                        "column": nonfinite[2],
                     }
                 )
                 encoded = self._account(

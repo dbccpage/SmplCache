@@ -59,7 +59,7 @@ pytestmark = pytest.mark.skipif(not URL, reason="SMPL_TEST_REDIS_CLUSTER_URL uns
 # refused unread (the key check stays bounded).
 _MAX_KEYS = 1000
 # Key prefixes of the namespaces this module created in this process: the
-# only keys the cluster may hold besides none.
+# only keys the cluster may hold.
 _OWN_PREFIXES: set[str] = set()
 
 

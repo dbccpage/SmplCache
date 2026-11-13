@@ -9,6 +9,7 @@ import { brev, verifyRequest, report, workspace, createWorker } from './provider
 import { connection, exec, download, verifyArchive } from './worker.mjs';
 import { cleanupWorkflow } from './workflows.js';
 import { sanitizeDiagnostics } from './diagnostics.mjs';
+import { buildReady } from './readiness.mjs';
 
 export async function reserveStep(request) {
   'use step';
@@ -57,8 +58,12 @@ export async function readyStep(sha, id) {
   if (job.finished || Date.now() >= job.deadline) throw new FatalError('Worker readiness deadline exceeded');
   const ws = await workspace(job);
   if (!ws || /FAIL|ERROR|DELET|STOP/.test(ws.status)) throw new FatalError('Worker is missing or failed');
-  console.log('Worker readiness', sha, ws.status);
-  return ws.status === 'RUNNING';
+  const detail = await brev(`/api/workspaces/${ws.id}`);
+  let ready;
+  try { ready = buildReady(detail); }
+  catch (error) { throw new FatalError(error.message); }
+  console.log('Worker readiness', sha, ws.status, ready ? 'build-complete' : 'waiting-for-provider-build');
+  return ready;
 }
 
 export async function launchStep(sha, id) {

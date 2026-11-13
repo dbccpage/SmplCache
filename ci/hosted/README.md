@@ -22,6 +22,8 @@ qualification. See `docs/linux_ci.md` for the release gate and its allowed skips
   Vercel Sandbox and transfers a Git bundle. Neither GitHub nor Brev credentials
   are copied to the test VM. SSH keys stay in the controller. First use pins the
   worker's SSH host fingerprint; later connections require the same fingerprint.
+  Launch waits for Brev's latest environment-build task to succeed; the legacy
+  RUNNING status alone can precede Docker installation and is not sufficient.
   Brev relay names and public IPv4 addresses are supported; private/local
   addresses are rejected. The trusted sandbox explicitly installs its SSH client.
 - The worker runs as root and may execute destructive database tests. It must be

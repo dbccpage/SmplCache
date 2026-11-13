@@ -3378,7 +3378,12 @@ def test_ci_workflow_live_containers_contract() -> None:
     assert wf_path.is_file()
     wf_text = wf_path.read_text(encoding="utf-8")
 
-    assert "pull_request:" in wf_text
+    # The workflow specifies the full gate for the external Linux runner.
+    # Automatic pull-request execution belongs to the hosted controller; GitHub
+    # hosted Actions must remain opt-in so validation cannot consume paid minutes.
+    assert "\n  workflow_dispatch:" in wf_text
+    assert "\n  pull_request:" not in wf_text
+    assert "\n  push:" not in wf_text
     assert "postgres:16" in wf_text
     assert "wal_level=logical" in wf_text
     assert "max_replication_slots" in wf_text

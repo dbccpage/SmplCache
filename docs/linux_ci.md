@@ -87,6 +87,12 @@ builds. Review dependency updates and qualification scope before a release.
 
 ## Hosted Vercel CI
 
+The disposable Brev worker controller is documented in
+[`ci/hosted/README.md`](../ci/hosted/README.md). It provides the full Linux gate
+using Vercel Workflows for orchestration and Brev CPU VMs for Docker execution.
+Its webhook must remain disconnected until end-to-end qualification succeeds;
+the existing Vercel fast check below remains separate evidence.
+
 The dedicated `dbccpages-projects/smplcache-ci` project connects the private
 `dbccpage/smplcache` repository. Automatic app deployments are disabled in
 `vercel.json`. Automatic `ci:fast` checks run formatting, types, SQL-claim checks,

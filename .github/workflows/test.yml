@@ -1,7 +1,7 @@
 name: SmplCache CI
 
 on:
-  # Automatic feedback runs on Vercel; full validation uses scripts/ci/run-wsl.ps1.
+  # Full validation uses the disposable Linux runner; see docs/linux_ci.md.
   # Retained as the runner's command specification. Do not dispatch on paid Actions.
   workflow_dispatch:
 
@@ -53,6 +53,14 @@ jobs:
     - name: Mutation checks for publication and recovery
       if: matrix.python-version == '3.12'
       run: python scripts/check_boundary_mutations.py
+
+    - name: Hosted CI controller checks
+      if: matrix.python-version == '3.12'
+      run: |
+        npm ci --prefix ci/hosted --ignore-scripts --no-audit --no-fund
+        npm audit --prefix ci/hosted --omit=dev
+        npm test --prefix ci/hosted
+        npm run build --prefix ci/hosted
 
     - name: Upload mutation evidence
       if: always() && matrix.python-version == '3.12'

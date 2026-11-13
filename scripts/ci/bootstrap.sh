@@ -3,8 +3,15 @@
 set -euo pipefail
 test "$(id -u)" = 0
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y ca-certificates curl git sudo docker.io python3 python3-venv libatomic1 xz-utils
+source "$(dirname "${BASH_SOURCE[0]}")/apt-lock-retry.sh"
+apt_with_lock_retry update
+apt_with_lock_retry install -y ca-certificates curl git sudo python3 python3-venv libatomic1 xz-utils
+# Cloud images may already provide Docker CE/containerd.io. Installing Ubuntu's
+# docker.io alongside it conflicts with containerd.io. The capability probe
+# below the bootstrap still verifies the running daemon and enforced limits.
+if ! command -v docker >/dev/null 2>&1; then
+  apt_with_lock_retry install -y docker.io
+fi
 node_version=v22.23.5
 node_archive="node-${node_version}-linux-x64.tar.xz"
 mkdir -p /opt/smplcache-node

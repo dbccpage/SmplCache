@@ -15,7 +15,7 @@ python scripts/check_sql_coverage.py
 mkdir -p .review-results/vercel-fast
 git rev-parse HEAD > .review-results/vercel-fast/commit.txt
 python -m pip freeze > .review-results/vercel-fast/dependencies.txt
-python -m pytest tests/test_linux_ci_runner.py tests/test_read_contention_qualification.py tests/test_production_cluster_admission.py -q -ra --junitxml=.review-results/vercel-fast/junit.xml
+python -m pytest tests/test_ci_bootstrap.py tests/test_linux_ci_runner.py tests/test_read_contention_qualification.py tests/test_production_cluster_admission.py -q -ra --junitxml=.review-results/vercel-fast/junit.xml
 python - <<'PY'
 import sys
 from pathlib import Path

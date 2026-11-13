@@ -73,7 +73,8 @@ def test_new_workflow_job_cannot_be_silently_omitted():
         )
 
 
-def test_failed_cleanup_cannot_be_reported_as_success(tmp_path, monkeypatch):
+@pytest.mark.parametrize("remaining", ["smpl-ci-postgres", "orphaned-test-worker"])
+def test_failed_cleanup_cannot_be_reported_as_success(tmp_path, monkeypatch, remaining):
     instance = object.__new__(runner.Runner)
     instance.out = tmp_path
     instance.work = tmp_path / "work"
@@ -81,8 +82,8 @@ def test_failed_cleanup_cannot_be_reported_as_success(tmp_path, monkeypatch):
     instance.workflow = {"jobs": {"live-databases": {"services": {"postgres": {}}}}}
     monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: None)
     monkeypatch.setattr(
-        runner.subprocess, "check_output", lambda *args, **kwargs: "smpl-ci-postgres\n"
+        runner.subprocess, "check_output", lambda *args, **kwargs: remaining + "\n"
     )
-    with pytest.raises(RuntimeError, match="not cleaned up"):
+    with pytest.raises(RuntimeError, match="Containers remain"):
         instance.cleanup()
     assert instance.work.exists()

@@ -248,10 +248,10 @@ class Runner:
                 text=True,
                 timeout=30,
             ).splitlines()
-        ).intersection(names)
+        )
         if remaining:
             raise RuntimeError(
-                f"Owned containers were not cleaned up: {sorted(remaining)}"
+                f"Containers remain on the disposable host: {sorted(remaining)}"
             )
         shutil.rmtree(self.work)
 

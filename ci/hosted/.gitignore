@@ -1,0 +1,8 @@
+.next/
+.vercel/
+.env*
+node_modules/
+/.swc
+
+.vercel
+.env*

@@ -118,6 +118,10 @@ def test_reopen_after_dropping_and_re_adding_the_last_column_is_refused(tmp_path
     assert "orders" not in sub._table_fingerprints  # not adopted
 
 
+@pytest.mark.skipif(
+    not hasattr(sqlite3.Connection, "blobopen"),
+    reason="Incremental BLOB writes require Python 3.11+",
+)
 def test_reopen_after_a_blob_write_while_closed_is_refused(tmp_path):
     # Below SQL: the incremental blob API moves no counter.
     path = tmp_path / "db.sqlite"
@@ -501,6 +505,10 @@ def test_an_adapter_named_trigger_with_a_longer_body_refuses(rel):
 
 
 @pytest.mark.parametrize("read", ["certified", "refused"])
+@pytest.mark.skipif(
+    not hasattr(sqlite3.Connection, "blobopen"),
+    reason="Incremental BLOB writes require Python 3.11+",
+)
 def test_a_taint_found_by_a_read_is_recorded_for_a_reopen(tmp_path, read):
     # T1: drift below SQL, a COUNT(*) the drift does not change (certified),
     # or a SUM it refuses (the record is written again after the rollback),

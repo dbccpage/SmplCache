@@ -451,6 +451,13 @@ def test_blob_io_on_the_adapters_own_connection_is_a_documented_limit():
         "extremum": "a"
     }
     rowid = sub.conn.execute("SELECT rowid FROM amounts").fetchone()[0]
+    if not hasattr(sqlite3.Connection, "blobopen"):
+        # Python 3.10 has no incremental BLOB API. Pin that refusal boundary;
+        # the actual BLOB-write assertions below run on Python 3.11+.
+        with pytest.raises(AttributeError, match="blobopen"):
+            sub.conn.blobopen("amounts", "tag", rowid)
+        assert sub.conn.execute("SELECT tag FROM amounts").fetchone() == ("a",)
+        return
     with sub.conn.blobopen("amounts", "tag", rowid) as blob:
         blob.write(b"z")
     sub.conn.commit()

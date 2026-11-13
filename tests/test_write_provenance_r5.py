@@ -184,9 +184,10 @@ def _audited(**kwargs):
     "ddl",
     [
         # The reviewer's repro: a lasting temp trigger on another table.
+        # SQLite forbids schema-qualified DML targets inside a trigger body.
         "CREATE TEMP TRIGGER rw AFTER INSERT ON main.other BEGIN "
-        "UPDATE main.amounts SET amount = 1.0 WHERE id = 1; "
-        "UPDATE main._smpl_write_audit SET n = n - 1 WHERE tbl = 'amounts'; END",
+        "UPDATE amounts SET amount = 1.0 WHERE id = 1; "
+        "UPDATE _smpl_write_audit SET n = n - 1 WHERE tbl = 'amounts'; END",
         # The same from main, on a table the adapter did not seed.
         "CREATE TABLE side (x); CREATE TRIGGER rw AFTER INSERT ON side BEGIN "
         "UPDATE amounts SET amount = 1.0 WHERE id = 1; "

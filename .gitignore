@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.ci-venv/
+.turbo/
 venv/
 ENV/
 build/
@@ -20,3 +22,5 @@ htmlcov/
 # Local review-only dependency installation and mutation outputs.
 .review-deps/
 .review-results/
+.vercel
+.env*

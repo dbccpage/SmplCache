@@ -39,6 +39,7 @@ models supply different, bounded evidence.
 - [SQL Coverage and Evidence](docs/sql_coverage.md)
 - [Current PgCache / Readyset Comparison](docs/current_comparison.md)
 - [Open Production Gates and Benchmark Protocol](docs/production_release_gates.md)
+- [Linux Release Checks and Vercel CI](docs/linux_ci.md)
 
 ---
 

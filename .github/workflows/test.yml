@@ -227,6 +227,7 @@ jobs:
         export SMPLCACHE_COMMIT="$(git rev-parse HEAD)"
         python -m demo.hiring.run --amount 140.25 --output .review-results/hiring-first
         python -m demo.hiring.run --amount 0 --output .review-results/hiring-repeat
+        python -m demo.hiring.run --amount 80 --output .review-results/hiring-noop
 
     - name: Start disposable Redis 7 Cluster (three primaries and three replicas)
       run: |

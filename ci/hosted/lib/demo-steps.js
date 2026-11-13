@@ -9,6 +9,7 @@ import { workspace, brev, createWorker } from './providers.mjs';
 import { connection, exec } from './worker.mjs';
 import { buildReady } from './readiness.mjs';
 import { transferDemo } from './demo-transfer.mjs';
+import { sanitizeDiagnostics } from './diagnostics.mjs';
 import { demoCleanupWorkflow } from './demo-workflows.js';
 
 export async function demoReserveStep(request) {
@@ -116,7 +117,21 @@ export async function demoPollStep(id) {
 export async function demoErrorStep(id) {
   'use step';
   const job = await demoJob(id);
-  if (!job.finished) await patchDemo(job.sha, id, { error: 'Hosted walkthrough failed; worker cleanup is running.', stopRequested: true });
+  if (job.finished) return;
+  try {
+    const client = await connection(job, patchDemo);
+    try {
+      const result = await exec(client, 'sudo tail -c 65536 /root/demo/prepare.log 2>/dev/null; sudo tail -c 65536 /root/demo/run.log 2>/dev/null');
+      const log = sanitizeDiagnostics(result.output);
+      const saved = await put(`demo-evidence/${id}/failure.log`, log,
+        { access: 'private', addRandomSuffix: false, allowOverwrite: true, contentType: 'text/plain' });
+      await mutateState(state => {
+        state.demoArtifacts ??= {};
+        state.demoArtifacts[`${id}/failure`] = { path: saved.pathname, bytes: log.length, sha: job.sha };
+      });
+    } finally { client.end(); }
+  } catch { /* Diagnostics must never prevent independent cleanup. */ }
+  await patchDemo(job.sha, id, { error: 'Hosted walkthrough failed; worker cleanup is running.', stopRequested: true });
 }
 
 export async function demoCleanupStep(id) {

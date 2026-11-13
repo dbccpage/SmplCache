@@ -264,9 +264,13 @@ def postgres_demo(evidence: Evidence, amount: Decimal) -> None:
         conn.execute(f"UPDATE {table} SET amount=%s WHERE id=2", (amount,))
         drain()
         before_rollback = observed(
-            "A committed amount change repairs the aggregate",
+            (
+                "A committed amount change repairs the aggregate"
+                if amount != 80
+                else "Writing the same amount preserves the aggregate"
+            ),
             f"UPDATE orders SET amount={amount} WHERE id=2",
-            "repair",
+            "repair" if amount != 80 else "preserve",
         )
         conn.execute("BEGIN")
         conn.execute(f"UPDATE {table} SET amount=9999 WHERE id=2")
@@ -462,13 +466,20 @@ def sqlserver_demo(evidence: Evidence, amount: Decimal) -> None:
                     relation=table,
                     old={**rows[1], "note_version": 1},
                     new={**rows[1], "note_version": 1, "amount": amount},
-                    changed_cols={"amount"},
+                    changed_cols={"amount"} if amount != 80 else set(),
                     explicit_operation="UPDATE",
                 ),
             )
-            check(d.kind.value == "repair", "SQL Server repair absent")
+            check(
+                d.kind.value == ("repair" if amount != 80 else "preserve"),
+                "SQL Server maintenance decision absent",
+            )
             record(
-                "Real T-SQL amount update; explicit replay repairs",
+                (
+                    "Real T-SQL amount update; explicit replay repairs"
+                    if amount != 80
+                    else "Real T-SQL no-op; accurate replay preserves"
+                ),
                 d,
                 f"UPDATE orders SET amount={amount} WHERE id=2",
             )

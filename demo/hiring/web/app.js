@@ -7,7 +7,12 @@ function renderStep() {
   selected = Math.max(0, Math.min(selected, steps.length - 1));
   $('previous').disabled = selected === 0; $('next').disabled = selected >= steps.length - 1;
   $('download').disabled = !report;
-  if (!steps.length) return;
+  if (!steps.length) {
+    $('step-title').textContent = report?.status === 'running' ? 'Running the database walkthrough' : 'Waiting for a recorded run';
+    $('step-count').textContent = ''; $('timeline').replaceChildren();
+    $('step').replaceChildren(text('p', report?.status === 'running' ? 'The hosted worker has not published a verified step yet.' : 'No walkthrough evidence is available for this run.'));
+    return;
+  }
   const step = steps[selected], view = $('step'); view.replaceChildren();
   $('step-title').textContent = step.title; $('step-count').textContent = `${selected + 1} / ${steps.length}`;
   view.append(text('span', step.decision ?? 'verified', `decision ${step.decision ?? ''}`));

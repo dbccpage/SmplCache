@@ -16,12 +16,15 @@ export function reserveDemo(state, request, sha, now) {
   if (state.version !== 1) throw new Error('Unknown ledger version');
   if (state.demo?.id === request.id) return { result: state.demo.ownerRunId === request.ownerRunId ? 'existing' : 'busy', job: state.demo };
   if (state.active || (state.demo && !state.demo.finished)) return { result: 'busy' };
+  // Leave room for twenty bounded reports, including failed walkthroughs.
+  if (Object.values(state.demoArtifacts ?? {}).reduce((sum, item) => sum + item.bytes, 0) + 20 * 256 * 1024 > 64 * 1024 * 1024)
+    return { result: 'storage' };
   const month = new Date(now).toISOString().slice(0, 7);
   const ledger = state.months[month] ?? { spent: 0, reserved: 0 };
   if (ledger.spent + ledger.reserved + DEMO_RESERVATION > MONTHLY_COMPUTE_LIMIT) return { result: 'budget' };
   const job = { id: request.id, ownerRunId: request.ownerRunId, sha, amount: request.amount, month, started: now,
     deadline: now + 60 * 60_000, cleanupAt: now + 65 * 60_000,
-    reservation: DEMO_RESERVATION, state: 'reserved', instanceName: `smplcache-demo-${request.id}` };
+    reservation: DEMO_RESERVATION, runCount: 1, state: 'reserved', instanceName: `smplcache-demo-${request.id}` };
   ledger.reserved += DEMO_RESERVATION;
   state.months[month] = ledger;
   state.demo = job;

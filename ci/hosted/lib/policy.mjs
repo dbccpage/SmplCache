@@ -53,7 +53,8 @@ export function reserve(state, request, now) {
   }
   const evidenceBytes = [...Object.values(state.jobs), ...Object.values(state.history ?? {}), ...Object.values(state.manualRuns ?? {})]
     .reduce((sum, job) => sum + (job.evidenceBytes ?? 0), 0);
-  if (evidenceBytes + 64 * 1024 * 1024 > 256 * 1024 * 1024) return { result: 'storage' };
+  const demoBytes = Object.values(state.demoArtifacts ?? {}).reduce((sum, item) => sum + item.bytes, 0);
+  if (evidenceBytes + demoBytes + 64 * 1024 * 1024 > 256 * 1024 * 1024) return { result: 'storage' };
   if (state.active) return { result: 'busy' };
   const month = new Date(now).toISOString().slice(0, 7);
   const ledger = state.months[month] ?? { spent: 0, reserved: 0 };

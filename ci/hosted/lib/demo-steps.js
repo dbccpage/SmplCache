@@ -1,6 +1,7 @@
 import { start } from 'workflow/api';
 import { FatalError } from 'workflow';
 import { randomBytes } from 'node:crypto';
+import { put } from '@vercel/blob';
 import { reserveDemo, finishDemo } from './demo-policy.mjs';
 import { readState, mutateState } from './state.mjs';
 import { demoJob, patchDemo } from './demo-state.mjs';
@@ -86,9 +87,20 @@ export async function demoPollStep(id) {
         const report = JSON.parse(read.output);
         if (report.version !== 1 || report.commit !== job.sha || !['running', 'passed', 'failed'].includes(report.status) || !Array.isArray(report.steps))
           throw new FatalError('Invalid demo evidence');
+        let retained = null;
+        if (report.status !== 'running' && job.retainedRunId !== job.runId) {
+          const saved = await put(`demo-evidence/${id}/${job.runId}.json`, read.output,
+            { access: 'private', addRandomSuffix: false, allowOverwrite: true, contentType: 'application/json' });
+          retained = { path: saved.pathname, bytes: Buffer.byteLength(read.output), sha: job.sha };
+        }
         await mutateState(state => {
-          if (state.demo?.id !== id || state.demo.finished) return;
+          if (retained) {
+            state.demoArtifacts ??= {};
+            state.demoArtifacts[`${id}/${job.runId}`] = retained;
+          }
+          if (state.demo?.id !== id || state.demo.finished || state.demo.command || state.demo.runId !== job.runId) return;
           Object.assign(state.demo, { report, updatedAt: Date.now(), runPending: report.status === 'running' });
+          if (retained) state.demo.retainedRunId = job.runId;
           if (report.status === 'passed') state.demoRecording = report;
         });
       }

@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import secrets
 import time
+import traceback
 from typing import Any
 import uuid
 
@@ -46,9 +47,13 @@ def amount_value(raw: str) -> Decimal:
     return value
 
 
+class DemoCheckError(RuntimeError):
+    """A fixed, credential-free assertion message owned by the walkthrough."""
+
+
 def check(condition: bool, message: str) -> None:
     if not condition:
-        raise RuntimeError(message)
+        raise DemoCheckError(message)
 
 
 def scalar(cursor: Any) -> Any:
@@ -84,6 +89,11 @@ class Evidence:
                 "Injected publication failure is not an operating-system crash.",
             ],
         }
+        image_receipt = os.environ.get("SMPL_DEMO_IMAGE_RECEIPT")
+        if image_receipt:
+            images = Path(image_receipt).read_text(encoding="utf-8")
+            check(len(images) <= 4096, "Image receipt exceeds size bound")
+            self.data["image_receipt"] = images.splitlines()
         self.save()
 
     def save(self) -> None:
@@ -531,6 +541,12 @@ def main(argv: list[str] | None = None) -> int:
         # Driver exceptions may contain connection details; keep public evidence redacted.
         evidence.data["status"] = "failed"
         evidence.data["error_type"] = type(exc).__name__
+        frames = traceback.extract_tb(exc.__traceback__)
+        evidence.data["error_location"] = [
+            f"{Path(frame.filename).name}:{frame.lineno}" for frame in frames[-5:]
+        ]
+        if isinstance(exc, DemoCheckError):
+            evidence.data["error_check"] = str(exc)
         print("Demo failed: " + type(exc).__name__, flush=True)
         return 1
     finally:

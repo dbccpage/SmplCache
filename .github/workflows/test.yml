@@ -330,5 +330,6 @@ jobs:
         echo "$HEADERS" | grep -qi "strict-transport-security:"
         echo "$HEADERS" | grep -qi "x-frame-options: DENY"
         python scripts/check_browser_e2e.py
+        python scripts/check_hiring_browser.py
         docker rm -f smplcache-demo-ci
 

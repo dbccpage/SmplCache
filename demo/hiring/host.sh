@@ -63,6 +63,7 @@ PY
     [[ "$3" =~ ^[a-f0-9]{16}$ ]]
     . /root/demo/database.env
     export SMPLCACHE_COMMIT="$(git rev-parse HEAD)"
+    export SMPL_DEMO_IMAGE_RECEIPT=/root/demo/images.txt
     # Per-run paths are immutable; the stable pointer exposes the latest report.
     printf '%s' "$3" > /root/demo/current
     /root/demo/venv/bin/python -m demo.hiring.run --amount "$2" --output "/root/demo/runs/$3"

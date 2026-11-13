@@ -16,5 +16,10 @@
     "ssh2": "1.17.0",
     "tar-stream": "3.1.7",
     "workflow": "5.5.0"
+  },
+  "overrides": {
+    "@vercel/cli-config": "0.4.0",
+    "@vercel/cli-auth": "0.4.2",
+    "minimatch@>=7 <11.0.1": "11.0.8"
   }
 }

@@ -34,10 +34,16 @@ Use Node 22 and the checked-in lockfile:
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
+npm audit --omit=dev
 npm test
 npm run build
 vercel link --project smplcache-ci-controller --scope dbccpages-projects
 ```
+
+The lockfile overrides vulnerable transitive CLI configuration/authentication
+packages and minimatch with patched versions. Keep these overrides until the
+upstream dependency constraints admit the fixes; validate build and runtime
+compatibility when removing them. The canonical Linux gate includes the audit.
 
 The dedicated project must have OIDC enabled for Vercel Sandbox. Connect a
 **private** Blob store, which supplies `BLOB_READ_WRITE_TOKEN`. Configure these

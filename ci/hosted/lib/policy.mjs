@@ -51,7 +51,7 @@ export function reserve(state, request, now) {
   if (previous && (previous.id === request.id || !(request.retry === true && previous.finished && previous.state === 'failed'))) {
     return { result: 'existing', job: previous };
   }
-  const evidenceBytes = [...Object.values(state.jobs), ...Object.values(state.history ?? {})]
+  const evidenceBytes = [...Object.values(state.jobs), ...Object.values(state.history ?? {}), ...Object.values(state.manualRuns ?? {})]
     .reduce((sum, job) => sum + (job.evidenceBytes ?? 0), 0);
   if (evidenceBytes + 64 * 1024 * 1024 > 256 * 1024 * 1024) return { result: 'storage' };
   if (state.active) return { result: 'busy' };

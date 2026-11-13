@@ -22,6 +22,8 @@ qualification. See `docs/linux_ci.md` for the release gate and its allowed skips
   Vercel Sandbox and transfers a Git bundle. Neither GitHub nor Brev credentials
   are copied to the test VM. SSH keys stay in the controller. First use pins the
   worker's SSH host fingerprint; later connections require the same fingerprint.
+  Brev relay names and public IPv4 addresses are supported; private/local
+  addresses are rejected. The trusted sandbox explicitly installs its SSH client.
 - The worker runs as root and may execute destructive database tests. It must be
   freshly provisioned, exclusively owned and disconnected from production data.
 - Evidence is bounded, privately stored, hashed, and checked against the requested
@@ -100,6 +102,10 @@ and deletion has been verified. Previous evidence and charges remain in history.
 Evidence downloads are limited to 32 MiB per collection; new admissions stop
 before retained archives exceed the conservative 256 MiB storage allowance.
 Archive retention is indefinite until reviewed maintenance; no silent eviction.
+Launch diagnostics are redacted and saved privately before the controller sandbox
+is stopped. Independent cleanup attempts to retain partial worker evidence too;
+if the worker is unreachable, it logs that limitation and still proceeds with
+deletion rather than leaving an indefinitely billable resource.
 
 ## Operations
 

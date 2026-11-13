@@ -8,6 +8,7 @@ import { mutateState, jobFor, patchJob } from './state.mjs';
 import { brev, verifyRequest, report, workspace, createWorker } from './providers.mjs';
 import { connection, exec, download, verifyArchive } from './worker.mjs';
 import { cleanupWorkflow } from './workflows.js';
+import { sanitizeDiagnostics } from './diagnostics.mjs';
 
 export async function reserveStep(request) {
   'use step';
@@ -67,7 +68,7 @@ export async function launchStep(sha, id) {
   if (job.finished || Date.now() >= job.deadline || !/^[a-z0-9]{5,32}$/.test(job.workspaceId)) throw new FatalError('Invalid active worker');
   // Only trusted controller commands execute in this sandbox. Repository code
   // executes exclusively on the disposable Brev worker, without these secrets.
-  const sandbox = await Sandbox.create({ persistent: false, resources: { vcpus: 1 }, timeout: 300_000 });
+  const sandbox = await Sandbox.create({ persistent: false, runtime: 'node22', resources: { vcpus: 1 }, timeout: 240_000 });
   try {
     const remote = `set -euo pipefail
 . /etc/os-release
@@ -86,6 +87,7 @@ exit "$result"
 RUN
 systemd-run --unit=smplcache-release --property=RuntimeMaxSec=7200 --property=KillMode=control-group --property=StandardOutput=append:/root/ci-run/console.log --property=StandardError=append:/root/ci-run/console.log bash /root/ci-run/run.sh`;
     const script = `set -euo pipefail
+command -v ssh >/dev/null || sudo dnf install -y openssh-clients
 mkdir -p /tmp/smplcache-controller
 cd /tmp/smplcache-controller
 curl -fsSL --max-time 60 https://github.com/brevdev/brev-cli/releases/download/v0.6.337/brev-cli_0.6.337_linux_amd64.tar.gz -o brev.tar.gz
@@ -108,7 +110,14 @@ brev copy /tmp/smplcache-source.bundle ${job.workspaceId}:/tmp/smplcache-source.
 brev exec ${job.workspaceId} 'printf ${Buffer.from(remote).toString('base64')} | base64 -d | sudo bash'`;
     const result = await sandbox.runCommand({ cmd: 'bash', args: ['-lc', script],
       env: { BREV_API_KEY: process.env.BREV_API_KEY, GITHUB_CI_TOKEN: process.env.GITHUB_CI_TOKEN } });
-    if (result.exitCode !== 0) throw new FatalError('Trusted worker launch failed; inspect controller sandbox command logs');
+    // Nonpersistent Sandbox command logs disappear on stop. Retain them first.
+    const log = sanitizeDiagnostics(`exit=${result.exitCode}\n${await result.stdout()}\n${await result.stderr()}`);
+    const digest = createHash('sha256').update(log).digest('hex');
+    const saved = await put(`diagnostics/${id}/${digest}.log`, log,
+      { access: 'private', addRandomSuffix: false, allowOverwrite: true, contentType: 'text/plain' });
+    await patchJob(sha, id, { launchLog: saved.pathname,
+      evidenceArtifacts: { [digest]: { path: saved.pathname, bytes: log.length } }, evidenceBytes: log.length });
+    if (result.exitCode !== 0) throw new FatalError('Trusted worker launch failed; private launch diagnostics retained');
   } finally { await sandbox.stop(); }
   // Pin the worker's first SSH host key before any subsequent polling or collection.
   const client = await connection(await jobFor(sha, id));

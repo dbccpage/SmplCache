@@ -1,14 +1,28 @@
 import ssh2 from 'ssh2';
 import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 import { gunzipSync } from 'node:zlib';
 import tar from 'tar-stream';
 import { brev, workspace } from './providers.mjs';
 import { patchJob } from './state.mjs';
 import { validateSummary } from './policy.mjs';
 
+export function allowedSshHost(host) {
+  if (typeof host !== 'string') return false;
+  if (/^[a-z0-9.-]+\.brev\.nvidia\.com$/.test(host)) return true;
+  // Brev also returns a worker's direct public IPv4 address before relay setup.
+  if (isIP(host) !== 4) return false;
+  const [a, b, c] = host.split('.').map(Number);
+  return a !== 0 && a !== 10 && a !== 127 && a < 224 &&
+    !(a === 100 && b >= 64 && b <= 127) && !(a === 169 && b === 254) &&
+    !(a === 172 && b >= 16 && b <= 31) && !(a === 192 && b === 168) &&
+    !(a === 192 && b === 0) && !(a === 198 && [18, 19].includes(b)) &&
+    !(a === 198 && b === 51 && c === 100) && !(a === 203 && b === 0 && c === 113);
+}
+
 export async function connection(job) {
   const ws = await workspace(job);
-  if (!ws || ws.status !== 'RUNNING' || !/^[a-z0-9.-]+\.brev\.nvidia\.com$/.test(ws.dns) ||
+  if (!ws || ws.status !== 'RUNNING' || !allowedSshHost(ws.dns) ||
       ws.sshUser !== 'ubuntu' || !Number.isInteger(ws.sshPort) || ws.sshPort < 1 || ws.sshPort > 65535) {
     throw new Error('Worker SSH identity is unavailable');
   }

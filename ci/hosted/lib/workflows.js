@@ -36,6 +36,8 @@ export async function cleanupWorkflow(sha, id, cleanupAt) {
   'use workflow';
   await sleep(new Date(cleanupAt));
   console.log('Independent worker deadline reconciliation', sha);
+  try { await collectStep(sha, id); }
+  catch { console.error('Worker evidence unavailable during independent cleanup', sha); }
   for (let attempt = 0; attempt < 120; attempt++) {
     if (await cleanupStep(sha, id, true)) return;
     await sleep('1m');

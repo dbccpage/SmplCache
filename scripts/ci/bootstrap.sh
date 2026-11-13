@@ -8,8 +8,8 @@ apt-get install -y ca-certificates curl git sudo docker.io python3 python3-venv 
 node_version=v22.23.5
 node_archive="node-${node_version}-linux-x64.tar.xz"
 mkdir -p /opt/smplcache-node
-curl --fail --location --retry 3 "https://nodejs.org/dist/${node_version}/${node_archive}" -o "/tmp/${node_archive}"
-curl --fail --location --retry 3 "https://nodejs.org/dist/${node_version}/SHASUMS256.txt" -o /tmp/node-shasums
+curl --fail --location --retry 3 --connect-timeout 20 --max-time 300 "https://nodejs.org/dist/${node_version}/${node_archive}" -o "/tmp/${node_archive}"
+curl --fail --location --retry 3 --connect-timeout 20 --max-time 300 "https://nodejs.org/dist/${node_version}/SHASUMS256.txt" -o /tmp/node-shasums
 (cd /tmp && grep " ${node_archive}$" node-shasums | sha256sum --check --strict)
 tar -xJf "/tmp/${node_archive}" -C /opt/smplcache-node --strip-components=1
 ln -s /opt/smplcache-node/bin/node /usr/local/bin/node

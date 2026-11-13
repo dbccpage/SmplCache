@@ -19,8 +19,9 @@ first, then run from the repository:
 The wrapper downloads a SHA256-pinned Ubuntu 24.04 base, imports a uniquely named
 WSL2 distro, installs Docker and Node, transfers only Git HEAD, and runs all four
 Python jobs plus the native gate. It does not modify existing distros or global
-WSL configuration. `-Jobs 2` reduces concurrent Python jobs. The default overall
-deadline is 120 minutes; `-TimeoutMinutes` changes it explicitly.
+WSL configuration. `-Jobs 2` reduces concurrent Python jobs. The default check
+deadline is 120 minutes; `-TimeoutMinutes` changes it explicitly. Bootstrap has a
+separate 20-minute deadline and downloads have bounded network timeouts.
 
 For a quick infrastructure test only:
 
@@ -89,7 +90,8 @@ The dedicated `dbccpages-projects/smplcache-ci` project connects the private
 `vercel.json`. Automatic `ci:fast` checks run formatting, types, SQL-claim checks,
 and runner/qualification/cluster-admission regression tests. They request one CPU,
 disable task caching, and have a ten-minute deadline. Bootstrap requests one CPU.
-These are feedback checks; the full release gate remains the Linux runner above.
+OIDC access to deployments is disabled for both tasks. These are feedback checks;
+the full release gate remains the Linux runner above.
 
 The Docker pilot was executed on Vercel CI on November 12, 2026. Its default
 daemon failed to mount nested overlayfs. An isolated VFS daemon got past storage

@@ -47,7 +47,7 @@ try {
     $head | Set-Content (Join-Path $output 'commit.txt')
     $archive = Join-Path $output 'ubuntu.tar.gz'
     $url = 'https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz'
-    Invoke-Checked curl.exe @('--fail', '--location', '--retry', '3', $url, '-o', $archive)
+    Invoke-Checked curl.exe @('--fail', '--location', '--retry', '3', '--connect-timeout', '20', '--max-time', '300', $url, '-o', $archive)
     $expected = 'e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86'
     if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
         throw 'Ubuntu archive SHA256 mismatch.'
@@ -63,7 +63,7 @@ try {
     $sourceTar = Join-Path $output 'source.tar'
     Invoke-Checked git @('archive', '--format=tar', "--output=$sourceTar", 'HEAD')
     Invoke-Checked wsl.exe @('-d', $distro, '--exec', 'tar', '-xf', "$linuxOutput/source.tar", '-C', '/root/source')
-    Invoke-Checked wsl.exe @('-d', $distro, '--exec', 'bash', '-o', 'pipefail', '-c', 'bash /root/source/scripts/ci/bootstrap.sh 2>&1 | tee /root/bootstrap-evidence/bootstrap.log')
+    Invoke-Checked wsl.exe @('-d', $distro, '--exec', 'timeout', '--kill-after=15s', '1200s', 'bash', '-o', 'pipefail', '-c', 'bash /root/source/scripts/ci/bootstrap.sh 2>&1 | tee /root/bootstrap-evidence/bootstrap.log')
     Invoke-Checked wsl.exe @('-d', $distro, '--exec', 'git', 'clone', "$linuxOutput/source.bundle", '/root/checkout')
     Invoke-Checked wsl.exe @('-d', $distro, '--exec', 'git', '-C', '/root/checkout', 'checkout', '--detach', $head)
     $daemon = Start-Process wsl.exe -WindowStyle Hidden -PassThru -ArgumentList @('-d', $distro, '--exec', 'dockerd') -RedirectStandardOutput (Join-Path $output 'dockerd.log') -RedirectStandardError (Join-Path $output 'dockerd-errors.log')

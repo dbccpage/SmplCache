@@ -242,6 +242,17 @@ class Runner:
             subprocess.run(
                 ["docker", "rm", "-fv", *names], stdout=log, stderr=log, timeout=60
             )
+        remaining = set(
+            subprocess.check_output(
+                ["docker", "ps", "-a", "--format", "{{.Names}}"],
+                text=True,
+                timeout=30,
+            ).splitlines()
+        ).intersection(names)
+        if remaining:
+            raise RuntimeError(
+                f"Owned containers were not cleaned up: {sorted(remaining)}"
+            )
         shutil.rmtree(self.work)
 
 

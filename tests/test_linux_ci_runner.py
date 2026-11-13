@@ -71,3 +71,18 @@ def test_new_workflow_job_cannot_be_silently_omitted():
         runner.validate_workflow(
             {"jobs": {"build": {}, "live-databases": {}, "new-gate": {}}}
         )
+
+
+def test_failed_cleanup_cannot_be_reported_as_success(tmp_path, monkeypatch):
+    instance = object.__new__(runner.Runner)
+    instance.out = tmp_path
+    instance.work = tmp_path / "work"
+    instance.work.mkdir()
+    instance.workflow = {"jobs": {"live-databases": {"services": {"postgres": {}}}}}
+    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        runner.subprocess, "check_output", lambda *args, **kwargs: "smpl-ci-postgres\n"
+    )
+    with pytest.raises(RuntimeError, match="not cleaned up"):
+        instance.cleanup()
+    assert instance.work.exists()

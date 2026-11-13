@@ -16,11 +16,36 @@ def export_report(report: dict[str, Any]) -> str:
     sections = []
     for index, step in enumerate(report["steps"], 1):
         facts = json.dumps(step, indent=2, ensure_ascii=False)
+        display = ""
+        if step.get("sql"):
+            display += f'<pre class="sql">{escaped(step["sql"])}</pre>'
+        if step.get("values"):
+            display += "<table><tr><th>Tenant</th><th>Cached answer</th><th>Independent SQL</th></tr>"
+            for value in step["values"]:
+                display += f'<tr><td>{escaped(value["tenant"])}</td><td>{escaped(value["cache"])}</td><td>{escaped(value["origin"])}</td></tr>'
+            display += "</table>"
+        for key, label in {
+            "cache_value": "Cached answer",
+            "cached_value": "Cached answer",
+            "origin_value": "Independent SQL",
+            "authorized_origin_value": "Origin fallback",
+            "reason": "Reason",
+            "generation": "Generation",
+            "offset": "WAL boundary",
+            "oracle_queries": "Independent verification queries",
+        }.items():
+            if key in step:
+                value = (
+                    "Withheld — no cached value served"
+                    if step[key] is None
+                    else step[key]
+                )
+                display += f"<p><strong>{escaped(label)}:</strong> {escaped(value)}</p>"
         sections.append(
             f'<section><p class="eyebrow">STEP {index} / {len(report["steps"])}</p>'
             f'<h2>{escaped(step["title"])}</h2>'
             f'<p>{escaped(step["database"])} · {escaped(step.get("decision", "verified"))}</p>'
-            f"<pre>{escaped(facts)}</pre></section>"
+            f"{display}<details><summary>Inspect full evidence</summary><pre>{escaped(facts)}</pre></details></section>"
         )
     return (
         '<!doctype html><html lang="en"><meta charset="utf-8">'
@@ -30,6 +55,8 @@ def export_report(report: dict[str, Any]) -> str:
         "main{max-width:960px;margin:auto;padding:32px}h1{font-size:42px;line-height:1.1}"
         "section{border:1px solid #34414c;background:#192027;padding:24px;margin:24px 0;border-radius:12px}"
         ".eyebrow{color:#ade3bd;font:13px monospace}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 monospace}"
+        "table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px;border-bottom:1px solid #34414c}"
+        ".sql{background:#101418;padding:16px;border-left:3px solid #ade3bd}details{margin-top:24px;color:#a7b6c2}summary{cursor:pointer}"
         "button{padding:10px 18px;margin-right:10px;background:#26333d;color:white;border:1px solid #52616d;border-radius:5px}"
         "nav{position:sticky;top:0;padding:15px;background:#101418}footer{font-size:13px;color:#a7b6c2}</style>"
         '<main><p class="eyebrow">RECORDED EVIDENCE — NO LIVE DATABASE CONNECTION</p>'

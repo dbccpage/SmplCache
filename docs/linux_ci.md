@@ -22,6 +22,8 @@ Python jobs plus the native gate. It does not modify existing distros or global
 WSL configuration. `-Jobs 2` reduces concurrent Python jobs. The default check
 deadline is 120 minutes; `-TimeoutMinutes` changes it explicitly. Bootstrap has a
 separate 20-minute deadline and downloads have bounded network timeouts.
+On a check timeout or interruption, the wrapper stops the owned VM before exporting
+evidence, so detached test processes cannot continue running or changing the logs.
 
 For a quick infrastructure test only:
 

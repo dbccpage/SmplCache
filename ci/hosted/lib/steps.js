@@ -132,12 +132,15 @@ export async function pollStep(sha, id) {
   if (job.finished || Date.now() >= job.deadline) throw new FatalError('Full Linux run deadline exceeded');
   const client = await connection(job);
   try {
-    const status = await exec(client, 'sudo systemctl show smplcache-release --property=ActiveState --value');
+    // Successful transient units may be unloaded before the next poll. The
+    // wrapper's exit marker survives that garbage collection and is verified
+    // again (including its value) when the evidence archive is collected.
+    const status = await exec(client, 'if sudo test -f /root/ci-run/exit-code; then printf completed; else sudo systemctl show smplcache-release --property=ActiveState --value; fi');
     if (status.code !== 0) throw new Error('Cannot read worker service state');
     const state = status.output.trim();
     console.log('Release service state', sha, state);
-    if (!['active', 'activating', 'deactivating', 'inactive', 'failed'].includes(state)) throw new Error('Unknown service state');
-    return ['inactive', 'failed'].includes(state);
+    if (!['active', 'activating', 'deactivating', 'inactive', 'failed', 'completed'].includes(state)) throw new Error('Unknown service state');
+    return ['inactive', 'failed', 'completed'].includes(state);
   } finally { client.end(); }
 }
 

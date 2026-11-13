@@ -31,7 +31,7 @@ PY
     docker build -f demo/hiring/postgres.Dockerfile -t smplcache-hiring-postgres .
     docker run -d --name smplcache-hiring-pg --memory 2g --cpus 1 --pids-limit 256 \
       -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD smplcache-hiring-postgres \
-      -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10
+      -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10 -c output_plugin_libraries=wal2json
     docker run -d --name smplcache-hiring-redis --memory 256m --cpus 0.5 --pids-limit 64 \
       -p 127.0.0.1:6379:6379 redis:7-alpine redis-server --maxmemory 128mb --maxmemory-policy noeviction
     export MSSQL_SA_PASSWORD="$SMPL_DEMO_MSSQL_PASSWORD"

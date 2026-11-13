@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmplCache · Inside a correct cache</title><link rel="stylesheet" href="/hiring/style.css"><script src="/hiring/app.js" defer></script></head>
+<body><header><a href="/" class="brand">Anomalon <span>/ SmplCache</span></a><a href="/lab/">Explore the SQL lab ↗</a></header>
+<main><div class="eyebrow">DATABASE ENGINEERING / JEREMY CARROLL</div><h1>When the data changes,<br>can you trust the cache?</h1>
+<p class="intro">Follow a real write from SQL to a maintained answer. See when SmplCache preserves it, repairs it, or refuses to serve it.</p>
+<div class="session"><span id="state" class="badge">Checking hosted lab</span><span id="deadline"></span><button id="refresh">Refresh</button></div>
+<p id="notice" role="status" aria-live="polite">Connecting to the hosted demonstration…</p>
+<section class="architecture" aria-label="Database architecture">
+<article><div class="number">01 / SOURCE</div><h2>PostgreSQL 16</h2><p>Committed WAL → production worker</p><small id="pg-version">Server version appears with evidence</small></article>
+<div class="arrow" aria-hidden="true">→</div><article><div class="number">02 / MIRROR</div><h2>Redis 7</h2><p>Fenced, durable generations</p><small id="redis-version">Values checked against PostgreSQL</small></article>
+<article class="separate"><div class="number">03 / SEPARATE ADAPTER EXAMPLE</div><h2>SQL Server 2022</h2><p>Real T-SQL + explicit event replay</p><small>Scripted before/after images; not native SQL Server CDC</small></article></section>
+<section class="walkthrough"><div class="section-head"><div><div class="eyebrow">THE WALKTHROUGH</div><h2 id="step-title">Waiting for a recorded run</h2></div><span id="step-count"></span></div>
+<div class="navigation"><button id="previous">← Previous</button><button id="next">Next →</button><button id="latest">Latest result</button><button id="download">Save evidence</button></div>
+<div id="step" aria-live="polite"><p>Start a hosted session using the presenter controls, or return to the latest saved run after the worker shuts down.</p></div>
+<ol id="timeline" aria-label="Walkthrough steps"></ol></section>
+<section class="details-grid"><article><h2>What this demonstrates</h2><p>Dependency analysis, exact aggregate maintenance, commit and rollback behavior, tenant boundaries, and recovery after an injected failure.</p><p>The independent SQL oracle runs deliberately at each verification step. Cache hits still perform authorization and control checks.</p></article>
+<article><h2>What this does not establish</h2><p>This is a small synthetic workload, not a throughput benchmark. SQL Server uses scripted event replay. The recovery example injects an exception after durable commit; it does not kill the operating system.</p></article></section>
+<details class="presenter"><summary>Presenter controls</summary><p>Only the presenter can start compute, change data, or stop the session. The key stays in this tab’s memory and is sent only to this site.</p>
+<label>Presenter key <input id="key" type="password" autocomplete="off" spellcheck="false"></label><label>New order amount <input id="amount" type="number" min="0" max="10000" step="0.01" value="140.25"></label>
+<div class="navigation"><button id="start">Start hosted lab</button><button id="run">Run with this amount</button><button id="stop">Stop and delete worker</button><button id="forget">Forget key</button></div>
+<p>One worker at a time, shared with hosted CI. A session expires after 60 minutes, including setup. Deletion is verified separately. Public viewers cannot create workers.</p></details>
+<footer><p id="provenance">No run loaded.</p><p>Built by Jeremy Carroll · Synthetic demonstration data · <a href="/">SmplCache</a></p></footer></main></body></html>

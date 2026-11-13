@@ -216,6 +216,18 @@ jobs:
       run: |
         REQUIRE_LIVE_DB_TESTS=1 pytest tests/test_live_containers.py -v
 
+    - name: Verify hiring walkthrough against native databases
+      env:
+        SMPL_DEMO_DISPOSABLE: "1"
+        SMPL_DEMO_PG_DSN: "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=postgres"
+        SMPL_DEMO_REDIS_URL: "redis://127.0.0.1:6379/0"
+        SMPL_DEMO_MSSQL_HOST: "127.0.0.1"
+        SMPL_DEMO_MSSQL_PASSWORD: "SmplCache!StrongPass2026"
+      run: |
+        export SMPLCACHE_COMMIT="$(git rev-parse HEAD)"
+        python -m demo.hiring.run --amount 140.25 --output .review-results/hiring-first
+        python -m demo.hiring.run --amount 0 --output .review-results/hiring-repeat
+
     - name: Start disposable Redis 7 Cluster (three primaries and three replicas)
       run: |
         for port in $(seq 7000 7005); do

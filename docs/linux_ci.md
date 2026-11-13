@@ -86,11 +86,24 @@ builds. Review dependency updates and qualification scope before a release.
 
 The dedicated `dbccpages-projects/smplcache-ci` project connects the private
 `dbccpage/smplcache` repository. Automatic app deployments are disabled in
-`vercel.json`. The initial hosted task is `ci:docker-capability`, with one CPU,
-no task cache, and a 180-second process deadline. Bootstrap also requests one CPU.
-It tests the actual hosted Docker limits before the expensive native gate is
-considered compatible. It is deliberately named as a capability check, not a
-release check. The full release gate remains the Linux runner above.
+`vercel.json`. Automatic `ci:fast` checks run formatting, types, SQL-claim checks,
+and runner/qualification/cluster-admission regression tests. They request one CPU,
+disable task caching, and have a ten-minute deadline. Bootstrap requests one CPU.
+These are feedback checks; the full release gate remains the Linux runner above.
+
+The Docker pilot was executed on Vercel CI on November 12, 2026. Its default
+daemon failed to mount nested overlayfs. An isolated VFS daemon got past storage
+but failed OCI creation because `/sys/fs/cgroup/docker` could not accept domain
+controllers. Neither attempt passed the required memory/CPU admission. Runs
+`0rqalsmYb8d0UkdycKce9VpC` and `obeufnlWp4RGFL83hS0oSg0s` retain those failures.
+The `ci:docker-capability` task remains available for a future platform-compatibility
+pilot, with `!ci` excluding it from automatic runs. Its 180-second deadline and
+limits are unchanged. Retag it only when deliberately testing a platform change;
+never substitute an unconstrained Docker run for release evidence.
+
+GitHub's workflow is manual-only to prevent automatic hosted Actions consumption.
+Do not dispatch it on paid GitHub capacity. Vercel's green fast check alone is
+insufficient merge evidence for changes requiring native release qualification.
 
 After linking the project, authorized maintainers can inspect runs with:
 

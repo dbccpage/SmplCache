@@ -1,8 +1,13 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "tasks": {
-    "ci:docker-capability": {
+    "ci:fast": {
       "tags": ["ci", "ci:os:ubuntu", "ci:cpus:1"],
+      "cache": false,
+      "outputs": [".review-results/vercel-fast/**"]
+    },
+    "ci:docker-capability": {
+      "tags": ["!ci", "ci:os:ubuntu", "ci:cpus:1"],
       "cache": false,
       "outputs": []
     }

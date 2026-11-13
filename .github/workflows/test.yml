@@ -1,9 +1,9 @@
 name: SmplCache CI
 
 on:
-  push:
-    branches: [ "main", "overnight/**" ]
-  pull_request:
+  # Automatic feedback runs on Vercel; full validation uses scripts/ci/run-wsl.ps1.
+  # Retained as the runner's command specification. Do not dispatch on paid Actions.
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

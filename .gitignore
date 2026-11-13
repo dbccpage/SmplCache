@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.ci-venv/
+.turbo/
 venv/
 ENV/
 build/

@@ -3,6 +3,7 @@
   "private": true,
   "packageManager": "npm@10.9.2",
   "scripts": {
+    "ci:fast": "timeout --signal=TERM --kill-after=15s 600s bash scripts/ci/check-fast.sh",
     "ci:docker-capability": "timeout --signal=TERM --kill-after=15s 180s bash scripts/ci/probe-vercel.sh"
   },
   "devDependencies": {

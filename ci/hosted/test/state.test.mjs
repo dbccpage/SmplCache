@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mutateState } from '../lib/state.mjs';
+import { mutateState, readState } from '../lib/state.mjs';
 import { emptyState, reserve, finish, RESERVATION } from '../lib/policy.mjs';
+import { BlobPreconditionFailedError } from '@vercel/blob';
 
 function storage() {
   let state = emptyState(), version = 0;
@@ -10,9 +11,7 @@ function storage() {
     write: async (_path, body, options) => {
       await new Promise(resolve => setImmediate(resolve));
       if (options.ifMatch !== (version ? String(version) : undefined)) {
-        const error = new Error('Concurrent write');
-        error.name = version && !options.allowOverwrite ? 'BlobAlreadyExistsError' : 'BlobPreconditionFailedError';
-        throw error;
+        throw new BlobPreconditionFailedError();
       }
       state = JSON.parse(body); version++;
     },
@@ -22,6 +21,19 @@ function storage() {
 const now = Date.parse('2026-11-12T18:00:00Z');
 const first = { sha: 'a'.repeat(40), id: 'a'.repeat(16) };
 const second = { sha: 'b'.repeat(40), id: 'b'.repeat(16) };
+
+test('ledger reads bypass compression and refuse weak or missing write validators', async () => {
+  const response = etag => ({ statusCode: 200, stream: new Response(JSON.stringify(emptyState())).body, blob: { etag } });
+  const result = await readState(async (_path, options) => {
+    assert.equal(options.useCache, false);
+    assert.equal(options.headers['Accept-Encoding'], 'identity');
+    return response('"strong"');
+  });
+  assert.equal(result.etag, '"strong"');
+  for (const etag of ['W/"compressed"', '', undefined]) {
+    await assert.rejects(readState(async () => response(etag)), /strong ETag/);
+  }
+});
 
 test('simultaneous initial deliveries admit one worker and reserve once', async () => {
   const store = storage();
@@ -39,7 +51,7 @@ test('storage failure or persistent contention never admits a worker', async () 
   }), /Unavailable/);
   await assert.rejects(mutateState(state => reserve(state, first, now), {
     read: async () => ({ state: emptyState(), etag: '1' }),
-    write: async () => { const error = new Error(); error.name = 'BlobPreconditionFailedError'; throw error; },
+    write: async () => { throw new BlobPreconditionFailedError(); },
   }), /contention/);
 });
 

@@ -1,16 +1,21 @@
-import { get, put } from '@vercel/blob';
+import { get, put, BlobPreconditionFailedError } from '@vercel/blob';
 import { emptyState } from './policy.mjs';
 
 const PATH = 'controller/state.json';
-export async function readState() {
-  const result = await get(PATH, { access: 'private', useCache: false });
+export async function readState(fetchBlob = get) {
+  // Compression changes the HTTP validator to W/"...", which cannot be used
+  // for a strong If-Match write. Request the original representation explicitly.
+  const result = await fetchBlob(PATH, { access: 'private', useCache: false,
+    headers: { 'Accept-Encoding': 'identity' }, abortSignal: AbortSignal.timeout(10_000) });
   if (!result) return { state: emptyState(), etag: null };
   if (result.statusCode !== 200 || !result.stream) throw new Error('Ledger unavailable');
+  if (!/^"[^"]+"$/.test(result.blob.etag)) throw new Error('Ledger requires a strong ETag');
   return { state: JSON.parse(await new Response(result.stream).text()), etag: result.blob.etag };
 }
 
 export async function mutateState(change, storage = { read: readState, write: put }) {
-  for (let attempt = 0; attempt < 10; attempt++) {
+  const deadline = Date.now() + 60_000;
+  for (let attempt = 0; attempt < 10 && Date.now() < deadline; attempt++) {
     const { state, etag } = await storage.read();
     const before = JSON.stringify(state);
     const value = change(state);
@@ -20,10 +25,12 @@ export async function mutateState(change, storage = { read: readState, write: pu
         access: 'private', addRandomSuffix: false,
         allowOverwrite: Boolean(etag), ...(etag ? { ifMatch: etag } : {}),
         contentType: 'application/json',
+        abortSignal: AbortSignal.timeout(10_000),
       });
       return value;
     } catch (error) {
-      if (!['BlobPreconditionFailedError', 'BlobAlreadyExistsError'].includes(error.name)) throw error;
+      // SDK error subclasses keep Error.name === 'Error'; use the actual type.
+      if (!(error instanceof BlobPreconditionFailedError)) throw error;
     }
   }
   throw new Error('Ledger contention: admission remains closed');

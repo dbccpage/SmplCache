@@ -3183,7 +3183,10 @@ def test_production_native_commit_visibility_wait_sees_an_open_transaction():
                 source._await_visible(conn, [xid32])
 
 
-def test_production_native_peek_publishes_nothing_before_its_commits_are_visible():
+@pytest.mark.parametrize("transactions", [1, 4])
+def test_production_native_peek_publishes_nothing_before_its_commits_are_visible(
+    transactions,
+):
     """The schema re-check after a peek only covers the decoded commits once
     they are visible; until then the poll refuses transiently: no
     publication, no acknowledgement, no block, and the next poll applies it."""
@@ -3193,7 +3196,18 @@ def test_production_native_peek_publishes_nothing_before_its_commits_are_visible
         worker, items = s["worker"], f'"{s["schema"]}".items'
         generation = s["authority"].view()[0]["generation"]
         confirmed = _confirmed_flush(s)
-        s["conn"].execute(f"INSERT INTO {items} VALUES (3, 1, 5)")
+        expected_xids = []
+        for row_id in range(3, 3 + transactions):
+            xid = (
+                s["conn"]
+                .execute(
+                    f"INSERT INTO {items} VALUES (%s, 1, 5)"
+                    " RETURNING pg_current_xact_id()::text",
+                    (row_id,),
+                )
+                .fetchone()[0]
+            )
+            expected_xids.append(int(xid) & 0xFFFFFFFF)
         seen = []
 
         def invisible(conn, xids):
@@ -3206,7 +3220,12 @@ def test_production_native_peek_publishes_nothing_before_its_commits_are_visible
                 worker.poll()
         finally:
             del worker.source._await_visible
-        assert len(seen) == 1 and len(seen[0]) == 1 and type(seen[0][0]) is int
+        # A peek can coalesce multiple commits, including empty transactions
+        # from unrelated tables. Check that the visibility gate receives our
+        # actual transaction IDs, not that the entire decoded batch has one ID.
+        assert len(seen) == 1
+        assert all(type(xid) is int for xid in seen[0])
+        assert set(expected_xids).issubset(seen[0])
         doc = s["authority"].view()[0]
         assert doc["generation"] == generation and doc["status"] == "ready"
         assert _confirmed_flush(s) == confirmed

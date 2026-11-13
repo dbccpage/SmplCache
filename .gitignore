@@ -20,3 +20,5 @@ htmlcov/
 # Local review-only dependency installation and mutation outputs.
 .review-deps/
 .review-results/
+.vercel
+.env*

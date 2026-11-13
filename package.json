@@ -1,0 +1,11 @@
+{
+  "name": "smplcache-ci",
+  "private": true,
+  "packageManager": "npm@10.9.2",
+  "scripts": {
+    "ci:docker-capability": "timeout --signal=TERM --kill-after=15s 180s bash scripts/ci/probe.sh"
+  },
+  "devDependencies": {
+    "turbo": "2.11.7"
+  }
+}

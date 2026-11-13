@@ -4,6 +4,7 @@ import json
 import pytest
 
 from demo.hiring import run
+from demo.hiring.export import export_report
 from demo.api.app import create_app
 from fastapi.testclient import TestClient
 import httpx
@@ -15,6 +16,15 @@ import httpx
 def test_amount_rejects_unbounded_or_inexact_input(amount):
     with pytest.raises(ValueError):
         run.amount_value(amount)
+
+
+def test_offline_export_labels_recording_and_escapes_database_text(tmp_path):
+    evidence = run.Evidence(tmp_path / "recording", Decimal("80"))
+    evidence.step("SQL Server", "</h2><script>alert(1)</script>", decision="refuse")
+    rendered = export_report(evidence.data)
+    assert "RECORDED EVIDENCE — NO LIVE DATABASE CONNECTION" in rendered
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
+    assert "<script>alert(1)</script>" not in rendered
 
 
 def test_report_failure_is_retained_without_driver_secrets(tmp_path, monkeypatch):

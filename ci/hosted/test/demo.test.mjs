@@ -25,6 +25,13 @@ test('budget exhaustion fails closed before provisioning', () => {
   assert.equal(reserveDemo(state, input, sha, now).result, 'budget');
   assert.equal(state.demo, undefined);
 });
+test('demo admission accounts for retained CI and demo evidence', () => {
+  const state = emptyState(); state.jobs[sha] = {evidenceBytes:251*1024*1024};
+  assert.equal(reserveDemo(state,input,sha,now).result,'storage');
+  state.jobs = {}; state.demoArtifacts = {old:{bytes:60*1024*1024}};
+  assert.equal(reserveDemo(state,input,sha,now).result,'storage');
+  assert.equal(state.demo,undefined);
+});
 test('public status excludes provider details and marks expired sessions offline', () => {
   const state = emptyState(); const job = reserveDemo(state,input,sha,now).job;
   Object.assign(job,{state:'ready',workspaceId:'secret-host',sshFingerprint:'secret-pin'});

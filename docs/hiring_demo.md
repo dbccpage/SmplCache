@@ -23,7 +23,8 @@ worker. Nothing requires Docker on the presenter's computer.
    Server CDC capture or parity with the PostgreSQL production integration.
 7. Save the JSON evidence. Point to its commit, input, server versions and results.
    Stop the worker and wait for deletion confirmation. Saved steps remain viewable
-   and are explicitly marked as recorded evidence.
+   and are explicitly marked as recorded evidence. Export a self-contained
+   offline walkthrough with `python -m demo.hiring.export report.json recording.html`.
 
 Suggested introduction: “I built a bounded SQL cache-maintenance engine. This
 demo shows the cases where it can preserve or repair an answer, and the cases
@@ -77,10 +78,51 @@ ID; do not clear ledger admission or delete unrelated Brev workspaces.
 
 Unit tests cover amount validation, evidence redaction, presenter authentication,
 proxy behavior, budget sharing, duplicate admission and deletion accounting.
-The full Linux gate executes the walkthrough twice against disposable native
-PostgreSQL, Redis and SQL Server, including a zero amount. Existing native,
+The full Linux gate executes the walkthrough three times against disposable native
+PostgreSQL, Redis and SQL Server, including zero and unchanged amounts. Existing native,
 publication, recovery, tenant and resource-limit gates remain required.
 
 Release receipts and a successful hosted rehearsal must be added before declaring
 the hiring epic complete. Jeremy's database review and personal rehearsal are
 human acceptance steps, not something an automated test can claim to perform.
+
+## Architecture and deeper discussion
+
+```mermaid
+flowchart LR
+    Viewer[Hiring manager browser] --> Render[Render presentation / read-only status]
+    Presenter[Presenter with private key] --> Render
+    Render --> Controller[Vercel controller and durable workflows]
+    Controller --> Ledger[Private state / budget / saved evidence]
+    Controller -->|SSH, no public database ports| Brev[Disposable Brev VM]
+    Brev --> PG[PostgreSQL WAL and durable authority]
+    PG --> Worker[Production worker]
+    Worker --> Redis[Redis generation mirror]
+    Brev --> SQL[SQL Server: real T-SQL and explicit replay]
+    Watchdog[Independent deadline workflow] -->|Delete and verify| Brev
+```
+
+For a twenty-minute technical discussion:
+
+- Minutes 0–5: inspect `demo/hiring/run.py`, the order schema and SQL shape.
+  Explain which columns influence the result, exact Decimal arithmetic, and why
+  an unchanged amount requires an accurate empty changed-column set.
+- Minutes 5–10: inspect `smplcache/production_postgres.py` and
+  `smplcache/production_runtime.py`: aligned bootstrap, committed WAL boundaries,
+  typed refusal, lease/fence and publication. Point to
+  `tests/production_native.py::test_production_native_publication_ack_crash_and_restart`.
+- Minutes 10–15: inspect `demo/hiring/api.py` and `ci/hosted/lib/demo-policy.mjs`:
+  public reads versus presenter mutations, source pinning, cost admission,
+  automatic cleanup and why unconfirmed deletion keeps admission closed.
+- Minutes 15–20: show the saved run and one failure. The first hosted rehearsal
+  failed because PostgreSQL 16.16 disallowed wal2json until the output plugin was
+  explicitly configured. The launcher now configures it; no cache check was
+  weakened. Discuss the separate SQL Server replay boundary and the work a native
+  CDC integration would require.
+
+Review prompts for Jeremy: Is the SQL/cache explanation accurate and natural?
+Can you explain the trust assumptions and the difference between commit recovery
+and an OS-crash test? Which architecture and implementation decisions were yours,
+and which parts were agent-assisted? Confirm those contribution and chronology
+claims before using them in a resume; this kit does not invent customer use or
+a year of production operation.

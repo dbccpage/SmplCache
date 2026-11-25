@@ -1,6 +1,11 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 export const REPO = 'dbccpage/smplcache';
+
+// GitHub's canonical full_name keeps the repository's current letter case.
+export function sameRepository(fullName) {
+  return typeof fullName === 'string' && fullName.toLowerCase() === REPO;
+}
 export const ORG = 'org-3E3gRlEZXqSh4c5Uw13Bu9lzMHn';
 export const TYPE = 'cpu-e2.4vcpu-16gb';
 export const CLOUD = 'brev-nebius-prod';
@@ -24,13 +29,13 @@ export function validSignature(body, signature, secret) {
 }
 
 export function eventCommit(event, payload) {
-  if (payload.repository?.full_name !== REPO) throw new Error('Wrong repository');
+  if (!sameRepository(payload.repository?.full_name)) throw new Error('Wrong repository');
   if (event === 'push' && payload.ref === 'refs/heads/main' && !payload.deleted) {
     return { sha: assertSha(payload.after), pr: null };
   }
   if (event === 'pull_request' && ['opened', 'reopened', 'synchronize', 'ready_for_review'].includes(payload.action)) {
     const pr = payload.pull_request;
-    if (pr.draft || pr.state !== 'open' || pr.head.repo?.full_name !== REPO) return null;
+    if (pr.draft || pr.state !== 'open' || !sameRepository(pr.head.repo?.full_name)) return null;
     if (!Number.isSafeInteger(pr.number) || pr.number < 1) throw new Error('Invalid PR');
     return { sha: assertSha(pr.head.sha), pr: pr.number };
   }

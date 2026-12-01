@@ -20,7 +20,7 @@ export function allowedSshHost(host) {
     !(a === 198 && b === 51 && c === 100) && !(a === 203 && b === 0 && c === 113);
 }
 
-export async function connection(job) {
+export async function connection(job, persistFingerprint = patchJob) {
   const ws = await workspace(job);
   if (!ws || ws.status !== 'RUNNING' || !allowedSshHost(ws.dns) ||
       ws.sshUser !== 'ubuntu' || !Number.isInteger(ws.sshPort) || ws.sshPort < 1 || ws.sshPort > 65535) {
@@ -37,7 +37,7 @@ export async function connection(job) {
     });
   });
   try {
-    if (!job.sshFingerprint) await patchJob(job.sha, job.id, { sshFingerprint: fingerprint });
+    if (!job.sshFingerprint) await persistFingerprint(job.sha, job.id, { sshFingerprint: fingerprint });
   } catch (error) { client.end(); throw error; }
   return client;
 }

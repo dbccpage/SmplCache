@@ -29,6 +29,8 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from demo.hiring.api import router as hiring_router
+
 from demo.scenarios.runner import (
     ALLOWED_AUX_CAPACITIES,
     ALLOWED_DATASET_SIZES,
@@ -480,6 +482,8 @@ def create_app(
         redoc_url=None,
         openapi_url=None,
     )
+
+    application.include_router(hiring_router())
 
     # Submit at most two workers; requests do not queue behind a semaphore.
     run_slots = threading.BoundedSemaphore(MAX_CONCURRENT_RUNS)

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { emptyState, reserve, finish, RESERVATION, MONTHLY_COMPUTE_LIMIT, eventCommit, validSignature, validateSummary } from '../lib/policy.mjs';
+import { emptyState, reserve, finish, RESERVATION, MONTHLY_COMPUTE_LIMIT, eventCommit, validSignature, validateSummary, sameRepository } from '../lib/policy.mjs';
 
 const now = Date.parse('2026-11-12T18:00:00Z');
 const sha = 'a'.repeat(40);
@@ -21,6 +21,12 @@ test('fork PRs, drafts, closed PRs and unrelated branches do not execute', () =>
   const payload = { repository: { full_name: 'dbccpage/smplcache' }, action: 'synchronize',
     pull_request: { number: 66, state: 'open', draft: false, head: { sha, repo: { full_name: 'dbccpage/smplcache' } } } };
   assert.deepEqual(eventCommit('pull_request', payload), { sha, pr: 66 });
+  const canonical = { repository: { full_name: 'dbccpage/SmplCache' }, action: 'synchronize',
+    pull_request: { number: 66, state: 'open', draft: false, head: { sha, repo: { full_name: 'dbccpage/SmplCache' } } } };
+  assert.equal(sameRepository('dbccpage/SmplCache'), true);
+  assert.equal(sameRepository('dbccpage/other'), false);
+  assert.deepEqual(eventCommit('pull_request', canonical), { sha, pr: 66 });
+  assert.deepEqual(eventCommit('push', { repository: canonical.repository, ref: 'refs/heads/main', after: sha }), { sha, pr: null });
   for (const change of [{ draft: true }, { state: 'closed' }, { head: { sha, repo: { full_name: 'fork/smplcache' } } }]) {
     assert.equal(eventCommit('pull_request', { ...payload, pull_request: { ...payload.pull_request, ...change } }), null);
   }

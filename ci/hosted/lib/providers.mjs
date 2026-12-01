@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ORG, TYPE, CLOUD, DISK_GIB, RATE_CEILING, REPO, CONTEXT, assertSha } from './policy.mjs';
+import { ORG, TYPE, CLOUD, DISK_GIB, RATE_CEILING, REPO, CONTEXT, assertSha, sameRepository } from './policy.mjs';
 
 const BASE = 'https://brevapi.us-west-2-prod.control-plane.brev.dev';
 export async function brev(path, body, method = body ? 'POST' : 'GET', publicApi = false) {
@@ -32,7 +32,7 @@ export async function verifyRequest(request) {
   assertSha(request.sha);
   if (request.pr) {
     const pr = await github(`/pulls/${request.pr}`);
-    if (pr.state !== 'open' || pr.draft || pr.head.repo?.full_name !== REPO || pr.head.sha !== request.sha) {
+    if (pr.state !== 'open' || pr.draft || !sameRepository(pr.head.repo?.full_name) || pr.head.sha !== request.sha) {
       throw new Error('Pull request head changed or is ineligible');
     }
   } else {
